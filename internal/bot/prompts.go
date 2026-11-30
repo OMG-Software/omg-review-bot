@@ -103,7 +103,7 @@ func batchPrompt(header string, i, n int, bt batch, previous, found []string, pa
 		// listed below, and the prompt must not say there is.
 		earlier := "Earlier passes found the issues listed below."
 		if len(found) == 0 {
-			earlier = "Earlier passes found nothing in this part's files."
+			earlier = "Earlier passes of this review found nothing in this part's files."
 		}
 		fmt.Fprintf(&sb, "\nThis is pass %d over the same code. %s Look again, carefully, for real issues they missed: other files and functions, and other angles (error handling, edge cases, concurrency, security, resource use, compatibility, tests). Report only issues not already listed. If there are none, return an empty \"comments\" array.\n", pass, earlier)
 	}

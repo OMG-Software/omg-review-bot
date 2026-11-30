@@ -534,6 +534,35 @@ func TestRepeatPassWithNothingListedSaysSo(t *testing.T) {
 	}
 }
 
+// The empty list above is not only reachable by calling the prompt: a model
+// reviewing one part can report a defect in another part's file, which counts
+// as new and sends the part through another pass with nothing of its own to
+// list. Here a small part is followed by a file too big to share it.
+func TestRepeatPassAfterAFindingInAnotherPart(t *testing.T) {
+	e := newReviewEnv(t, reviewOf(), bigContext)
+	e.gh.extraFiles = []any{addedFile("small.go", 100), addedFile("big.go", 1100)}
+	elsewhere := `{"path":"big.go","line":5,"severity":"P2","title":"Replay accepts what small.go refuses","body":"x"}`
+	e.lm.reviews = []string{reviewOf(elsewhere), reviewOf(), reviewOf(), reviewOf(), reviewOf()}
+	e.b.pollOnce(e.ctx)
+	drain(e.ctx, e.b)
+
+	prompts := e.lm.prompts["code_review"]
+	if len(prompts) < 2 || !strings.Contains(prompts[0], "This is part 1 of 2") {
+		t.Fatalf("want a first request for part 1 of 2, got %d requests", len(prompts))
+	}
+	second := prompts[1]
+	if !strings.Contains(second, "This is part 1 of 2") || !strings.Contains(second, "This is pass 2") {
+		t.Fatalf("the second request is not part 1's second pass:\n%.600s", second)
+	}
+	if !strings.Contains(second, "found nothing in this part's files") || strings.Contains(second, "found the issues listed below") {
+		t.Errorf("part 1's second pass was told what it found, with nothing of its own to list:\n%.1200s", second)
+	}
+	// The finding is not lost: it is posted, and part 2's reviewer is told of it.
+	if len(e.gh.reviews) != 1 || len(e.gh.reviews[0].Comments) != 1 || e.gh.reviews[0].Comments[0].Path != "big.go" {
+		t.Errorf("reviews posted = %+v, want one comment on big.go", e.gh.reviews)
+	}
+}
+
 // A pull request too big for one part is split by size, each part gets its
 // second look, and one more pass follows the changes across the parts,
 // with a map of what each changed and no diff.
