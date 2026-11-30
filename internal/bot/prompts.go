@@ -148,8 +148,9 @@ const repeatPassAngles = `- If a later step fails after an earlier one succeeded
 // integrationPrompt is the user prompt for the pass over how the parts of a
 // large diff fit together. summaries are what each part's reviewer said,
 // previous the bot's comments from earlier reviews and found this review's
-// findings so far; both lists, together, take at most listRoom characters.
-func integrationPrompt(header string, p plan, summaries, previous, found []string, listRoom int) string {
+// findings so far; the three lists together take at most listRoom
+// characters, and the map of what each part changed at most mapRoom.
+func integrationPrompt(header string, p plan, summaries, previous, found []string, listRoom, mapRoom int) string {
 	var sb strings.Builder
 	sb.WriteString(header)
 	fmt.Fprintf(&sb, "\nThe diff of this pull request is large, so it was split into %d parts, and each was reviewed by someone who saw only that part. They have finished. You are the last reviewer, and what you look at is how the parts fit together: the problems that no single part shows.\n", len(p.batches))
@@ -172,7 +173,8 @@ func integrationPrompt(header string, p plan, summaries, previous, found []strin
 			fmt.Fprintf(&mapped, "- %s: %s\n", path, strings.Join(rs, ", "))
 		}
 	}
-	sb.WriteString(textutil.Truncate(mapped.String(), 24_000))
+	// The request has no diff, so the room a part's diff has is the map's.
+	sb.WriteString(textutil.Truncate(mapped.String(), min(24_000, mapRoom)))
 	room := listRoom
 	list := func(intro string, items []string) {
 		if len(items) == 0 {

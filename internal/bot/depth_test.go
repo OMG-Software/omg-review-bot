@@ -51,15 +51,26 @@ knowledge_base:
           - docs/web-testing.md
         applyTo:
           - "web/**"
+      - files: "docs/a.md, docs/b.md"
+        applyTo: "web/**, api/**"
+      - "docs/*.{md,mdx}, docs/x.md"
+      - files: ["docs/c.md, docs/d.md", docs/e.md]
       - "!docs/excluded.md"
       - 7
       - files: ""
 `
-	got := configGuidelines(config)
+	got, err := configGuidelines(config)
+	if err != nil {
+		t.Fatal(err)
+	}
 	want := []guidelineRule{
 		{files: []string{"AGENTS.md"}},
 		{files: []string{"docs/security-coding-rules.md"}, applyTo: []string{"**"}},
 		{files: []string{"docs/web-rules.md", "docs/web-testing.md"}, applyTo: []string{"web/**"}},
+		// CodeRabbit takes comma-separated globs; a comma in braces is the pattern's own.
+		{files: []string{"docs/a.md", "docs/b.md"}, applyTo: []string{"web/**", "api/**"}},
+		{files: []string{"docs/*.{md,mdx}", "docs/x.md"}},
+		{files: []string{"docs/c.md", "docs/d.md", "docs/e.md"}},
 	}
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Errorf("rules = %v, want %v", got, want)
@@ -68,12 +79,19 @@ knowledge_base:
 	for name, config := range map[string]string{
 		"switched off":   "knowledge_base:\n  code_guidelines:\n    enabled: false\n    filePatterns: [AGENTS.md]\n",
 		"no such key":    "reviews:\n  profile: chill\n",
-		"not yaml":       "knowledge_base: [unclosed",
-		"wrong type":     "knowledge_base:\n  code_guidelines:\n    filePatterns: AGENTS.md\n",
 		"nothing at all": "",
 	} {
-		if got := configGuidelines(config); len(got) != 0 {
-			t.Errorf("%s: rules = %v, want none", name, got)
+		if got, err := configGuidelines(config); len(got) != 0 || err != nil {
+			t.Errorf("%s: rules = %v, error %v; want none", name, got, err)
+		}
+	}
+	// A config that can't be read says so, so it can be logged.
+	for name, config := range map[string]string{
+		"not YAML":   "knowledge_base: [unclosed",
+		"wrong type": "knowledge_base:\n  code_guidelines:\n    filePatterns: AGENTS.md\n",
+	} {
+		if got, err := configGuidelines(config); len(got) != 0 || err == nil {
+			t.Errorf("%s: rules = %v, error %v; want no rules and an error", name, got, err)
 		}
 	}
 
@@ -82,7 +100,7 @@ knowledge_base:
 	for i := 0; i < maxConfigRules+20; i++ {
 		fmt.Fprintf(&many, "      - docs/rule-%d.md\n", i)
 	}
-	if got := configGuidelines(many.String()); len(got) != maxConfigRules {
+	if got, _ := configGuidelines(many.String()); len(got) != maxConfigRules {
 		t.Errorf("%d rules read, want at most %d", len(got), maxConfigRules)
 	}
 }
@@ -156,6 +174,148 @@ func TestReviewWithoutACodeRabbitConfig(t *testing.T) {
 	drain(e.ctx, e.b)
 	if sys := e.lm.systems["code_review"][0]; strings.Contains(sys, "Never sent.") || !strings.Contains(sys, "## File: CLAUDE.md") {
 		t.Errorf("review system prompt wrong with guidelines switched off in the config:\n%s", sys)
+	}
+}
+
+// Documents a config scopes to files a PR doesn't change are neither read nor
+// counted against the cap on how many files are: with more of them than the
+// cap, one that does apply must still get through.
+func TestScopedGuidelinesDontCrowdOutOnesThatApply(t *testing.T) {
+	e := newReviewEnv(t, reviewOf(), noApproval)
+	var config strings.Builder
+	config.WriteString("knowledge_base:\n  code_guidelines:\n    filePatterns:\n")
+	e.gh.extraDocs = map[string]string{"docs/CONTRIBUTING.md": "Contribute like this."}
+	// They sort before docs/CONTRIBUTING.md, so they are the first files the cap keeps.
+	for i := 0; i < maxDocFiles+5; i++ {
+		name := fmt.Sprintf("docs/B%02d.md", i)
+		e.gh.extraDocs[name] = "Rule for the web app: " + name
+		fmt.Fprintf(&config, "      - files: %s\n        applyTo: \"web/**\"\n", name)
+	}
+	e.gh.extraDocs[".coderabbit.yaml"] = config.String()
+	e.b.pollOnce(e.ctx)
+	drain(e.ctx, e.b)
+
+	sys := e.lm.systems["code_review"][0]
+	for _, want := range []string{"## File: docs/CONTRIBUTING.md", "Contribute like this.", "## File: CLAUDE.md"} {
+		if !strings.Contains(sys, want) {
+			t.Errorf("review system prompt lacks %q", want)
+		}
+	}
+	if strings.Contains(sys, "Rule for the web app") {
+		t.Errorf("a doc scoped to web/** reached a review of main.go")
+	}
+	// The config, CLAUDE.md, CONTRIBUTING.md and docs/CONTRIBUTING.md: nothing else was fetched.
+	if n := len(e.gh.docRefs); n != 4 {
+		t.Errorf("%d files read, want 4: unrelated scoped docs should not be fetched", n)
+	}
+}
+
+// What is known of a repository's guideline files is shared by every PR
+// against a base; which of them apply is decided for each.
+func TestGuidelineDocsAreChosenPerChange(t *testing.T) {
+	e := newReviewEnv(t, reviewOf(), noApproval)
+	e.gh.extraDocs = map[string]string{
+		".coderabbit.yaml": "knowledge_base:\n  code_guidelines:\n    filePatterns:\n" +
+			"      - {files: docs/web.md, applyTo: \"web/**\"}\n      - {files: docs/api.md, applyTo: \"api/**\"}\n",
+		"docs/web.md": "web rules",
+		"docs/api.md": "api rules",
+	}
+	app, err := e.b.getApp(e.ctx, e.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cl := app.Installation(10)
+	names := func(changed ...string) string {
+		var out []string
+		for _, d := range e.b.projectDocs(e.ctx, e.cfg, cl, "acme/web", 7, "bbb222", changed) {
+			out = append(out, d.Path)
+		}
+		return strings.Join(out, ",")
+	}
+	if got := names("web/page.ts"); got != "CLAUDE.md,CONTRIBUTING.md,docs/web.md" {
+		t.Errorf("a web change got %s", got)
+	}
+	if got := names("api/main.go"); got != "CLAUDE.md,CONTRIBUTING.md,docs/api.md" {
+		t.Errorf("an api change got %s", got)
+	}
+	if got := names("web/page.ts", "api/main.go", "pkg/x.go"); got != "CLAUDE.md,CONTRIBUTING.md,docs/api.md,docs/web.md,pkg/CLAUDE.md" {
+		t.Errorf("a change to all of them got %s", got)
+	}
+	// One listing of the repository, and each file read once, however many PRs asked.
+	if e.gh.treeCalls != 1 {
+		t.Errorf("repository listed %d times, want once", e.gh.treeCalls)
+	}
+	if n := len(e.gh.docRefs); n != 6 { // the config and five docs
+		t.Errorf("%d files read, want each of 6 once", n)
+	}
+}
+
+// A config past the size read is read up to its last whole line: its rules
+// at the top still count, rather than the whole config being thrown out.
+func TestLongCodeRabbitConfigIsReadToItsLastLine(t *testing.T) {
+	e := newReviewEnv(t, reviewOf(), noApproval)
+	head := "knowledge_base:\n  code_guidelines:\n    filePatterns:\n      - docs/rules.md\n"
+	line := func(i int) string { return fmt.Sprintf("x%05d: \"padding padding padding padding\"\n", i) }
+	// The cut must fall inside a quoted string, which no YAML parser accepts:
+	// between 15 and 30 bytes into a line, whether one byte more is read or not.
+	cut := func() int { return (maxConfigBytes - len(head)) % len(line(0)) }
+	for cut() < 15 || cut() > 30 {
+		head += "\n"
+	}
+	var config strings.Builder
+	config.WriteString(head)
+	for i := 0; config.Len() < 2*maxConfigBytes; i++ { // distinct keys: a repeated one is an error of its own
+		config.WriteString(line(i))
+	}
+	e.gh.extraDocs = map[string]string{
+		".coderabbit.yaml": config.String(),
+		"docs/rules.md":    "A rule from a long config.",
+	}
+	e.b.pollOnce(e.ctx)
+	drain(e.ctx, e.b)
+	if sys := e.lm.systems["code_review"][0]; !strings.Contains(sys, "A rule from a long config.") {
+		t.Errorf("the rules at the top of a long config were not read")
+	}
+}
+
+// Clearing the guideline list is how an operator turns guidelines off, and
+// that includes the ones a config names.
+func TestClearedGuidelineListTurnsOffTheConfigsGuidelinesToo(t *testing.T) {
+	e := newReviewEnv(t, reviewOf(), func(cfg *settings.Settings) { noApproval(cfg); cfg.Review.GuidelineFiles = []string{} })
+	e.gh.extraDocs = map[string]string{
+		".coderabbit.yaml": "knowledge_base:\n  code_guidelines:\n    filePatterns: [{files: docs/rules.md}]\n",
+		"docs/rules.md":    "Never sent.",
+	}
+	e.b.pollOnce(e.ctx)
+	drain(e.ctx, e.b)
+	if sys := e.lm.systems["code_review"][0]; strings.Contains(sys, "# Project guidelines") || strings.Contains(sys, "Never sent.") {
+		t.Errorf("guidelines reached the model with the list cleared:\n%s", sys)
+	}
+	if len(e.gh.docRefs) != 0 {
+		t.Errorf("guideline files read with the list cleared: %v", e.gh.docRefs)
+	}
+}
+
+// The map of what each part changed has the room a part's diff has in the
+// request, and no more: on a small context it must not outgrow it.
+func TestIntegrationMapIsBoundedByItsRoom(t *testing.T) {
+	bt := batch{spans: map[string][]span{}}
+	for i := 0; i < 400; i++ {
+		name := fmt.Sprintf("pkg/file%03d.go", i)
+		bt.paths = append(bt.paths, name)
+		bt.spans[name] = []span{{1, 50}}
+	}
+	p := plan{batches: []batch{bt, bt}}
+	roomy := integrationPrompt("PR\n", p, nil, nil, nil, 1000, 100_000)
+	tight := integrationPrompt("PR\n", p, nil, nil, nil, 1000, 600)
+	if n := strings.Count(roomy, "pkg/file"); n != 800 {
+		t.Errorf("a roomy map names %d files, want all 800", n)
+	}
+	if n := strings.Count(tight, "pkg/file"); n == 0 || n > 40 {
+		t.Errorf("a map with room for 600 characters names %d files", n)
+	}
+	if !strings.Contains(tight, "Respond with the JSON object only") {
+		t.Errorf("the instructions after a cut map are gone")
 	}
 }
 

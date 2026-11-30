@@ -517,8 +517,11 @@ bot fetches them and puts them in the prompt.
   the files it lists under `knowledge_base.code_guidelines.filePatterns`: the same documents the
   repository already names as its coding rules, such as a security-rules doc that `AGENTS.md` only
   links to. An entry is a pattern, or `files:` with an optional `applyTo:`; with `applyTo` the doc
-  is only sent when the PR changes a file it matches. `enabled: false` in that section turns this
-  off. Nothing else in the config is read.
+  is only sent when the PR changes a file it matches. `files` and `applyTo` take comma-separated
+  patterns (a comma inside braces stays in its pattern). These files add to the list above: with
+  *Project guideline files* cleared, no guideline files are read at all, these included.
+  `enabled: false` in the config's section turns this part off. Nothing else in the config is
+  read, and one over 128 KiB is read up to its last whole line.
 - **Scope:** a `CLAUDE.md` or `AGENTS.md` in a subdirectory is only sent when the PR changes files
   under that directory, and takes precedence over the root one there. Other files apply to every PR.
 - **Base branch:** the files are read from the PR's base commit, not its head, so a PR can't
@@ -528,7 +531,9 @@ bot fetches them and puts them in the prompt.
   A file is cut at 60,000 characters. Files that don't fit are left out and logged. Each review's
   raw output lists them under `project guidelines sent:`.
 - **API use:** one repository file listing, one request for the CodeRabbit config if there is one,
-  and one request per matching file, cached for 10 minutes per repository and base.
+  and one request per matching file, cached for 10 minutes per repository and base. Which files
+  apply, and the cap of 30 files read, are decided for each PR from the files it changes, so docs
+  scoped to files it doesn't touch don't use up the cap.
 
 ## How it works
 

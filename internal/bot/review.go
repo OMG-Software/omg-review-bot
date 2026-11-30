@@ -747,7 +747,7 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 		go func() {
 			defer wg.Done()
 			passes[k] = b.reviewPass(ctx, st, pr, lc, len(lcs) > 1, p, reviewInputs{rt: rt.fork(), system: system, header: header,
-				mine: mine, seed: carried, scope: scope, listRoom: listRoom, toolRoom: toolRoom})
+				mine: mine, seed: carried, scope: scope, listRoom: listRoom, toolRoom: toolRoom, mapRoom: budget})
 		}()
 	}
 	wg.Wait()
@@ -893,6 +893,7 @@ type reviewInputs struct {
 	seed     []finding              // found already: held from the last review
 	scope    *reviewScope           // a re-review's: the changes since the last review (nil: everything)
 	listRoom int                    // characters for the lists of findings so far
+	mapRoom  int                    // characters for the map of what each part changed, in the pass over how they fit together: the room a part's diff has, which that request has no diff to use
 	toolRoom int                    // characters for tool results
 }
 
@@ -1088,7 +1089,7 @@ func (b *Bot) integrationPass(ctx context.Context, st settings.Settings, pr *sto
 	for _, bt := range p.batches {
 		paths = append(paths, bt.paths...)
 	}
-	user := integrationPrompt(in.header, p, ps.summaries, previousFor(in.mine, paths), found, in.listRoom)
+	user := integrationPrompt(in.header, p, ps.summaries, previousFor(in.mine, paths), found, in.listRoom, in.mapRoom)
 	var out modelOutput
 	usage, rawOut, err := b.chatTools(ctx, lc, st, in.rt, reviewSchema, "code_review", in.system, user, in.toolRoom, &out)
 	fmt.Fprintf(raw, "===== %s =====\n%s\n\n", label, rawOut)
