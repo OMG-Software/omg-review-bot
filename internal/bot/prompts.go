@@ -3,6 +3,7 @@ package bot
 import (
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -88,7 +89,11 @@ func batchPrompt(header string, i, n int, bt batch, previous, found []string, pa
 		fmt.Fprintf(&sb, "\nThis is a re-review after new commits. The rest of the pull request was reviewed before, at commit %s. Report only problems in the code changed since then, listed below, including problems those changes cause elsewhere; put each finding on one of these lines, or within %d lines of one. Findings anywhere else are discarded.\n%s", short(scope.since), scopeSlack, s)
 	}
 	if pass > 1 {
-		fmt.Fprintf(&sb, "\nThis is pass %d over the same code. Earlier passes found the issues listed below. Look again, carefully, for real issues they missed: other files and functions, and other angles (error handling, edge cases, concurrency, security, resource use, compatibility, tests). Report only issues not already listed. If there are none, return an empty \"comments\" array.\n", pass)
+		earlier := "Earlier passes found the issues listed below."
+		if len(found) == 0 {
+			earlier = "Earlier passes found nothing. On a change this size that more often means something was missed than that there is nothing to find."
+		}
+		fmt.Fprintf(&sb, "\nThis is pass %d over the same code. %s Look again, carefully, for real issues they missed: other files and functions, and other angles. Go through the changed functions one by one, with your tools where you need the code around them, and ask of each:\n%s\nReport only issues not already listed. If there are none, return an empty \"comments\" array.\n", pass, earlier, repeatPassAngles)
 	}
 	// This review's findings get up to half the room first: without them a
 	// later pass re-reports what's found and the passes stop early. The
@@ -125,6 +130,80 @@ func batchPrompt(header string, i, n int, bt batch, previous, found []string, pa
 		sb.WriteString(bt.files)
 	}
 	sb.WriteString("\nRespond with the JSON object only.")
+	return sb.String()
+}
+
+// repeatPassAngles are the questions a repeat pass is pointed at. They are the
+// defects a first read of a large change walks past: each needs the code
+// around the change, or the other places that handle the same thing, rather
+// than the changed lines alone.
+const repeatPassAngles = `- If a later step fails after an earlier one succeeded, what is left behind (granted, recorded, started, withdrawn, locked), and can a retry finish the job or does it see "already done"? If the process stops between two steps, is the one written first the safe one: access recorded before it is widened, and removed before the record is?
+- Is anything kept for later use (a cache, a saved result, a summary, a journal entry, a replay) still allowed after the permission, grant, account or setting that allowed it was withdrawn, or replaced by a new one with the same name? Is it checked when it is used, not only when it was made, and tied to the item's identity rather than its name?
+- Which other entry points reach the same resource (add, change, remove, replay, recovery, import, the CLI, the UI)? Do they all enforce the checks this one does, in both directions of an overlap or conflict? Does recovery or replay accept anything the normal path would refuse?
+- What happens at the edges: empty, zero, the end of the input, exactly the limit, a value split across two chunks, a character that spans several bytes? Is a check skipped on the empty or short path that the normal one makes?
+- For settings and UI: every way each option can change, including one turned off while another that depends on it is on, and where the keyboard focus is after the control redraws.
+- Where a doc, comment or message says "always", "never" or "strict", does the code have an exception? Do two docs disagree about the same fact?
+- Does the change follow the project's own rules for the kind of code it is, tests included?`
+
+// integrationPrompt is the user prompt for the pass over how the parts of a
+// large diff fit together. summaries are what each part's reviewer said,
+// previous the bot's comments from earlier reviews and found this review's
+// findings so far; the three lists together take at most listRoom
+// characters, and the map of what each part changed at most mapRoom.
+func integrationPrompt(header string, p plan, summaries, previous, found []string, listRoom, mapRoom int) string {
+	var sb strings.Builder
+	sb.WriteString(header)
+	fmt.Fprintf(&sb, "\nThe diff of this pull request is large, so it was split into %d parts, and each was reviewed by someone who saw only that part. They have finished. You are the last reviewer, and what you look at is how the parts fit together: the problems that no single part shows.\n", len(p.batches))
+	sb.WriteString("\nWhat each part changed. You are not given the diff this time. The ranges are new-file line numbers at the head commit: open them with read_file.\n")
+	var mapped strings.Builder
+	for i, bt := range p.batches {
+		fmt.Fprintf(&mapped, "Part %d:\n", i+1)
+		for _, path := range bt.paths {
+			var rs []string
+			for _, sp := range bt.spans[path] {
+				if sp.lo == sp.hi {
+					rs = append(rs, strconv.Itoa(sp.lo))
+				} else {
+					rs = append(rs, fmt.Sprintf("%d-%d", sp.lo, sp.hi))
+				}
+			}
+			if len(rs) == 0 {
+				rs = []string{"the whole file"}
+			}
+			fmt.Fprintf(&mapped, "- %s: %s\n", path, strings.Join(rs, ", "))
+		}
+	}
+	// The request has no diff, so the room a part's diff has is the map's.
+	sb.WriteString(textutil.Truncate(mapped.String(), min(24_000, mapRoom)))
+	room := listRoom
+	list := func(intro string, items []string) {
+		if len(items) == 0 {
+			return
+		}
+		sb.WriteString(intro)
+		for j, it := range items {
+			l := "- " + it + "\n"
+			if len(l) > room {
+				fmt.Fprintf(&sb, "- ...and %d more\n", len(items)-j)
+				room = 0
+				return
+			}
+			sb.WriteString(l)
+			room -= len(l)
+		}
+	}
+	list("\nWhat the parts' reviewers said about their parts:\n", summaries)
+	list("\nYou already raised these issues on these files in an earlier review. Do NOT repeat them; only report new problems:\n", previous)
+	list("\nThese issues have already been found in this review and will be posted. Do NOT repeat them:\n", found)
+	sb.WriteString(`
+Follow what the change does across the parts. For each main flow it adds or alters, read the code from where it starts to where it ends, in every file on the way, and ask whether the places still agree:
+- A state change, grant or permission that one place makes: does every other place that must undo it, recover it after a failure or a crash, replay it, list it or check it handle it, in the same order and under the same conditions?
+- Every entry point to the same resource: does each enforce the same checks, in both directions?
+- Data saved earlier and used later (caches, saved results, summaries, journals): is it still valid when it is used, after what allowed it was withdrawn or replaced?
+- A callee whose arguments, errors, ordering or locking changed: does every caller still assume the right thing?
+- The docs and tests in other parts: do they describe what the code does?
+
+Report only what you confirmed by reading the code, with the file and line where the fix belongs, on a line the change touched (the ranges above). A problem you can't place on one of them is still worth reporting: use the nearest changed line of the file where it belongs. Respond with the JSON object only; an empty "comments" array if you find nothing.`)
 	return sb.String()
 }
 

@@ -4,9 +4,13 @@ import (
 	"context"
 	"fmt"
 	"path"
+	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
+
+	"gopkg.in/yaml.v3"
 
 	"github.com/OMG-Software/omg-review-bot/internal/github"
 	"github.com/OMG-Software/omg-review-bot/internal/settings"
@@ -18,20 +22,152 @@ import (
 // reviewed against, and sent to the model next to the skill.
 
 const (
-	docsTTL        = 10 * time.Minute
-	maxDocFiles    = 30     // files fetched per repository and ref
-	maxDocChars    = 20_000 // per file
+	docsTTL = 10 * time.Minute
+	// A repository's rule books (a security rules doc, say) run to tens of
+	// thousands of characters, and the end of one is as binding as the start.
+	// What a review can spend on them is limited by its share of the model's
+	// context (see selectDocs), not by this.
+	maxDocFiles    = 30 // files fetched per repository and ref
+	maxDocChars    = 60_000
 	maxDocsCached  = 64
 	minDocFragment = 1500 // smallest truncated doc worth sending
+
+	// A CodeRabbit config is read up to this many bytes. A longer one is
+	// read up to its last whole line, so its rules near the top still count.
+	maxConfigBytes = 128 << 10
+	maxConfigRules = 50 // patterns taken from it
 )
 
 type projectDoc struct {
 	Path, Content string
+	// ApplyTo limits a doc that a CodeRabbit config scopes (applyTo) to the
+	// PRs that change a file matching one of these patterns. Empty: every PR.
+	ApplyTo []string
 }
 
+// coderabbitConfigs are the files where a repository tells CodeRabbit which of
+// its documents hold its coding guidelines. The same documents are the rules
+// this bot's reviews should hold the code to, so it reads them too.
+var coderabbitConfigs = []string{".coderabbit.yaml", ".coderabbit.yml"}
+
+// guidelineRule is one entry of a CodeRabbit config's
+// knowledge_base.code_guidelines.filePatterns: the files that hold guidelines
+// and, when given, the files they apply to.
+type guidelineRule struct {
+	files, applyTo []string
+}
+
+// configGuidelines reads the guideline entries of a CodeRabbit config. An
+// entry is a pattern, or a mapping with "files" and an optional "applyTo".
+// Anything it can't make sense of gives no rules, and a config that isn't YAML
+// is an error: guidelines are best effort, but a repository whose rules are
+// all skipped is worth a line in the log.
+func configGuidelines(config string) ([]guidelineRule, error) {
+	var cfg struct {
+		KnowledgeBase struct {
+			CodeGuidelines struct {
+				Enabled      *bool `yaml:"enabled"`
+				FilePatterns []any `yaml:"filePatterns"`
+			} `yaml:"code_guidelines"`
+		} `yaml:"knowledge_base"`
+	}
+	if err := yaml.Unmarshal([]byte(config), &cfg); err != nil {
+		return nil, err
+	}
+	cg := cfg.KnowledgeBase.CodeGuidelines
+	if cg.Enabled != nil && !*cg.Enabled {
+		return nil, nil
+	}
+	var rules []guidelineRule
+	for _, e := range cg.FilePatterns {
+		var r guidelineRule
+		switch v := e.(type) {
+		case string:
+			r.files = patternList(v)
+		case map[string]any:
+			r.files, r.applyTo = patternList(v["files"]), patternList(v["applyTo"])
+		}
+		if len(r.files) > 0 {
+			rules = append(rules, r)
+		}
+		if len(rules) == maxConfigRules {
+			break
+		}
+	}
+	return rules, nil
+}
+
+// patternList reads a YAML value that is one string of comma-separated
+// patterns, as CodeRabbit's config takes them, or a list of such strings. A
+// negated pattern ("!x") isn't a file to read, so it's left out.
+func patternList(v any) []string {
+	var out []string
+	add := func(s any) {
+		str, ok := s.(string)
+		if !ok {
+			return
+		}
+		for _, p := range splitGlobs(str) {
+			if !strings.HasPrefix(p, "!") && len(p) <= 300 {
+				out = append(out, p)
+			}
+		}
+	}
+	if list, ok := v.([]any); ok {
+		for _, s := range list {
+			add(s)
+		}
+	} else {
+		add(v)
+	}
+	return out
+}
+
+// splitGlobs splits comma-separated globs and trims each. A comma inside
+// braces ("*.{ts,tsx}") belongs to its pattern, so it isn't a split.
+func splitGlobs(s string) []string {
+	var out []string
+	depth, start := 0, 0
+	for i := 0; i <= len(s); i++ {
+		switch {
+		case i == len(s) || (s[i] == ',' && depth == 0):
+			if p := strings.TrimSpace(s[start:i]); p != "" {
+				out = append(out, p)
+			}
+			start = i + 1
+		case s[i] == '{':
+			depth++
+		case s[i] == '}' && depth > 0:
+			depth--
+		}
+	}
+	return out
+}
+
+// appliesTo reports whether a doc scoped to patterns applies to a change of
+// paths (no patterns: always).
+func appliesTo(patterns, paths []string) bool {
+	if len(patterns) == 0 {
+		return true
+	}
+	res := compileGlobs(patterns)
+	for _, p := range paths {
+		if matchAny(res, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// docsEntry is what is known of a repository's guideline files at a ref:
+// every file that may hold guidelines, whichever PR is being reviewed, and the
+// contents of those read so far (empty when a file couldn't be read or has
+// none). Which of them a review gets depends on the files it changes, so that
+// is chosen when it asks, not stored here.
 type docsEntry struct {
-	at   time.Time
-	docs []projectDoc
+	at    time.Time
+	cands []projectDoc      // root docs first; Path and ApplyTo only
+	read  map[string]string // by path; guarded by Bot.docsMu
 }
 
 // scopedDoc reports whether a doc applies only to its own directory tree.
@@ -55,66 +191,161 @@ func docApplies(doc string, paths []string) bool {
 	return false
 }
 
-// projectDocs returns the guideline files in the repository at ref, cached
-// briefly. Errors are logged and yield no docs: guidelines are best effort.
-func (b *Bot) projectDocs(ctx context.Context, st settings.Settings, cl *github.Client, repo string, number int, ref string) []projectDoc {
+// projectDocs returns the guideline files at ref that apply to a change of the
+// files in changed. What is known of the repository's guideline files is
+// cached briefly, whichever PR asked, and each file is read once. Which of
+// them apply, and the cap on how many, is decided for the change asked about,
+// so documents scoped to files it doesn't touch can't crowd out one it does.
+// Errors are logged and yield no docs: guidelines are best effort.
+func (b *Bot) projectDocs(ctx context.Context, st settings.Settings, cl *github.Client, repo string, number int, ref string, changed []string) []projectDoc {
 	if len(st.Review.GuidelineFiles) == 0 || ref == "" {
 		return nil
 	}
 	key := repo + "@" + ref + "\n" + strings.Join(st.Review.GuidelineFiles, "\n") + "\n" + strings.Join(st.Review.IgnorePatterns, "\n")
 	b.docsMu.Lock()
-	if e, ok := b.docsCache[key]; ok && time.Since(e.at) < docsTTL {
-		b.docsMu.Unlock()
-		return e.docs
-	}
+	e, ok := b.docsCache[key]
 	b.docsMu.Unlock()
+	if !ok || time.Since(e.at) >= docsTTL {
+		cands, ok := b.guidelineCandidates(ctx, st, cl, repo, number, ref)
+		if !ok {
+			return nil
+		}
+		e = docsEntry{at: time.Now(), cands: cands, read: map[string]string{}}
+		b.docsMu.Lock()
+		if b.docsCache == nil || len(b.docsCache) >= maxDocsCached {
+			b.docsCache = map[string]docsEntry{}
+		}
+		b.docsCache[key] = e
+		b.docsMu.Unlock()
+	}
+	var chosen []projectDoc
+	for _, c := range e.cands {
+		if len(chosen) == maxDocFiles {
+			break
+		}
+		if docApplies(c.Path, changed) && appliesTo(c.ApplyTo, changed) {
+			chosen = append(chosen, c)
+		}
+	}
+	docs := []projectDoc{}
+	for _, c := range chosen {
+		b.docsMu.Lock()
+		content, read := e.read[c.Path]
+		b.docsMu.Unlock()
+		if !read {
+			content = b.readGuideline(ctx, cl, repo, number, ref, c.Path)
+			b.docsMu.Lock()
+			e.read[c.Path] = content
+			b.docsMu.Unlock()
+		}
+		if content != "" {
+			c.Content = content
+			docs = append(docs, c)
+		}
+	}
+	return docs
+}
 
+// guidelineCandidates lists every file in the repository at ref that may hold
+// guidelines, root docs first, then deeper (more specific) ones. false: the
+// repository's files couldn't be listed.
+func (b *Bot) guidelineCandidates(ctx context.Context, st settings.Settings, cl *github.Client, repo string, number int, ref string) ([]projectDoc, bool) {
 	paths, truncated, err := cl.TreePaths(ctx, repo, ref)
 	if err != nil {
 		b.logf("warn", repo, number, "could not list files to find project guidelines: %v", err)
-		return nil
+		return nil, false
 	}
 	if truncated {
 		b.logf("info", repo, number, "repository file list was truncated by GitHub; some project guideline files may be missed")
 	}
-	want, ignore := compileGlobs(st.Review.GuidelineFiles), compileGlobs(st.Review.IgnorePatterns)
-	var found []string
-	for _, p := range paths {
-		if matchAny(want, p) && !matchAny(ignore, p) {
-			found = append(found, p)
-		}
+	// The settings' patterns apply to every PR. So do the ones a CodeRabbit
+	// config names, unless it scopes them (applyTo) to some files.
+	type source struct {
+		files   []*regexp.Regexp
+		applyTo []string
 	}
-	// Root docs first, then deeper (more specific) ones.
-	sort.Slice(found, func(i, j int) bool {
-		di, dj := strings.Count(found[i], "/"), strings.Count(found[j], "/")
+	sources := []source{{files: compileGlobs(st.Review.GuidelineFiles)}}
+	for _, r := range b.configuredGuidelines(ctx, cl, repo, number, ref, paths) {
+		sources = append(sources, source{files: compileGlobs(r.files), applyTo: r.applyTo})
+	}
+	ignore := compileGlobs(st.Review.IgnorePatterns)
+	var cands []projectDoc
+	for _, p := range paths {
+		if matchAny(ignore, p) {
+			continue
+		}
+		matched, everywhere := false, false
+		var scope []string
+		for _, s := range sources {
+			if !matchAny(s.files, p) {
+				continue
+			}
+			matched = true
+			if len(s.applyTo) == 0 {
+				everywhere = true
+			} else {
+				scope = append(scope, s.applyTo...)
+			}
+		}
+		if !matched {
+			continue
+		}
+		// A doc named by a rule without applyTo applies to every PR.
+		if everywhere {
+			scope = nil
+		}
+		cands = append(cands, projectDoc{Path: p, ApplyTo: scope})
+	}
+	sort.Slice(cands, func(i, j int) bool {
+		di, dj := strings.Count(cands[i].Path, "/"), strings.Count(cands[j].Path, "/")
 		if di != dj {
 			return di < dj
 		}
-		return found[i] < found[j]
+		return cands[i].Path < cands[j].Path
 	})
-	if len(found) > maxDocFiles {
-		found = found[:maxDocFiles]
+	return cands, true
+}
+
+// readGuideline reads one guideline file at ref, normalised; "" if it can't be
+// read or has nothing in it.
+func (b *Bot) readGuideline(ctx context.Context, cl *github.Client, repo string, number int, ref, p string) string {
+	content, err := cl.FileContent(ctx, repo, p, ref)
+	if err != nil {
+		b.logf("warn", repo, number, "could not read project guideline %s: %v", p, err)
+		return ""
 	}
-	docs := []projectDoc{}
-	for _, p := range found {
-		content, err := cl.FileContent(ctx, repo, p, ref)
-		if err != nil {
-			b.logf("warn", repo, number, "could not read project guideline %s: %v", p, err)
+	return strings.TrimSpace(strings.ReplaceAll(strings.TrimPrefix(content, string(rune(0xFEFF))), "\r\n", "\n"))
+}
+
+// configuredGuidelines reads the guideline rules from the repository's
+// CodeRabbit config, if it has one, at ref. paths is the repository's file
+// list, so a repository without one costs no request. A config longer than
+// maxConfigBytes is read up to its last whole line.
+func (b *Bot) configuredGuidelines(ctx context.Context, cl *github.Client, repo string, number int, ref string, paths []string) []guidelineRule {
+	for _, name := range coderabbitConfigs {
+		if !slices.Contains(paths, name) {
 			continue
 		}
-		content = strings.TrimSpace(strings.ReplaceAll(strings.TrimPrefix(content, string(rune(0xFEFF))), "\r\n", "\n"))
-		if content != "" {
-			docs = append(docs, projectDoc{Path: p, Content: content})
+		// One byte more than wanted tells a config that fits from one that doesn't.
+		config, err := cl.FileContentUpTo(ctx, repo, name, ref, maxConfigBytes+1)
+		if err != nil {
+			b.logf("warn", repo, number, "could not read %s to find project guidelines: %v", name, err)
+			return nil
 		}
+		if len(config) > maxConfigBytes {
+			config = config[:maxConfigBytes]
+			if i := strings.LastIndexByte(config, '\n'); i >= 0 {
+				config = config[:i+1]
+			}
+			b.logf("info", repo, number, "%s is longer than %d bytes, so only its first lines are read for project guidelines", name, maxConfigBytes)
+		}
+		rules, err := configGuidelines(config)
+		if err != nil {
+			b.logf("warn", repo, number, "could not parse %s to find project guidelines: %v", name, err)
+		}
+		return rules
 	}
-
-	b.docsMu.Lock()
-	if b.docsCache == nil || len(b.docsCache) >= maxDocsCached {
-		b.docsCache = map[string]docsEntry{}
-	}
-	b.docsCache[key] = docsEntry{at: time.Now(), docs: docs}
-	b.docsMu.Unlock()
-	return docs
+	return nil
 }
 
 // selectDocs renders the docs that apply to paths within budget characters,
@@ -122,7 +353,7 @@ func (b *Bot) projectDocs(ctx context.Context, st settings.Settings, cl *github.
 func selectDocs(docs []projectDoc, paths []string, budget int) (text string, used, left []string) {
 	var sb strings.Builder
 	for _, d := range docs {
-		if !docApplies(d.Path, paths) {
+		if !docApplies(d.Path, paths) || !appliesTo(d.ApplyTo, paths) {
 			continue
 		}
 		head, tail := "\n\n## File: "+d.Path+"\n<<<\n", "\n>>>"
@@ -162,7 +393,7 @@ These files are the repository's own rules and conventions, from its base branch
 // up to share percent of the model's input budget.
 func (b *Bot) guidelinesFor(ctx context.Context, st settings.Settings, cl *github.Client, repo string, number int,
 	ref, refLabel string, paths []string, share int) (prompt string, used []string) {
-	docs := b.projectDocs(ctx, st, cl, repo, number, ref)
+	docs := b.projectDocs(ctx, st, cl, repo, number, ref, paths)
 	if len(docs) == 0 {
 		return "", nil
 	}

@@ -513,16 +513,28 @@ bot fetches them and puts them in the prompt.
   `.github/` and `docs/`), `.github/copilot-instructions.md`, `STYLEGUIDE.md`, `STYLE_GUIDE.md`,
   `CODING_STANDARDS.md` and `CONVENTIONS.md`. Files matching *Ignore files* (such as `vendor/`)
   are skipped. Clear the list to turn this off.
+- **CodeRabbit config:** if the repository has a `.coderabbit.yaml` (or `.yml`), the bot also reads
+  the files it lists under `knowledge_base.code_guidelines.filePatterns`: the same documents the
+  repository already names as its coding rules, such as a security-rules doc that `AGENTS.md` only
+  links to. An entry is a pattern, or `files:` with an optional `applyTo:`; with `applyTo` the doc
+  is only sent when the PR changes a file it matches. `files` and `applyTo` take comma-separated
+  patterns, and braces such as `docs/*.{md,mdx}` choose between alternatives (as in the other
+  pattern lists in Settings). These files add to the list above: with
+  *Project guideline files* cleared, no guideline files are read at all, these included.
+  `enabled: false` in the config's section turns this part off. Nothing else in the config is
+  read, and one over 128 KiB is read up to its last whole line.
 - **Scope:** a `CLAUDE.md` or `AGENTS.md` in a subdirectory is only sent when the PR changes files
   under that directory, and takes precedence over the root one there. Other files apply to every PR.
 - **Base branch:** the files are read from the PR's base commit, not its head, so a PR can't
   rewrite the rules it's reviewed against. Changes a PR makes to them are reviewed like any other
   change.
 - **Budget:** they get up to 15% of the model context in reviews (10% in replies), root files first.
-  Files that don't fit are left out and logged. Each review's raw output lists them under
-  `project guidelines sent:`.
-- **API use:** one repository file listing plus one request per matching file, cached for 10
-  minutes per repository and base.
+  A file is cut at 60,000 characters. Files that don't fit are left out and logged. Each review's
+  raw output lists them under `project guidelines sent:`.
+- **API use:** one repository file listing, one request for the CodeRabbit config if there is one,
+  and one request per matching file, cached for 10 minutes per repository and base. Which files
+  apply, and the cap of 30 files read, are decided for each PR from the files it changes, so docs
+  scoped to files it doesn't touch don't use up the cap.
 
 ## How it works
 
@@ -540,8 +552,11 @@ event checks it for replies, so polling only catches anything missed.
    The dashboard shows the four review slots, each with the PR it's working on or `Idle`.
 2. Files that are ignored, deleted or binary are skipped. Each remaining diff line is labelled
    with its new-file line number, so the model doesn't have to work out line numbers inside diff
-   hunks. Large diffs are split into parts that fit the context, and the parts' summaries are
-   combined at the end. If there's anything to review, the bot first posts a PR comment saying the
+   hunks. Large diffs are split into parts that fit the context, and no part carries more than
+   about 120,000 characters of diff (roughly 1,500 changed lines) however big the context is: a
+   model asked for everything wrong with a quarter of a large pull request looks at each piece
+   more closely than one asked about all of it. The parts' summaries are combined at the end. If
+   there's anything to review, the bot first posts a PR comment saying the
    review has started, with the commit, the start time (UTC), the model and the review skill.
    A PR with nothing reviewable gets no such comment. When the review is posted, the comment is
    edited to say so, with a link to it. If the review fails, the comment is edited to say that
@@ -566,10 +581,19 @@ event checks it for replies, so polling only catches anything missed.
    what's been found so far, until a pass finds nothing new at the *approval level* or above
    (at most 5 passes per part), so one review finds what matters rather than leaving it for later
    pushes. With approvals off, the *request-changes level* decides, and with both off, the
-   *comment level*. Less severe findings from any pass are still posted. On an automatic
-   re-review, the model is told which lines changed since the bot's last posted review, and only
-   findings on those lines (or within 3 lines of them) are kept: the rest of the PR was reviewed
-   then. Parts with no such changes aren't sent to the model again. A review asked for with
+   *comment level*. Less severe findings from any pass are still posted. A part with about 12,000
+   characters of diff or more (roughly 300 changed lines) always gets a second pass, even when the
+   first found nothing: the repeat pass says so and points the model at the defects a first read
+   skips (what a failed or interrupted step leaves behind, saved results used after the access
+   behind them was withdrawn, sibling entry points that skip a check, empty and boundary cases,
+   docs that overstate). When the diff was split into several parts and the model has the tools, one
+   more pass follows: it gets a map of the lines each part changed, what each part's review said
+   and found, and no diff, and follows the changes that cross from one part to another. If that
+   pass fails, the review keeps what the parts found. On an automatic re-review, the model is told
+   which lines changed since the bot's last posted review, and only findings on those lines (or
+   within 3 lines of them) are kept: the rest of the PR was reviewed then, which is why the first
+   review is the one that gets the second look and the cross-part pass, and a re-review gets
+   neither. Parts with no such changes aren't sent to the model again. A review asked for with
    **Review now**, or the first one the bot posts on a PR, covers everything. The bot
    checks each finding's file and line against the diff, moving it to the nearest changed line
    up to 3 lines away if needed. It drops findings the bot already raised in an earlier review,

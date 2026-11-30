@@ -345,10 +345,21 @@ type plan struct {
 	reviewed int
 }
 
+// maxPartChars is the most diff one part carries, however much room the model
+// has. A model asked for everything wrong with 250,000 characters of diff in
+// one answer looks at each piece less closely than one asked about a quarter
+// of it: on a 10,000-line pull request, two parts were reviewed once each and
+// came back clean. Smaller parts cost more requests, but only for a pull
+// request this big. A single hunk, or a file that has to be one, can still be
+// larger (up to the budget).
+const maxPartChars = 120_000
+
 // buildPlan filters the PR files and packs their annotated hunks into
-// batches that each fit the model's context budget (in characters).
+// batches that each fit the model's context budget (in characters), and
+// maxPartChars.
 func buildPlan(st settings.Settings, files []github.PRFile, budget int) plan {
 	p := plan{files: map[string]*diff.File{}}
+	soft := min(budget, maxPartChars) // where a part is closed and the next one starts
 	ignore := compileGlobs(st.Review.IgnorePatterns)
 	type unit struct {
 		path, text string
@@ -393,7 +404,7 @@ func buildPlan(st settings.Settings, files []github.PRFile, budget int) plan {
 			if len(header)+len(ht) > budget {
 				ht = textutil.Truncate(ht, budget-len(header)-64) + "\n(hunk truncated)\n"
 			}
-			if has && len(cur)+len(ht) > budget {
+			if has && len(cur)+len(ht) > soft {
 				units = append(units, unit{f.Filename, cur, spans})
 				cur, has, spans = header+"(continued)\n", false, nil
 			}
@@ -409,7 +420,7 @@ func buildPlan(st settings.Settings, files []github.PRFile, budget int) plan {
 	}
 	var cur batch
 	for _, u := range units {
-		if cur.text != "" && len(cur.text)+len(u.text) > budget {
+		if cur.text != "" && len(cur.text)+len(u.text) > soft {
 			p.batches = append(p.batches, cur)
 			cur = batch{}
 		}
@@ -652,7 +663,9 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 		return nil, fmt.Errorf("model context (%d tokens) is too small for the skill and PR description; raise 'Context tokens' in Settings or shorten the skill", st.LLM.ContextTokens)
 	}
 	p := buildPlan(st, files, budget)
-	if sent := b.addFileContents(ctx, rt, &p, files, budget); len(sent) > 0 {
+	// The whole files beside a part's diff are context, not what is under
+	// review: they don't get to grow a part back to the size the cap removed.
+	if sent := b.addFileContents(ctx, rt, &p, files, min(budget, 2*maxPartChars)); len(sent) > 0 {
 		fmt.Fprintf(&raw, "full files sent: %s\n\n", strings.Join(sent, ", "))
 	}
 	rec.Batches = len(p.batches)
@@ -734,7 +747,7 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 		go func() {
 			defer wg.Done()
 			passes[k] = b.reviewPass(ctx, st, pr, lc, len(lcs) > 1, p, reviewInputs{rt: rt.fork(), system: system, header: header,
-				mine: mine, seed: carried, scope: scope, listRoom: listRoom, toolRoom: toolRoom})
+				mine: mine, seed: carried, scope: scope, listRoom: listRoom, toolRoom: toolRoom, mapRoom: budget})
 		}()
 	}
 	wg.Wait()
@@ -880,6 +893,7 @@ type reviewInputs struct {
 	seed     []finding              // found already: held from the last review
 	scope    *reviewScope           // a re-review's: the changes since the last review (nil: everything)
 	listRoom int                    // characters for the lists of findings so far
+	mapRoom  int                    // characters for the map of what each part changed, in the pass over how they fit together: the room a part's diff has, which that request has no diff to use
 	toolRoom int                    // characters for tool results
 }
 
@@ -942,6 +956,41 @@ func (b *Bot) reviewPass(ctx context.Context, st settings.Settings, pr *store.PR
 			ps.err = errEmptyReview
 		}
 	}()
+	// take adds what a model reported to the review, and says how many of its
+	// findings are new at a level that sends the part through another pass.
+	take := func(out modelOutput) (fresh int) {
+		for _, f := range out.Comments {
+			f.Seen, f.SeenPath = "", "" // set when it's held, not by the model
+			f, ok := normFinding(p, f)
+			if !ok {
+				continue
+			}
+			said = true // even if posted before or off the changes: the model did review
+			if isDuplicate(f, in.mine) {
+				continue
+			}
+			if !in.scope.covers(f) {
+				outside++
+				continue
+			}
+			if k := sameIndex(f, all); k >= 0 {
+				// Found again, but more severe: passed on too, so the
+				// review counts the issue at this level (see
+				// prepareFindings). It's not news, so passes don't go on.
+				if settings.SeverityRank(f.Severity) < settings.SeverityRank(all[k].Severity) {
+					all[k].Severity = f.Severity
+					ps.findings = append(ps.findings, f)
+				}
+				continue
+			}
+			all = append(all, f)
+			ps.findings = append(ps.findings, f)
+			if settings.SeverityRank(f.Severity) <= maxRank {
+				fresh++
+			}
+		}
+		return fresh
+	}
 	for i, bt := range p.batches {
 		if !in.scope.touches(bt) {
 			fmt.Fprintf(&raw, "===== part %d/%d: unchanged since %s, so not reviewed again =====\n\n", i+1, len(p.batches), short(in.scope.since))
@@ -987,43 +1036,70 @@ func (b *Bot) reviewPass(ctx context.Context, st settings.Settings, pr *store.PR
 					ps.summaries, summarized = append(ps.summaries, s), true
 				}
 			}
-			fresh := 0
-			for _, f := range out.Comments {
-				f.Seen, f.SeenPath = "", "" // set when it's held, not by the model
-				f, ok := normFinding(p, f)
-				if !ok {
-					continue
-				}
-				said = true // even if posted before or off the changes: the model did review
-				if isDuplicate(f, in.mine) {
-					continue
-				}
-				if !in.scope.covers(f) {
-					outside++
-					continue
-				}
-				if k := sameIndex(f, all); k >= 0 {
-					// Found again, but more severe: passed on too, so the
-					// review counts the issue at this level (see
-					// prepareFindings). It's not news, so passes don't go on.
-					if settings.SeverityRank(f.Severity) < settings.SeverityRank(all[k].Severity) {
-						all[k].Severity = f.Severity
-						ps.findings = append(ps.findings, f)
-					}
-					continue
-				}
-				all = append(all, f)
-				ps.findings = append(ps.findings, f)
-				if settings.SeverityRank(f.Severity) <= maxRank {
-					fresh++
-				}
-			}
-			if fresh == 0 {
+			if fresh := take(out); fresh == 0 && pass >= minPasses(bt, in.scope) {
 				break
 			}
 		}
 	}
+	// Each part had its own review, by a model that saw only that part. What
+	// no part shows, the problems between them, is looked for here.
+	if ps.err == nil && reviewed && in.scope == nil && len(p.batches) > 1 && in.rt.on() {
+		b.integrationPass(ctx, st, pr, lc, many, p, in, all, &ps, &raw, take)
+	}
 	return ps
+}
+
+// secondLookChars is how much diff a part must hold for a first pass that
+// finds nothing not to be the last. A clean answer about a few lines is
+// usually right. A clean answer about hundreds of lines, in one reply, is what
+// a review that skimmed looks like: the pass that follows says so, and points
+// at the kinds of defect a first read skips.
+const secondLookChars = 12_000
+
+// minPasses is how many passes a part gets even when the first finds nothing.
+// A re-review only keeps findings on what changed since the last one, so it
+// doesn't pay for a second look at a part: the code it didn't change had its
+// look in the first review.
+func minPasses(bt batch, scope *reviewScope) int {
+	if scope == nil && len(bt.text) >= secondLookChars {
+		return 2
+	}
+	return 1
+}
+
+// integrationPass is one more review of a pull request that was split into
+// parts. It gets a map of what each part changed and what the parts' own
+// reviewers found, no diff, and the tools, to follow the changes that cross
+// from one part to another: a part's reviewer can only be as good as the part
+// it saw, and on a large pull request the first review's own summary named
+// cross-part integration as what remained unchecked. A failed pass keeps what
+// the parts found, as a failed later pass of a part does.
+func (b *Bot) integrationPass(ctx context.Context, st settings.Settings, pr *store.PR, lc modelClient, many bool,
+	p plan, in reviewInputs, all []finding, ps *reviewPass, raw *strings.Builder, take func(modelOutput) int) {
+	label := fmt.Sprintf("how the %d parts fit together", len(p.batches))
+	if many {
+		label = lc.Label() + ", " + label
+	} else {
+		b.setCurrent(ctx, pr, "Reviewing %s#%d (%s)", pr.Repo, pr.Number, label)
+	}
+	var found, paths []string
+	for _, f := range all {
+		found = append(found, findingLine(f))
+	}
+	for _, bt := range p.batches {
+		paths = append(paths, bt.paths...)
+	}
+	user := integrationPrompt(in.header, p, ps.summaries, previousFor(in.mine, paths), found, in.listRoom, in.mapRoom)
+	var out modelOutput
+	usage, rawOut, err := b.chatTools(ctx, lc, st, in.rt, reviewSchema, "code_review", in.system, user, in.toolRoom, &out)
+	fmt.Fprintf(raw, "===== %s =====\n%s\n\n", label, rawOut)
+	ps.usage.PromptTokens += usage.PromptTokens
+	ps.usage.CompletionTokens += usage.CompletionTokens
+	if err != nil {
+		b.logf("warn", pr.Repo, pr.Number, "the review of how the parts fit together by %s failed, so the review has only what the parts found: %v", lc.Label(), err)
+		return
+	}
+	take(out)
 }
 
 // reviewEvent picks the review's event from the open findings: blocking at
