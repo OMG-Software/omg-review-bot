@@ -336,6 +336,8 @@ type fakeLLM struct {
 	failOffer   int              // the Nth request offering tools fails with a 500 (0: none)
 	prose       int              // tool-offering requests answered in prose instead of JSON
 	proseText   string           // what they say; "" = a sentence of prose
+	reviewCalls int              // code reviews asked for
+	hangAfter   int              // reviews past this many never answer: the server waits for the client to give up (0: none)
 }
 
 func (l *fakeLLM) handler(t *testing.T) http.Handler {
@@ -430,6 +432,13 @@ func (l *fakeLLM) handler(t *testing.T) http.Handler {
 		case "code_review":
 			if strings.Contains(user, "go.sum") {
 				t.Errorf("ignored file go.sum was sent to the model")
+			}
+			l.reviewCalls++
+			if l.hangAfter > 0 && l.reviewCalls > l.hangAfter {
+				l.mu.Unlock()
+				<-r.Context().Done()
+				l.mu.Lock() // the deferred unlock needs it held
+				return
 			}
 			reply := l.review
 			if len(l.reviews) > 0 {

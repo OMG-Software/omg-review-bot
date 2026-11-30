@@ -107,44 +107,64 @@ func TestRefusedResolveIsNotRepeated(t *testing.T) {
 	}
 }
 
-func TestWithReserve(t *testing.T) {
+func TestLeaveReserve(t *testing.T) {
 	bg := context.Background()
-	if got, release := withReserve(bg, time.Minute); got != bg {
-		t.Error("a context with no deadline was replaced")
+	if got, stop := leaveReserve(bg, time.Minute); got != bg {
+		t.Error("a context with no deadline was changed")
 	} else {
-		release()
+		stop()
 	}
 
-	roomy, cancel := context.WithTimeout(bg, time.Hour)
+	// Time to spare: the work ends the reserve before the job does, and the
+	// job's own context, the one posting uses, is left as it was.
+	job, cancelJob := context.WithTimeout(bg, time.Hour)
+	defer cancelJob()
+	jobEnd, _ := job.Deadline()
+	work, stop := leaveReserve(job, time.Minute)
+	defer stop()
+	if workEnd, ok := work.Deadline(); !ok || jobEnd.Sub(workEnd) != time.Minute {
+		t.Errorf("work ends %v before the job, want a minute", jobEnd.Sub(workEnd))
+	}
+	if end, _ := job.Deadline(); !end.Equal(jobEnd) || job.Err() != nil {
+		t.Error("the job's context was changed")
+	}
+
+	// The bot stopping reaches the work and the job alike.
+	cancelJob()
+	if work.Err() == nil || job.Err() == nil {
+		t.Errorf("after the job was cancelled: work %v, job %v", work.Err(), job.Err())
+	}
+
+	// No more time than the reserve: there's no work to cut.
+	tight, cancelTight := context.WithTimeout(bg, time.Second)
+	defer cancelTight()
+	if got, stop := leaveReserve(tight, time.Minute); got != tight {
+		t.Error("a context with less time than the reserve was changed")
+	} else {
+		stop()
+	}
+}
+
+// A model that stops answering takes the time the work was given, not the
+// time kept for posting: what the earlier pass found is still posted, and the
+// review isn't retried from the start.
+func TestReviewPostsWhatItFoundWhenTheModelRunsOutOfTime(t *testing.T) {
+	old := postReserve
+	postReserve = 2 * time.Second
+	t.Cleanup(func() { postReserve = old })
+
+	e := newReviewEnv(t, reviewOf(divFinding), noApproval)
+	e.lm.hangAfter = 1                                       // the first pass answers; the pass for what it found never does
+	ctx, cancel := context.WithTimeout(e.ctx, 5*time.Second) // the work gets 3 of them
 	defer cancel()
-	if got, release := withReserve(roomy, time.Minute); got != roomy {
-		t.Error("a context with time to spare was replaced")
-	} else {
-		release()
-	}
+	e.b.pollOnce(ctx)
+	drain(ctx, e.b)
 
-	// Time is nearly or wholly spent: posting gets the reserve, whatever the
-	// job's deadline says.
-	for name, d := range map[string]time.Duration{"nearly spent": time.Second, "spent": time.Nanosecond} {
-		short, cancel := context.WithTimeout(bg, d)
-		<-time.After(2 * time.Millisecond)
-		got, release := withReserve(short, time.Minute)
-		if got.Err() != nil {
-			t.Errorf("%s: the reserve context is already over: %v", name, got.Err())
-		}
-		if dl, ok := got.Deadline(); !ok || time.Until(dl) < 50*time.Second {
-			t.Errorf("%s: deadline = %v, want about a minute away", name, dl)
-		}
-		release()
-		cancel()
+	if len(e.gh.reviews) != 1 || len(e.gh.reviews[0].Comments) != 1 {
+		pr, _ := e.st.GetPR("acme/web", 7)
+		t.Fatalf("reviews = %+v, want the first pass's finding posted; PR = %+v", e.gh.reviews, pr)
 	}
-
-	// Stopped on purpose (the bot shutting down): no more time.
-	stopped, stop := context.WithTimeout(bg, time.Hour)
-	stop()
-	got, release := withReserve(stopped, time.Minute)
-	defer release()
-	if got.Err() == nil {
-		t.Error("a cancelled context got time to carry on")
+	if pr, _ := e.st.GetPR("acme/web", 7); pr == nil || pr.Status != "reviewed" || pr.Attempts != 0 {
+		t.Errorf("PR = %+v, want reviewed with no failed attempt", pr)
 	}
 }
