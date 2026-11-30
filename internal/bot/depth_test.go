@@ -423,8 +423,11 @@ func TestMinPasses(t *testing.T) {
 	}
 }
 
-// A part of a few hundred lines that comes back clean is looked at again,
-// and told that nothing found is the doubtful answer. A small one isn't.
+// linesFor is how many lines of addedPatch make a diff of about chars.
+func linesFor(chars int) int { return chars*1000/len(addedPatch(1000)) + 1 }
+
+// A part of several hundred lines that comes back clean is looked at again,
+// and told that nothing found is the doubtful answer. A smaller one isn't.
 func TestCleanLargePartGetsASecondLook(t *testing.T) {
 	e := newReviewEnv(t, reviewOf(), noApproval)
 	e.b.pollOnce(e.ctx)
@@ -434,7 +437,7 @@ func TestCleanLargePartGetsASecondLook(t *testing.T) {
 	}
 
 	e = newReviewEnv(t, reviewOf(), noApproval)
-	e.gh.extraFiles = []any{addedFile("big.go", 200)} // about 22,000 characters
+	e.gh.extraFiles = []any{addedFile("big.go", linesFor(secondLookChars+5_000))}
 	e.b.pollOnce(e.ctx)
 	drain(e.ctx, e.b)
 	prompts := e.lm.prompts["code_review"]
@@ -451,6 +454,53 @@ func TestCleanLargePartGetsASecondLook(t *testing.T) {
 	}
 	if strings.Contains(prompts[1], "how the parts fit together") || strings.Contains(prompts[1], "split into") {
 		t.Errorf("a single part got the cross-part prompt")
+	}
+}
+
+// An ordinary pull request, bigger than a few lines but short of the deep
+// look, is reviewed once when the model finds nothing, and when it does find
+// something the next pass is the plain "look again", not the long checklist
+// that sends the model through every changed function with its tools: each
+// pass of that costs minutes on a model that reasons.
+func TestOrdinaryPullRequestIsNotReviewedDeeply(t *testing.T) {
+	// Twice what used to be enough for a second look (12,000 characters).
+	mid := linesFor(24_000)
+
+	e := newReviewEnv(t, reviewOf(), noApproval)
+	e.gh.extraFiles = []any{addedFile("mid.go", mid)}
+	e.b.pollOnce(e.ctx)
+	drain(e.ctx, e.b)
+	if n := len(e.lm.prompts["code_review"]); n != 1 {
+		t.Fatalf("a clean diff of %d lines took %d requests, want 1", mid, n)
+	}
+
+	e = newReviewEnv(t, reviewOf(), noApproval)
+	e.gh.extraFiles = []any{addedFile("mid.go", mid)}
+	e.lm.reviews = []string{reviewOf(divFinding), reviewOf()}
+	e.b.pollOnce(e.ctx)
+	drain(e.ctx, e.b)
+	prompts := e.lm.prompts["code_review"]
+	if len(prompts) != 2 {
+		t.Fatalf("a diff of %d lines with one finding took %d requests, want 2", mid, len(prompts))
+	}
+	if !strings.Contains(prompts[1], "This is pass 2") || !strings.Contains(prompts[1], "error handling, edge cases") {
+		t.Errorf("the repeat pass is not the plain look again:\n%s", prompts[1])
+	}
+	for _, deep := range []string{"If a later step fails after an earlier one succeeded", "Go through the changed functions one by one"} {
+		if strings.Contains(prompts[1], deep) {
+			t.Errorf("an ordinary diff's repeat pass carries the deep checklist (%q)", deep)
+		}
+	}
+
+	// A large one's repeat pass does carry it, after a first pass that found something.
+	e = newReviewEnv(t, reviewOf(), noApproval)
+	e.gh.extraFiles = []any{addedFile("big.go", linesFor(secondLookChars+5_000))}
+	e.lm.reviews = []string{reviewOf(divFinding), reviewOf(), reviewOf()}
+	e.b.pollOnce(e.ctx)
+	drain(e.ctx, e.b)
+	prompts = e.lm.prompts["code_review"]
+	if len(prompts) < 2 || !strings.Contains(prompts[1], "If a later step fails after an earlier one succeeded") {
+		t.Errorf("a large diff's repeat pass lacks the deep checklist (%d requests)", len(prompts))
 	}
 }
 
