@@ -21,6 +21,24 @@ import (
 var errSkip = errors.New("review skipped")
 var errAlreadyReviewed = errors.New("commit already reviewed")
 
+// postReserve is the time a review's job keeps for posting what the model's
+// work found: the work gives up this long before the job's own time ends.
+// (A variable so a test can shorten it.)
+var postReserve = 5 * time.Minute
+
+// leaveReserve returns ctx with its deadline moved reserve earlier, for work
+// that must leave time for what follows. A review that waited out several model
+// timeouts is still worth posting, and a retry would pay for all of it again.
+// What follows runs on ctx itself, so its deadline is the job's and the bot
+// stopping reaches it. With no deadline, or no more time than the reserve, ctx
+// is returned as it is: a job that short has no work to cut.
+func leaveReserve(ctx context.Context, reserve time.Duration) (context.Context, context.CancelFunc) {
+	if dl, ok := ctx.Deadline(); ok && time.Until(dl) > reserve {
+		return context.WithDeadline(ctx, dl.Add(-reserve))
+	}
+	return ctx, func() {}
+}
+
 // Conservative estimate: code tokenizes denser than prose.
 const charsPerToken = 3
 
@@ -510,6 +528,11 @@ func listOrNone(ss []string) string {
 // qn is the review's queued comment (nil if none): reviewPR claims it once it
 // can see the review through, and turns it into the review notice.
 func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, qn *queuedNotice, force bool) (reviewed *github.PullRequest, err error) {
+	// The work below gives up postReserve before the job's time ends (see
+	// leaveReserve); posting what it found uses postCtx, the job's own context.
+	postCtx := ctx
+	ctx, stop := leaveReserve(ctx, postReserve)
+	defer stop()
 	app, err := b.getApp(ctx, st)
 	if err != nil {
 		return nil, err
@@ -817,7 +840,7 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 			drafts = append(drafts, github.DraftComment{Path: f.Path, Line: f.Line, Side: "RIGHT", Body: commentBody(f)})
 		}
 		req := github.ReviewRequest{CommitID: head, Body: reviewBody(ri), Event: event, Comments: drafts}
-		rv, err := cl.CreateReview(ctx, pr.Repo, pr.Number, req)
+		rv, err := cl.CreateReview(postCtx, pr.Repo, pr.Number, req)
 		return rv, drafts, err
 	}
 	// The held findings are saved before the review that promises them is
@@ -867,7 +890,7 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 	}
 	// A change request can only be standing if the bot reviewed the PR before,
 	// so a first review skips listing the reviews just to find none.
-	b.dismissStanding(ctx, st, cl, pr, login, standing{
+	b.dismissStanding(postCtx, st, cl, pr, login, standing{
 		withdrawApproval: st.Review.ApprovalOn() && blocking > 0, blocking: blocking,
 		liftRequest: requesting == 0 && event != "APPROVE" && pr.ReviewedSHA != "",
 	}, nil)

@@ -2,6 +2,7 @@ package bot
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -19,10 +20,27 @@ type botThread struct {
 	nodeID   string // GraphQL thread ID; "" when unknown
 	resolved bool
 	replies  []int64 // people's replies since the bot last spoke in the thread (see noteReplies)
+	// confirmed: the bot's last word in the thread says the finding is fixed
+	// (see isFixNote). The bot said it, and the thread is still open: closing
+	// it failed, so it is not said again.
+	confirmed bool
+}
+
+// The starts of the replies that close a finding as fixed.
+const (
+	confirmedFixedNote = "✅ Confirmed fixed in `"
+	resolvedAsOfNote   = "✅ Resolved as of `"
+)
+
+// isFixNote reports whether body is one of the bot's replies closing a
+// finding as fixed.
+func isFixNote(body string) bool {
+	return strings.HasPrefix(body, confirmedFixedNote) || strings.HasPrefix(body, resolvedAsOfNote)
 }
 
 // noteReplies records, for each thread, the replies people posted since the
-// bot last spoke in it. Other bots' replies aren't counted.
+// bot last spoke in it, and whether its last word was a fix note. Other bots'
+// replies aren't counted.
 func noteReplies(threads []botThread, comments []github.ReviewComment, login string) {
 	idx := make(map[int64]int, len(threads))
 	for i, t := range threads {
@@ -40,9 +58,11 @@ func noteReplies(threads []botThread, comments []github.ReviewComment, login str
 		switch {
 		case c.User.Login == login:
 			threads[i].replies = nil
+			threads[i].confirmed = isFixNote(c.Body)
 		case isBotUser(c.User):
 		default:
 			threads[i].replies = append(threads[i].replies, c.ID)
+			threads[i].confirmed = false
 		}
 	}
 }
@@ -130,17 +150,33 @@ func countLevels(level string, sevs []string) int {
 	return n
 }
 
+// logResolveDenied says that GitHub won't let the bot resolve review threads,
+// and what that means. A job says it once, for the first thread, not for each.
+func (b *Bot) logResolveDenied(pr *store.PR, root *github.ReviewComment, err error) {
+	b.logf("warn", pr.Repo, pr.Number, "could not close the finding on %s:%d: %v. Findings confirmed fixed stay open (which can hold up approving) until someone resolves them; the other threads of this job aren't tried. Check the GitHub App's permissions on %s's installation.",
+		root.Path, root.AnyLine(), err, strings.SplitN(pr.Repo, "/", 2)[0])
+}
+
 // replyAndResolve replies in a finding's thread, then marks it resolved.
 // Without a reply the thread is left open, so a resolution is never silent.
 // The exception is a thread someone has answered since the bot last spoke
 // ("Fixed in …"): that answer already says why it's resolved, so the thread
 // is resolved without another comment, and the answer isn't replied to
 // later either.
-func (b *Bot) replyAndResolve(ctx context.Context, cl *github.Client, pr *store.PR, t *botThread, text string) error {
-	if len(t.replies) == 0 {
+// A thread whose last word is already the bot's own fix note isn't answered
+// again: its resolving failed last time, and replying once more on each try
+// would pile the same note up in it.
+// With noResolve the thread is only answered: a refusal to resolve threads has
+// already come, so asking again would only get it again.
+func (b *Bot) replyAndResolve(ctx context.Context, cl *github.Client, pr *store.PR, t *botThread, text string, noResolve bool) error {
+	if len(t.replies) == 0 && !t.confirmed {
 		if _, err := cl.ReplyToReviewComment(ctx, pr.Repo, pr.Number, t.root.ID, text); err != nil {
 			return fmt.Errorf("reply: %w", err)
 		}
+		t.confirmed = true
+	}
+	if noResolve {
+		return github.ErrThreadAccess
 	}
 	if err := cl.ResolveReviewThread(ctx, t.nodeID); err != nil {
 		return fmt.Errorf("resolve thread: %w", err)
@@ -242,9 +278,18 @@ func (b *Bot) verifyFixes(ctx context.Context, st settings.Settings, lc llm.Clie
 		byPath[p] = append(byPath[p], i)
 	}
 
+	denied := false // GitHub refused to resolve a thread: the others aren't tried
 	resolve := func(i int, text string) {
 		t := &threads[i]
-		if err := b.replyAndResolve(ctx, cl, pr, t, text); err != nil {
+		err := b.replyAndResolve(ctx, cl, pr, t, text, denied)
+		if errors.Is(err, github.ErrThreadAccess) {
+			if !denied {
+				denied = true
+				b.logResolveDenied(pr, t.root, err)
+			}
+			return
+		}
+		if err != nil {
 			b.logf("warn", pr.Repo, pr.Number, "could not close the finding on %s:%d: %v", t.root.Path, t.root.AnyLine(), err)
 			return
 		}
@@ -261,7 +306,7 @@ func (b *Bot) verifyFixes(ctx context.Context, st settings.Settings, lc llm.Clie
 				why = "the pull request now deletes this file"
 			}
 			for _, i := range idx {
-				resolve(i, fmt.Sprintf("✅ Resolved as of `%s`: %s, so this finding no longer applies.", short(head), why))
+				resolve(i, fmt.Sprintf("%s%s`: %s, so this finding no longer applies.", resolvedAsOfNote, short(head), why))
 			}
 			continue
 		}
@@ -309,7 +354,7 @@ func (b *Bot) verifyFixes(ctx context.Context, st settings.Settings, lc llm.Clie
 			}
 			delete(want, r.ID) // one reply per thread even if the model repeats an id
 			reason := sanitizeModelText(textutil.Truncate(r.Reason, 500))
-			text := fmt.Sprintf("✅ Confirmed fixed in `%s`.", short(head))
+			text := fmt.Sprintf("%s%s`.", confirmedFixedNote, short(head))
 			if reason != "" {
 				text = afterPrefix(text, reason)
 			}
