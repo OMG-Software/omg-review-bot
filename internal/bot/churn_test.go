@@ -133,6 +133,39 @@ func TestNoteRepliesSinceBotSpoke(t *testing.T) {
 	}
 }
 
+// A thread whose last word is the bot's own fix note (its resolving failed) is
+// marked, so the next try doesn't say it again. A person's answer, or any other
+// reply of the bot's, takes the mark off.
+func TestNoteRepliesSeesFixNote(t *testing.T) {
+	c := func(id, parent int64, login, kind, body string) github.ReviewComment {
+		return github.ReviewComment{ID: id, InReplyToID: parent, User: github.User{Login: login, Type: kind}, Body: body, CreatedAt: time.Now()}
+	}
+	cs := []github.ReviewComment{
+		c(1, 0, botLogin, "Bot", "**[P2]** Division by zero"),
+		c(2, 1, botLogin, "Bot", "✅ Confirmed fixed in `abc123`. The divisor is checked."),
+	}
+	confirmed := func() bool {
+		threads := []botThread{{root: &cs[0]}}
+		noteReplies(threads, cs, botLogin)
+		return threads[0].confirmed
+	}
+	if !confirmed() {
+		t.Error("a thread ending in the bot's fix note isn't marked")
+	}
+	cs = append(cs, c(3, 1, "alice", "User", "I don't think so."))
+	if confirmed() {
+		t.Error("a thread a person answered after the fix note is still marked")
+	}
+	cs = append(cs, c(4, 1, botLogin, "Bot", "Looking again, the divisor can still be zero."))
+	if confirmed() {
+		t.Error("the bot's ordinary reply counts as a fix note")
+	}
+	cs = append(cs, c(5, 1, botLogin, "Bot", "✅ Resolved as of `def456`: the pull request now deletes this file, so this finding no longer applies."))
+	if !confirmed() {
+		t.Error(`a "Resolved as of" note isn't a fix note`)
+	}
+}
+
 // A re-review raises new findings only on the code changed since the last
 // review, says so in the prompt and the review, and edits the PR's one
 // review notice instead of posting another.

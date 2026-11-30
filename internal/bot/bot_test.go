@@ -70,6 +70,8 @@ type fakeGitHub struct {
 	perms         map[string]string // login -> repository permission; others have "read"
 	permCalls     int               // repository permission lookups
 	extraDocs     map[string]string // more files in the repository's tree, read like the guideline docs
+	denyResolve   bool              // resolving a thread is refused: the App's installation isn't allowed to
+	resolveTries  int               // requests to resolve a thread, refused or not
 }
 
 // projectDocs are the repository's guideline files in the fake.
@@ -282,6 +284,11 @@ func (f *fakeGitHub) handler(t *testing.T) http.Handler {
 			}
 			_ = json.NewDecoder(r.Body).Decode(&q)
 			if strings.Contains(q.Query, "resolveReviewThread") {
+				f.resolveTries++
+				if f.denyResolve {
+					send(map[string]any{"errors": []any{map[string]any{"type": "FORBIDDEN", "message": "Resource not accessible by integration"}}})
+					return
+				}
 				id, _ := q.Variables["id"].(string)
 				f.resolves = append(f.resolves, id)
 				var root int64

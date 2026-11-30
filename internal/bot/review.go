@@ -21,6 +21,23 @@ import (
 var errSkip = errors.New("review skipped")
 var errAlreadyReviewed = errors.New("commit already reviewed")
 
+// postReserve is the time posting a finished review may take, even when the
+// model's work has used up the job's.
+const postReserve = 5 * time.Minute
+
+// withReserve returns ctx, or when less than reserve of its time is left (or
+// it has run out), a context of reserve more that doesn't end with ctx's
+// deadline. A review that waited out several model timeouts is still worth
+// posting, and a retry would pay for all of it again. One that was cancelled
+// (the bot stopping) isn't given more time.
+func withReserve(ctx context.Context, reserve time.Duration) (context.Context, context.CancelFunc) {
+	dl, ok := ctx.Deadline()
+	if !ok || errors.Is(ctx.Err(), context.Canceled) || (ctx.Err() == nil && time.Until(dl) >= reserve) {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(context.WithoutCancel(ctx), reserve)
+}
+
 // Conservative estimate: code tokenizes denser than prose.
 const charsPerToken = 3
 
@@ -810,6 +827,10 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 	if scope != nil {
 		ri.since = scope.since
 	}
+	// The model work is over. Posting what it found gets its own time if the
+	// job's is nearly spent (see withReserve).
+	ctx, release := withReserve(ctx, postReserve)
+	defer release()
 	post := func(ri reviewInfo, event string) (*github.Review, []github.DraftComment, error) {
 		ri.verdict = verdictLine(st, event, blocking, requesting)
 		drafts := make([]github.DraftComment, 0, len(ri.inline))

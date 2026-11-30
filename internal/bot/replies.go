@@ -100,7 +100,11 @@ func (b *Bot) replyThreads(ctx context.Context, st settings.Settings, mc *jobCli
 	waiting := 0
 
 	var threadStates map[int64]github.ReviewThread // fetched on first need
+	denied := false                                // GitHub refused to resolve a thread: the others aren't tried
 	resolveThread := func(root *github.ReviewComment) {
+		if denied {
+			return
+		}
 		if threadStates == nil {
 			threadStates = map[int64]github.ReviewThread{}
 			ts, err := cl.ReviewThreads(ctx, pr.Repo, pr.Number)
@@ -116,6 +120,11 @@ func (b *Bot) replyThreads(ctx context.Context, st settings.Settings, mc *jobCli
 			return
 		}
 		if err := cl.ResolveReviewThread(ctx, t.ID); err != nil {
+			if errors.Is(err, github.ErrThreadAccess) {
+				denied = true
+				b.logResolveDenied(pr, root, err)
+				return
+			}
 			b.logf("warn", pr.Repo, pr.Number, "could not resolve the thread on %s:%d: %v", root.Path, root.AnyLine(), err)
 			return
 		}
