@@ -177,6 +177,59 @@ func TestReviewWithoutACodeRabbitConfig(t *testing.T) {
 	}
 }
 
+// Braces are alternatives in a glob, in every list of patterns, as CodeRabbit's
+// config writes them. Braces that don't make a choice are just characters.
+func TestBraceGlobs(t *testing.T) {
+	for _, c := range []struct {
+		pat, path string
+		want      bool
+	}{
+		{"docs/*.{md,mdx}", "docs/rules.md", true},
+		{"docs/*.{md,mdx}", "docs/rules.mdx", true},
+		{"docs/*.{md,mdx}", "docs/rules.txt", false},
+		{"docs/*.{md,mdx}", "docs/a/rules.md", false},
+		{"*.{lock,sum}", "go.sum", true},
+		{"*.{lock,sum}", "a/b/yarn.lock", true},
+		{"*.{lock,sum}", "main.go", false},
+		{"{src,lib}/**/*.go", "src/a/b.go", true},
+		{"{src,lib}/**/*.go", "lib/x.go", true},
+		{"{src,lib}/**/*.go", "pkg/x.go", false},
+		{"{a,{b,c}}/x.go", "a/x.go", true},
+		{"{a,{b,c}}/x.go", "c/x.go", true},
+		{"{a,{b,c}}/x.go", "d/x.go", false},
+		{"{x}.md", "{x}.md", true}, // no comma: no choice to make
+		{"{x}.md", "x.md", false},
+		{"{a,b.md", "{a,b.md", true}, // never closed
+		{"{a,b.md", "a", false},
+	} {
+		if got := matchAny(compileGlobs([]string{c.pat}), c.path); got != c.want {
+			t.Errorf("%q matches %q = %v, want %v", c.pat, c.path, got, c.want)
+		}
+	}
+}
+
+// A brace pattern in a config reaches the files it names, each alternative.
+func TestBraceGlobInAConfigSelectsEveryAlternative(t *testing.T) {
+	e := newReviewEnv(t, reviewOf(), noApproval)
+	e.gh.extraDocs = map[string]string{
+		".coderabbit.yaml": "knowledge_base:\n  code_guidelines:\n    filePatterns:\n      - \"docs/rules.{md,mdx}\"\n",
+		"docs/rules.md":    "Plain rules.",
+		"docs/rules.mdx":   "Rich rules.",
+		"docs/rules.txt":   "Text rules.",
+	}
+	e.b.pollOnce(e.ctx)
+	drain(e.ctx, e.b)
+	sys := e.lm.systems["code_review"][0]
+	for _, want := range []string{"## File: docs/rules.md", "Plain rules.", "## File: docs/rules.mdx", "Rich rules."} {
+		if !strings.Contains(sys, want) {
+			t.Errorf("review system prompt lacks %q", want)
+		}
+	}
+	if strings.Contains(sys, "Text rules.") {
+		t.Errorf("a file the brace pattern doesn't name was sent")
+	}
+}
+
 // Documents a config scopes to files a PR doesn't change are neither read nor
 // counted against the cap on how many files are: with more of them than the
 // cap, one that does apply must still get through.

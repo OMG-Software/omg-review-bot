@@ -518,7 +518,8 @@ bot fetches them and puts them in the prompt.
   repository already names as its coding rules, such as a security-rules doc that `AGENTS.md` only
   links to. An entry is a pattern, or `files:` with an optional `applyTo:`; with `applyTo` the doc
   is only sent when the PR changes a file it matches. `files` and `applyTo` take comma-separated
-  patterns (a comma inside braces stays in its pattern). These files add to the list above: with
+  patterns, and braces such as `docs/*.{md,mdx}` choose between alternatives (as in the other
+  pattern lists in Settings). These files add to the list above: with
   *Project guideline files* cleared, no guideline files are read at all, these included.
   `enabled: false` in the config's section turns this part off. Nothing else in the config is
   read, and one over 128 KiB is read up to its last whole line.
