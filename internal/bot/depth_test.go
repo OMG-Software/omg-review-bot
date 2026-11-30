@@ -504,6 +504,36 @@ func TestOrdinaryPullRequestIsNotReviewedDeeply(t *testing.T) {
 	}
 }
 
+// A repeat pass can begin with nothing to list for its part: what the pass
+// before found was in another part's file, or was held from an earlier review.
+// The prompt must not say issues are listed below then, in either mode.
+func TestRepeatPassWithNothingListedSaysSo(t *testing.T) {
+	ordinary := batch{text: strings.Repeat("x", secondLookChars-1)}
+	large := batch{text: strings.Repeat("x", secondLookChars)}
+	listed := []string{"main.go:11 [P2] Division by zero panics"}
+	const promise = "found the issues listed below"
+	for _, c := range []struct {
+		name  string
+		bt    batch
+		found []string
+		want  string
+		not   string
+	}{
+		{"an ordinary part with findings listed", ordinary, listed, promise, "found nothing"},
+		{"an ordinary part with none listed", ordinary, nil, "found nothing in this part's files", promise},
+		{"a large part with findings listed", large, listed, promise, "found nothing"},
+		{"a large part with none listed", large, nil, "found nothing", promise},
+	} {
+		got := batchPrompt("PR\n", 0, 2, c.bt, nil, c.found, 2, 1000, nil)
+		if !strings.Contains(got, c.want) {
+			t.Errorf("%s: the prompt lacks %q", c.name, c.want)
+		}
+		if strings.Contains(got, c.not) {
+			t.Errorf("%s: the prompt says %q", c.name, c.not)
+		}
+	}
+}
+
 // A pull request too big for one part is split by size, each part gets its
 // second look, and one more pass follows the changes across the parts,
 // with a map of what each changed and no diff.

@@ -98,7 +98,14 @@ func batchPrompt(header string, i, n int, bt batch, previous, found []string, pa
 	case pass > 1:
 		// The checklist above sends the model through every changed function
 		// with its tools: worth it on a large change, not on an ordinary one.
-		fmt.Fprintf(&sb, "\nThis is pass %d over the same code. Earlier passes found the issues listed below. Look again, carefully, for real issues they missed: other files and functions, and other angles (error handling, edge cases, concurrency, security, resource use, compatibility, tests). Report only issues not already listed. If there are none, return an empty \"comments\" array.\n", pass)
+		// found lists this part's findings only, and a pass goes on for a new
+		// finding in another part's file, or a held one: then nothing is
+		// listed below, and the prompt must not say there is.
+		earlier := "Earlier passes found the issues listed below."
+		if len(found) == 0 {
+			earlier = "Earlier passes found nothing in this part's files."
+		}
+		fmt.Fprintf(&sb, "\nThis is pass %d over the same code. %s Look again, carefully, for real issues they missed: other files and functions, and other angles (error handling, edge cases, concurrency, security, resource use, compatibility, tests). Report only issues not already listed. If there are none, return an empty \"comments\" array.\n", pass, earlier)
 	}
 	// This review's findings get up to half the room first: without them a
 	// later pass re-reports what's found and the passes stop early. The
