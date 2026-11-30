@@ -126,6 +126,18 @@ jobs:
             *:arm64)      pkg=pkgs/prbot-$TARGET-aarch64.rpm ;;
           esac
           echo "installing $pkg"
+          # Ubuntu's mirrors time out now and then. apt-get update still exits
+          # 0 then, but leaves no package lists, so the install fails because
+          # the CA bundle dependency can't be found. Retry the pair, so a
+          # mirror outage doesn't fail a release.
+          apt_install() {
+            for attempt in 1 2 3; do
+              apt-get update && apt-get install -y "./$1" && return 0
+              echo "apt attempt $attempt failed" >&2
+              sleep 15
+            done
+            return 1
+          }
           case "$PM" in
             dnf)    dnf install -y --nogpgcheck "./$pkg" ;;
             # zypper exits 106 when it installed the package but skipped a
@@ -134,7 +146,7 @@ jobs:
             zypper) zypper --non-interactive install --allow-unsigned-rpm "./$pkg" || [ $? -eq 106 ] ;;
             # The images ship without package lists, which apt and pacman
             # need to install the CA bundle dependency.
-            apt)    apt-get update && apt-get install -y "./$pkg" ;;
+            apt)    apt_install "$pkg" ;;
             pacman) pacman -Syu --noconfirm && pacman -U --noconfirm "./$pkg" ;;
           esac
 
