@@ -135,6 +135,7 @@
   <textarea name="rv_guidelines" rows="5" class="mono">{{lines $p.Review.GuidelineFiles}}</textarea>
   <small>The repository's own rules and conventions, read from the PR's base branch and applied in reviews and replies.
     A pattern with a <code>/</code> matches from the repository root. <code>CLAUDE.md</code> and <code>AGENTS.md</code> in a subdirectory only apply to PRs that change files under it.
+    Files that a <code>.coderabbit.yaml</code> lists under <code>knowledge_base.code_guidelines.filePatterns</code> are read too, whatever this list says.
     They get up to 15% of the model context.</small></label>
 {{end}}
 

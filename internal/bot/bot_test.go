@@ -69,6 +69,7 @@ type fakeGitHub struct {
 	people        []map[string]any  // PR conversation comments by people, listed before the bot's
 	perms         map[string]string // login -> repository permission; others have "read"
 	permCalls     int               // repository permission lookups
+	extraDocs     map[string]string // more files in the repository's tree, read like the guideline docs
 }
 
 // projectDocs are the repository's guideline files in the fake.
@@ -253,10 +254,17 @@ func (f *fakeGitHub) handler(t *testing.T) http.Handler {
 			for name := range projectDocs {
 				tree = append(tree, map[string]any{"path": name, "type": "blob"})
 			}
+			for name := range f.extraDocs {
+				tree = append(tree, map[string]any{"path": name, "type": "blob"})
+			}
 			send(map[string]any{"tree": tree, "truncated": false})
 		case strings.HasPrefix(p, "/repos/acme/web/contents/"):
 			name := strings.TrimPrefix(p, "/repos/acme/web/contents/")
-			if doc, ok := projectDocs[name]; ok {
+			doc, ok := projectDocs[name]
+			if !ok {
+				doc, ok = f.extraDocs[name]
+			}
+			if ok {
 				f.docRefs = append(f.docRefs, r.URL.Query().Get("ref"))
 				_, _ = io.WriteString(w, doc)
 				return
@@ -318,6 +326,7 @@ type fakeLLM struct {
 	toolResults []string         // "tool" messages the bot sent back
 	toolOffers  int              // requests that offered tools
 	refuseTools bool             // reject requests offering tools, as a server without tool support does
+	failOffer   int              // the Nth request offering tools fails with a 500 (0: none)
 	prose       int              // tool-offering requests answered in prose instead of JSON
 	proseText   string           // what they say; "" = a sentence of prose
 }
@@ -350,6 +359,11 @@ func (l *fakeLLM) handler(t *testing.T) http.Handler {
 		if len(req.Tools) > 0 {
 			kind = "code_review"
 			l.toolOffers++
+			if l.failOffer > 0 && l.toolOffers == l.failOffer {
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = io.WriteString(w, `{"error":"the model server fell over"}`)
+				return
+			}
 			if l.refuseTools {
 				w.WriteHeader(http.StatusBadRequest)
 				_, _ = io.WriteString(w, `{"error":"model does not support tools"}`)
