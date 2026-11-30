@@ -1040,8 +1040,9 @@ func (b *Bot) reviewPass(ctx context.Context, st settings.Settings, pr *store.PR
 			}
 			user := batchPrompt(in.header, i, len(p.batches), bt, previousFor(in.mine, bt.paths), found, pass, in.listRoom, in.scope)
 			var out modelOutput
+			began := time.Now()
 			usage, rawOut, err := b.chatTools(ctx, lc, st, in.rt, reviewSchema, "code_review", in.system, user, in.toolRoom, &out)
-			fmt.Fprintf(&raw, "===== %s =====\n%s\n\n", label, rawOut)
+			fmt.Fprintf(&raw, "%s\n%s\n\n", passHeader(label, time.Since(began), usage), rawOut)
 			ps.usage.PromptTokens += usage.PromptTokens
 			ps.usage.CompletionTokens += usage.CompletionTokens
 			if err != nil {
@@ -1072,22 +1073,39 @@ func (b *Bot) reviewPass(ctx context.Context, st settings.Settings, pr *store.PR
 	return ps
 }
 
-// secondLookChars is how much diff a part must hold for a first pass that
-// finds nothing not to be the last. A clean answer about a few lines is
-// usually right. A clean answer about hundreds of lines, in one reply, is what
-// a review that skimmed looks like: the pass that follows says so, and points
-// at the kinds of defect a first read skips.
-const secondLookChars = 12_000
+// secondLookChars is how much diff a part must hold to get the deep look: a
+// first pass that finds nothing is not the last, and every later pass is
+// pointed at the kinds of defect a first read skips. A clean answer about a few
+// lines is usually right. A clean answer about a thousand lines, in one reply,
+// is what a review that skimmed looks like.
+//
+// It is not lower because the deep look costs whole extra passes, each with
+// the tools and a long checklist, and a model that reasons spends minutes on
+// every one. Below this size the extra scrutiny costs more in waiting than
+// the review gains, so an ordinary pull request is reviewed once, and again
+// only while the passes keep finding new problems.
+const secondLookChars = 40_000
+
+// deepLook says whether a part gets the deep look (see secondLookChars). A
+// re-review only keeps findings on what changed since the last one, so it
+// never does: the code it didn't change had its look in the first review.
+func deepLook(bt batch, scope *reviewScope) bool {
+	return scope == nil && len(bt.text) >= secondLookChars
+}
 
 // minPasses is how many passes a part gets even when the first finds nothing.
-// A re-review only keeps findings on what changed since the last one, so it
-// doesn't pay for a second look at a part: the code it didn't change had its
-// look in the first review.
 func minPasses(bt batch, scope *reviewScope) int {
-	if scope == nil && len(bt.text) >= secondLookChars {
+	if deepLook(bt, scope) {
 		return 2
 	}
 	return 1
+}
+
+// passHeader opens a pass's output in the review's raw log. It says how long
+// the pass took and what it cost, so that a slow review shows which pass, and
+// how many of them, made it slow.
+func passHeader(label string, took time.Duration, u llm.Response) string {
+	return fmt.Sprintf("===== %s (%s, %d+%d tokens) =====", label, took.Round(time.Second), u.PromptTokens, u.CompletionTokens)
 }
 
 // integrationPass is one more review of a pull request that was split into
@@ -1114,8 +1132,9 @@ func (b *Bot) integrationPass(ctx context.Context, st settings.Settings, pr *sto
 	}
 	user := integrationPrompt(in.header, p, ps.summaries, previousFor(in.mine, paths), found, in.listRoom, in.mapRoom)
 	var out modelOutput
+	began := time.Now()
 	usage, rawOut, err := b.chatTools(ctx, lc, st, in.rt, reviewSchema, "code_review", in.system, user, in.toolRoom, &out)
-	fmt.Fprintf(raw, "===== %s =====\n%s\n\n", label, rawOut)
+	fmt.Fprintf(raw, "%s\n%s\n\n", passHeader(label, time.Since(began), usage), rawOut)
 	ps.usage.PromptTokens += usage.PromptTokens
 	ps.usage.CompletionTokens += usage.CompletionTokens
 	if err != nil {

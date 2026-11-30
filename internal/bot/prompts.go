@@ -88,12 +88,24 @@ func batchPrompt(header string, i, n int, bt batch, previous, found []string, pa
 	if s := scope.describe(bt); s != "" {
 		fmt.Fprintf(&sb, "\nThis is a re-review after new commits. The rest of the pull request was reviewed before, at commit %s. Report only problems in the code changed since then, listed below, including problems those changes cause elsewhere; put each finding on one of these lines, or within %d lines of one. Findings anywhere else are discarded.\n%s", short(scope.since), scopeSlack, s)
 	}
-	if pass > 1 {
+	switch {
+	case pass > 1 && deepLook(bt, scope):
 		earlier := "Earlier passes found the issues listed below."
 		if len(found) == 0 {
 			earlier = "Earlier passes found nothing. On a change this size that more often means something was missed than that there is nothing to find."
 		}
 		fmt.Fprintf(&sb, "\nThis is pass %d over the same code. %s Look again, carefully, for real issues they missed: other files and functions, and other angles. Go through the changed functions one by one, with your tools where you need the code around them, and ask of each:\n%s\nReport only issues not already listed. If there are none, return an empty \"comments\" array.\n", pass, earlier, repeatPassAngles)
+	case pass > 1:
+		// The checklist above sends the model through every changed function
+		// with its tools: worth it on a large change, not on an ordinary one.
+		// found lists this part's findings only, and a pass goes on for a new
+		// finding in another part's file, or a held one: then nothing is
+		// listed below, and the prompt must not say there is.
+		earlier := "Earlier passes found the issues listed below."
+		if len(found) == 0 {
+			earlier = "Earlier passes of this review found nothing in this part's files."
+		}
+		fmt.Fprintf(&sb, "\nThis is pass %d over the same code. %s Look again, carefully, for real issues they missed: other files and functions, and other angles (error handling, edge cases, concurrency, security, resource use, compatibility, tests). Report only issues not already listed. If there are none, return an empty \"comments\" array.\n", pass, earlier)
 	}
 	// This review's findings get up to half the room first: without them a
 	// later pass re-reports what's found and the passes stop early. The

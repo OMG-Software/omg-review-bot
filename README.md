@@ -581,12 +581,15 @@ event checks it for replies, so polling only catches anything missed.
    what's been found so far, until a pass finds nothing new at the *approval level* or above
    (at most 5 passes per part), so one review finds what matters rather than leaving it for later
    pushes. With approvals off, the *request-changes level* decides, and with both off, the
-   *comment level*. Less severe findings from any pass are still posted. A part with about 12,000
-   characters of diff or more (roughly 300 changed lines) always gets a second pass, even when the
-   first found nothing: the repeat pass says so and points the model at the defects a first read
-   skips (what a failed or interrupted step leaves behind, saved results used after the access
-   behind them was withdrawn, sibling entry points that skip a check, empty and boundary cases,
-   docs that overstate). When the diff was split into several parts and the model has the tools, one
+   *comment level*. Less severe findings from any pass are still posted. A part with about 40,000
+   characters of diff or more (roughly 800 changed lines) gets a deeper look: it always gets a
+   second pass, even when the first found nothing, and its repeat passes say so and point the model
+   at the defects a first read skips (what a failed or interrupted step leaves behind, saved
+   results used after the access behind them was withdrawn, sibling entry points that skip a
+   check, empty and boundary cases, docs that overstate), with its tools, function by function.
+   Each of those passes takes minutes on a model that reasons, so a smaller part is reviewed once
+   when the model finds nothing, and its repeat passes are the plain "look again". Each pass's
+   time and tokens are on its heading in the review's raw log. When the diff was split into several parts and the model has the tools, one
    more pass follows: it gets a map of the lines each part changed, what each part's review said
    and found, and no diff, and follows the changes that cross from one part to another. If that
    pass fails, the review keeps what the parts found. On an automatic re-review, the model is told
