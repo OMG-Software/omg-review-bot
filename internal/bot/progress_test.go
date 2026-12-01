@@ -250,6 +250,28 @@ func TestReviewShowsItsProgress(t *testing.T) {
 	}
 }
 
+// A reply check the poll queues is for the repository's account, like every
+// other queued job, so it isn't shown against another account's PR that has
+// since taken the name.
+func TestPolledReplyCheckIsForTheRepositorysAccount(t *testing.T) {
+	e := newReviewEnv(t, reviewOf(), noApproval)
+	e.b.pollOnce(e.ctx)
+	drain(e.ctx, e.b) // the first review
+
+	// Activity on the PR: a new comment moves its updated_at.
+	e.gh.mu.Lock()
+	e.gh.updatedAt = "2026-01-01T00:30:00Z"
+	e.gh.mu.Unlock()
+	e.b.pollOnce(e.ctx)
+
+	if _, _, queued := e.b.PRWork("acme/web", 7, 500); !queued {
+		t.Fatalf("the poll queued no reply check for the PR's account (queue: %v)", e.b.queued)
+	}
+	if _, _, queued := e.b.PRWork("acme/web", 7, 501); queued {
+		t.Errorf("a reply check queued for account 500 was shown against account 501's PR of that name")
+	}
+}
+
 // When the model answers in prose and is asked again for the JSON, that is
 // what the page says it is doing.
 func TestReviewShowsWritingUp(t *testing.T) {

@@ -201,7 +201,7 @@ func (b *Bot) pollRepo(ctx context.Context, st settings.Settings, app *github.Ap
 			newPRs = append(newPRs, fmt.Sprintf("#%d", p.Number))
 		}
 		if u.activity && conversationsOn(st) {
-			replyJobs = append(replyJobs, job{kind: jobReplies, repo: r.FullName, number: p.Number})
+			replyJobs = append(replyJobs, job{kind: jobReplies, repo: r.FullName, number: p.Number, org: r.AccountID})
 		}
 	}
 	if b.closeMissing(st, r.FullName, open, fetched) {
