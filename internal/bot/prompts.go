@@ -324,8 +324,12 @@ func queuedBody(head string, at time.Time, rereview bool) string {
 }
 
 // notStartedBody replaces a queued notice whose review never started.
-func notStartedBody(head, reason string) string {
-	return fmt.Sprintf("⏭️ **Review skipped** on `%s`\n\n<sub>%s</sub>\n%s", short(head), reason, noticeMarker(head))
+func notStartedBody(head, reason string, rereview bool) string {
+	kind := "Review"
+	if rereview {
+		kind = "Re-review"
+	}
+	return fmt.Sprintf("⏭️ **%s skipped** on `%s`\n\n<sub>%s</sub>\n%s", kind, short(head), reason, noticeMarker(head))
 }
 
 func (n reviewNotice) body(title, note string) string {

@@ -176,3 +176,90 @@ func TestReviewNoticeNamesAReReview(t *testing.T) {
 		t.Errorf("queued first review:\n%s", b)
 	}
 }
+
+// A push with nothing to review posts no review, though the PR's ReviewedSHA
+// moves on to it. The re-review after that counts from the last review that was
+// posted, and its notice, prompt and review say so.
+func TestReReviewCountsFromTheLastPostedReview(t *testing.T) {
+	e := newReviewEnv(t, reviewOf(divFinding), noApproval)
+	e.b.pollOnce(e.ctx)
+	drain(e.ctx, e.b) // review A, of aaa111
+	if len(e.gh.reviews) != 1 {
+		t.Fatalf("first review: %d reviews", len(e.gh.reviews))
+	}
+	before := len(e.gh.editLog)
+
+	// B: every changed file is deleted, so there is nothing to review.
+	e.push("bbb222", e.gh.patch, e.gh.content, reviewOf(divFinding), "2026-01-01T00:10:00Z")
+	e.gh.mu.Lock()
+	e.gh.mainStatus = "removed"
+	e.gh.mu.Unlock()
+	e.b.pollOnce(e.ctx)
+	drain(e.ctx, e.b)
+	if len(e.gh.reviews) != 1 {
+		t.Fatalf("a review was posted with nothing to review: %+v", e.gh.reviews)
+	}
+	if pr, _ := e.st.GetPR("acme/web", 7); pr == nil || pr.ReviewedSHA != "bbb222" {
+		t.Fatalf("after the run with nothing to review: %+v; the premise is that ReviewedSHA moves to bbb222", pr)
+	}
+	inOrder(t, editsSince(e, before), []string{"**Nothing to review** on `bbb222`"})
+
+	// C: reviewable again.
+	e.push("ccc333", e.gh.patch, e.gh.content, reviewOf(divFinding), "2026-01-01T00:20:00Z")
+	e.gh.mu.Lock()
+	e.gh.mainStatus = ""
+	e.gh.mu.Unlock()
+	e.b.pollOnce(e.ctx)
+	drain(e.ctx, e.b)
+
+	if len(e.gh.reviews) != 2 || e.gh.reviews[1].CommitID != "ccc333" {
+		t.Fatalf("expected the re-review of ccc333: %+v", e.gh.reviews)
+	}
+	edits := editsSince(e, before)
+	inOrder(t, edits,
+		[]string{"**Re-review started** on `ccc333`", "- **Changes since:** `aaa111`"},
+		[]string{"**Re-review posted** on `ccc333`"},
+	)
+	for _, body := range edits[len(edits)-2:] {
+		if strings.Contains(body, "`bbb222`") {
+			t.Errorf("the re-review's notice counts from the run that posted nothing:\n%s", body)
+		}
+	}
+	if !strings.Contains(e.gh.reviews[1].Body, "since the last review (`aaa111`)") || strings.Contains(e.gh.reviews[1].Body, "bbb222") {
+		t.Errorf("the review doesn't count from aaa111:\n%s", e.gh.reviews[1].Body)
+	}
+	prompts := e.lm.prompts["code_review"]
+	if last := prompts[len(prompts)-1]; !strings.Contains(last, "at commit aaa111") || strings.Contains(last, "bbb222") {
+		t.Errorf("the re-review prompt doesn't count from aaa111:\n%s", last)
+	}
+}
+
+// A queued re-review that never starts says "Re-review skipped", as its queued
+// comment said "re-review", while a first review's is still a review.
+func TestQueuedReReviewClosedIsCalledAReReview(t *testing.T) {
+	e := newReviewEnv(t, reviewOf(divFinding), noApproval)
+	e.b.pollOnce(e.ctx)
+	drain(e.ctx, e.b)
+	if len(e.gh.reviews) != 1 {
+		t.Fatalf("first review: %d reviews", len(e.gh.reviews))
+	}
+
+	e.push("bbb222", e.gh.patch, e.gh.content, reviewOf(divFinding), "2026-01-01T00:10:00Z")
+	e.b.pollOnce(e.ctx) // queues the re-review, and its comment
+	waitQueued(e.b)
+	pr, err := e.st.GetPR("acme/web", 7)
+	if err != nil || pr == nil {
+		t.Fatalf("PR not tracked: %v", err)
+	}
+	pr.Open = false
+	if err := e.st.SavePR(pr); err != nil {
+		t.Fatal(err)
+	}
+	drain(e.ctx, e.b)
+
+	inOrder(t, editsSince(e, 0), []string{"**Queued for re-review** on `bbb222`"},
+		[]string{"**Re-review skipped** on `bbb222`", "closed before the review started", noticeMarker("bbb222")})
+	if len(e.gh.reviews) != 1 {
+		t.Errorf("%d reviews posted, want only the first", len(e.gh.reviews))
+	}
+}

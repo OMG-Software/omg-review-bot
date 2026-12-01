@@ -597,8 +597,15 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 	// A re-review is any review once the bot has posted one: a stopped or failed
 	// review posted nothing, so the next is still called a review, not a re-review.
 	// Known before the notice goes up, so every edit of it uses the same name.
-	earlier, earlierErr := b.store.PostedReviews(pr.AccountID, pr.Repo, pr.Number)
-	notice.rereview = earlierErr == nil && earlier > 0
+	//
+	// lastPosted is the commit of that review, the one a re-review counts from.
+	// It isn't pr.ReviewedSHA: that also moves on for a run with nothing to
+	// review, which posts nothing, so after review A, a push B with nothing
+	// reviewable and a push C, C is compared with A, not B.
+	var lastPosted string
+	if rv, err := b.store.LatestPostedReview(pr.AccountID, pr.Repo, pr.Number); err == nil && rv != nil {
+		notice.rereview, lastPosted = true, rv.HeadSHA
+	}
 	var noticeID int64
 	if qn != nil {
 		noticeID, qn.claimed = qn.id, true // from here on, the deferred edit below keeps it current
@@ -729,16 +736,16 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 	// An automatic re-review raises new findings only on what changed since
 	// the bot's last review; the rest was reviewed then. A review asked for
 	// by hand, or one after a review that was never posted (a baseline, say),
-	// looks at everything. A review stopped by a push posted nothing, so the
-	// ReviewedSHA it leaves is still the last review that was completed, and
-	// the re-review that replaces it counts from there.
+	// looks at everything. A review stopped by a push, or one that found
+	// nothing to review, posted nothing, so the re-review that follows counts
+	// from the last review that was posted (lastPosted).
 	//
 	// It's worked out before the notice goes up, so the notice says what the
 	// review covers only if the comparison worked (see changedSince).
 	var scope *reviewScope
-	if len(p.batches) > 0 && !force && notice.rereview && pr.ReviewedSHA != "" && pr.ReviewedSHA != head {
-		if scope = b.changedSince(ctx, cl, pr, pr.ReviewedSHA, head); scope != nil {
-			notice.since = pr.ReviewedSHA
+	if len(p.batches) > 0 && !force && lastPosted != "" && lastPosted != head {
+		if scope = b.changedSince(ctx, cl, pr, lastPosted, head); scope != nil {
+			notice.since = lastPosted
 		}
 	}
 	if len(p.batches) > 0 {
