@@ -153,6 +153,9 @@ type Bot struct {
 	lastPoll    time.Time
 	lastWebhook time.Time
 	queued      map[string]bool // key → whether the queued job is a manual review
+	// queuedFor holds the account each queued job (by key) is for, if known,
+	// so PRWork doesn't show it against another account's PR of that name.
+	queuedFor map[string]int64
 	// upgrades holds a manual review asked for while an automatic one for
 	// the same PR was queued: that queue entry is run as the manual review.
 	upgrades map[string]job
@@ -235,6 +238,7 @@ func New(st *store.Store, dataDir string, log *slog.Logger) *Bot {
 		dataDir:         dataDir,
 		log:             log,
 		queued:          map[string]bool{},
+		queuedFor:       map[string]int64{},
 		upgrades:        map[string]job{},
 		notices:         map[string]*queuedNotice{},
 		running:         map[string]bool{},
@@ -464,7 +468,8 @@ func (b *Bot) PRWork(repo string, number int, account int64) (act Activity, work
 	for _, kind := range []jobKind{jobReview, jobReplies} {
 		want := job{kind: kind, repo: repo, number: number}.key()
 		for k := range b.queued {
-			if strings.EqualFold(k, want) {
+			// A job whose account isn't known (0) is shown, as it was before.
+			if owner := b.queuedFor[k]; strings.EqualFold(k, want) && (owner == 0 || owner == account) {
 				return Activity{}, false, true
 			}
 		}
@@ -565,6 +570,9 @@ func (b *Bot) push(j job) pushResult {
 	select {
 	case b.jobs <- j:
 		b.queued[j.key()] = j.force
+		if j.org != 0 {
+			b.queuedFor[j.key()] = j.org
+		}
 		if j.kind == jobReview {
 			b.queueNotice(j)
 		}
@@ -580,6 +588,7 @@ func (b *Bot) dequeued(j job) job {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	delete(b.queued, j.key())
+	delete(b.queuedFor, j.key())
 	if j.kind == jobReview {
 		b.running[j.key()] = true // in the same step, so nothing slips in between
 	}
@@ -848,6 +857,7 @@ func (b *Bot) releasePR(j job) {
 		default:
 			// No room: forgotten, so asking for it again queues it.
 			delete(b.queued, w.key())
+			delete(b.queuedFor, w.key())
 			delete(b.upgrades, w.key())
 			b.log.Warn("job queue full, dropping", "job", w.key())
 		}

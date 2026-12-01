@@ -600,7 +600,10 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 	}
 	var raw strings.Builder
 	defer func() {
-		if err != nil && superseded(ctx) {
+		// The job's context says whether a push stopped it. ctx, the model
+		// work's, may have reached its own deadline (see leaveReserve) before
+		// the push cancelled the job, and then its cause is the deadline's.
+		if err != nil && superseded(postCtx) {
 			err = errSuperseded // not what the cancelled calls failed with
 		}
 		switch {
@@ -802,7 +805,7 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 		rec.PromptTokens += ps.usage.PromptTokens
 		rec.CompletionTokens += ps.usage.CompletionTokens
 		if ps.err != nil {
-			if len(lcs) > 1 && !superseded(ctx) {
+			if len(lcs) > 1 && !superseded(postCtx) {
 				b.logf("warn", pr.Repo, pr.Number, "model %s couldn't review %s, so the review goes ahead without it: %v", ps.label, short(head), ps.err)
 			}
 			if failed == nil {
@@ -818,7 +821,7 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 	// pass that failed does. It's not a review of anything now: stop here,
 	// without the summary and the rest of the work, and with the passes' raw
 	// output and tokens kept in the record above.
-	if superseded(ctx) {
+	if superseded(postCtx) {
 		return nil, errSuperseded
 	}
 	if len(answered) == 0 {
@@ -847,7 +850,7 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 	summary = sanitizeModelText(summary)
 	// Until now a push to the PR stops this review. A pass the push cut short
 	// leaves the findings of those before it, which would post as if whole.
-	if err := b.commitReview(ctx, pr); err != nil {
+	if err := b.commitReview(postCtx, pr); err != nil {
 		return nil, err
 	}
 	b.setStep(ctx, pr, doneParts(p, len(inline)+len(notes), "Posting the review"), "Posting the review of %s#%d", pr.Repo, pr.Number)

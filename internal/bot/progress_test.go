@@ -55,6 +55,26 @@ func TestPRWork(t *testing.T) {
 	delete(b.queued, key)
 	b.mu.Unlock()
 
+	// A job queued for an account is shown against that account's PR only: the
+	// name may since have passed to another one. Once the worker takes it, it's
+	// no longer queued for anyone.
+	if got := b.push(job{kind: jobReplies, repo: "Acme/Web", number: 7, org: 3}); got != pushed {
+		t.Fatalf("push = %v", got)
+	}
+	if _, _, queued := b.PRWork("acme/web", 7, 3); !queued {
+		t.Errorf("a job queued for account 3 isn't shown against its PR")
+	}
+	if _, _, queued := b.PRWork("acme/web", 7, 4); queued {
+		t.Errorf("a job queued for account 3 was shown against account 4's PR of that name")
+	}
+	b.dequeued(<-b.jobs)
+	if _, _, queued := b.PRWork("acme/web", 7, 3); queued {
+		t.Errorf("a job the worker has taken is still shown as queued")
+	}
+	if n := len(b.queuedFor); n != 0 {
+		t.Errorf("%d owners kept for jobs no longer queued", n)
+	}
+
 	b.admit(context.Background(), 2, job{repo: "acme/web", number: 7, org: 3})
 	b.setStep(slotCtx(2), pr, want, "Reviewing acme/web#7 (part 2/3, pass 2)")
 	act, working, queued := b.PRWork("ACME/web", 7, 3)

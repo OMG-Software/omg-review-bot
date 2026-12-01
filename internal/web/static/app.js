@@ -173,6 +173,9 @@
       if (document.hidden) return wait();
       try {
         const res = await fetch(progress.dataset.poll, { cache: "no-store", credentials: "same-origin" });
+        // A session that ended in another tab redirects the poll to the sign-in
+        // page: reload this page to sign in, not to draw that page's reply.
+        if (res.redirected) return location.reload();
         if (res.ok) {
           const v = await res.json();
           if (v.state === "idle") return location.reload();
