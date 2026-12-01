@@ -4,6 +4,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/OMG-Software/omg-review-bot/internal/settings"
 )
 
 // inOrder fails the test unless each of wants is found, in order, in the
@@ -65,7 +67,7 @@ func TestReReviewNoticeFollowsAStoppedReReview(t *testing.T) {
 	inOrder(t, stopped,
 		[]string{"**Queued for re-review** on `ccc333`"},
 		[]string{"**Re-review started** on `ccc333`", "- **Changes since:** `aaa111`", "this comment will be updated"},
-		[]string{"**Re-review stopped** on `ccc333`", "newer commit (`ddd444`)", "this comment will be updated when that starts"},
+		[]string{"**Re-review stopped** on `ccc333`", "pushed to `ddd444`", "If the new commit is due for review, this comment will be updated when that starts"},
 	)
 
 	// The new commit's re-review starts, in that comment, and ends there.
@@ -131,7 +133,7 @@ func TestStoppedFirstReviewIsNotCalledAReReview(t *testing.T) {
 	edits := editsSince(e, 0)
 	inOrder(t, edits,
 		[]string{"**Review started** on `aaa111`"},
-		[]string{"**Review stopped** on `aaa111`", "newer commit (`bbb222`)"},
+		[]string{"**Review stopped** on `aaa111`", "pushed to `bbb222`"},
 		[]string{"**Review started** on `bbb222`"},
 		[]string{"**Review posted** on `bbb222`"},
 	)
@@ -153,7 +155,7 @@ func TestReviewNoticeNamesAReReview(t *testing.T) {
 	}{
 		"started": {n.startedBody(), []string{"**Re-review started** on `ccc3330`", "- **Changes since:** `aaa1110`", "this comment will be updated"}},
 		"posted":  {n.postedBody("https://github.example/r/1"), []string{"**Re-review posted** on `ccc3330`", "The re-review is posted [here](https://github.example/r/1)."}},
-		"stopped": {n.supersededBody("ddd4440000"), []string{"**Re-review stopped** on `ccc3330`", "newer commit (`ddd4440`)", "this re-review was stopped"}},
+		"stopped": {n.supersededBody("ddd4440000"), []string{"**Re-review stopped** on `ccc3330`", "pushed to `ddd4440`", "this re-review was stopped"}},
 		"skipped": {n.skippedBody(), []string{"**Re-review skipped** on `ccc3330`"}},
 		"failed":  {n.failedBody(true), []string{"**Re-review didn't finish** on `ccc3330`"}},
 		"queued":  {queuedBody("ccc3330000", n.started, true), []string{"**Queued for re-review** on `ccc3330`", "The re-review starts"}},
@@ -165,12 +167,21 @@ func TestReviewNoticeNamesAReReview(t *testing.T) {
 		}
 	}
 
-	// Without a re-review the wording is the first review's, and a newer
-	// commit that isn't known is just "a newer commit".
+	// Without a re-review the wording is the first review's, and a commit that
+	// isn't known isn't named.
 	n.rereview, n.since = false, ""
-	if b := n.supersededBody(""); !strings.Contains(b, "**Review stopped**") || !strings.Contains(b, "A newer commit was pushed") ||
+	if b := n.supersededBody(""); !strings.Contains(b, "**Review stopped**") || !strings.Contains(b, "The branch was pushed, so this review") ||
 		strings.Contains(b, "Re-review") || strings.Contains(b, "Changes since") {
 		t.Errorf("stopped first review:\n%s", b)
+	}
+	// The stopped notice promises no review (the commit may not be due one,
+	// and nothing edits the comment then) and doesn't call the commit newer: a
+	// push back to the last reviewed commit is a different commit, not a newer one.
+	for _, head := range []string{"", "ddd4440000", n.head} {
+		if b := n.supersededBody(head); strings.Contains(b, "newer") || strings.Contains(b, "reviewed next") ||
+			!strings.Contains(b, "If the new commit is due for review") || !strings.Contains(b, "nothing was posted for this commit") {
+			t.Errorf("stopped notice for %q:\n%s", head, b)
+		}
 	}
 	if b := queuedBody("ccc3330000", n.started, false); !strings.Contains(b, "**Queued for review**") {
 		t.Errorf("queued first review:\n%s", b)
@@ -261,5 +272,74 @@ func TestQueuedReReviewClosedIsCalledAReReview(t *testing.T) {
 		[]string{"**Re-review skipped** on `bbb222`", "closed before the review started", noticeMarker("bbb222")})
 	if len(e.gh.reviews) != 1 {
 		t.Errorf("%d reviews posted, want only the first", len(e.gh.reviews))
+	}
+}
+
+// The notice and the review it links to call the review the same thing. A PR
+// first seen as a baseline has ReviewedSHA set but no review posted: its first
+// review is a review, in the notice and in the review.
+func TestFirstReviewAfterABaselineIsAReviewEverywhere(t *testing.T) {
+	e := newReviewEnv(t, reviewOf(), func(cfg *settings.Settings) {
+		noApproval(cfg)
+		cfg.Review.ReviewExisting = false // the first sync records the PR without reviewing it
+	})
+	e.b.pollOnce(e.ctx)
+	drain(e.ctx, e.b)
+	if len(e.gh.reviews) != 0 {
+		t.Fatalf("the baseline was reviewed: %+v", e.gh.reviews)
+	}
+	if pr, _ := e.st.GetPR("acme/web", 7); pr == nil || pr.ReviewedSHA == "" {
+		t.Fatalf("after the baseline: %+v; the premise is that ReviewedSHA is set", pr)
+	}
+
+	e.push("bbb222", e.gh.patch, e.gh.content, reviewOf(), "2026-01-01T00:10:00Z")
+	e.b.pollOnce(e.ctx)
+	drain(e.ctx, e.b)
+	if len(e.gh.reviews) != 1 {
+		t.Fatalf("expected the push reviewed: %+v", e.gh.reviews)
+	}
+	body := e.gh.reviews[0].Body
+	if !strings.Contains(body, "Automated review of `bbb222`") || strings.Contains(body, "re-review") || !strings.Contains(body, "No issues found.") {
+		t.Errorf("the first review posted is called a re-review:\n%s", body)
+	}
+	for _, edit := range editsSince(e, 0) {
+		if strings.Contains(edit, "Re-review") || strings.Contains(edit, "Changes since") {
+			t.Errorf("the notice calls the first review a re-review:\n%s", edit)
+		}
+	}
+	inOrder(t, editsSince(e, 0), []string{"**Review started** on `bbb222`"}, []string{"**Review posted** on `bbb222`"})
+}
+
+// A review asked for by hand on a commit the bot already reviewed is a
+// re-review, in the notice and in the review, and covers the whole pull
+// request: the notice has no "Changes since", and the review doesn't claim an
+// update.
+func TestManualReviewOfAReviewedCommitIsAReReviewEverywhere(t *testing.T) {
+	e := newReviewEnv(t, reviewOf(), noApproval)
+	e.b.pollOnce(e.ctx)
+	drain(e.ctx, e.b)
+	if len(e.gh.reviews) != 1 {
+		t.Fatalf("first review: %d reviews", len(e.gh.reviews))
+	}
+	before := len(e.gh.editLog)
+
+	if err := e.b.ReviewNow("acme/web", 7, 500); err != nil {
+		t.Fatal(err)
+	}
+	drain(e.ctx, e.b)
+	if len(e.gh.reviews) != 2 || e.gh.reviews[1].CommitID != "aaa111" {
+		t.Fatalf("expected a second review of aaa111: %+v", e.gh.reviews)
+	}
+	body := e.gh.reviews[1].Body
+	if !strings.Contains(body, "Automated re-review of `aaa111`") || !strings.Contains(body, "No new issues found.") ||
+		strings.Contains(body, "in this update") || strings.Contains(body, "only on code changed since") {
+		t.Errorf("the manual review's body:\n%s", body)
+	}
+	edits := editsSince(e, before)
+	inOrder(t, edits, []string{"**Re-review started** on `aaa111`"}, []string{"**Re-review posted** on `aaa111`"})
+	for _, edit := range edits {
+		if strings.Contains(edit, "Changes since") {
+			t.Errorf("a review of the whole pull request claims changes since:\n%s", edit)
+		}
 	}
 }

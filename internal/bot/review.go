@@ -886,8 +886,12 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 	}
 	blocking, requesting := open(st.Review.ApprovalLevel), open(st.Review.RequestChangesLevel)
 	event := reviewEvent(st, blocking, requesting)
+	// The review is called what the notice that links to it calls it: a
+	// re-review once the bot has posted one. pr.ReviewedSHA can't say so: it's
+	// set for a PR first seen as a baseline, with no review posted, and equals
+	// the head when a review of the same commit is asked for by hand.
 	ri := reviewInfo{summary: summary, head: head, inline: inline, notes: notes, held: held, plan: p, dropped: dropped,
-		model: rec.Model, skill: sk.Name, rereview: pr.ReviewedSHA != "" && pr.ReviewedSHA != head, fixed: fixed,
+		model: rec.Model, skill: sk.Name, rereview: notice.rereview, fixed: fixed,
 		round: round, maxRounds: st.Review.MaxRounds, maxComments: limit}
 	if scope != nil {
 		ri.since = scope.since

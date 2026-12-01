@@ -284,15 +284,18 @@ func (n reviewNotice) skippedBody() string {
 	return n.body("⏭️ **"+n.kind()+" skipped**", "Nothing was posted for this commit.")
 }
 
-// supersededBody says the review was stopped for a newer commit, newHead (""
-// if it isn't known), and that the review of that one follows.
+// supersededBody says the review was stopped by a push, to newHead ("" if it
+// isn't known). It doesn't promise a review of that commit: it may not be due
+// one (the branch was pushed back to the last reviewed commit, the PR closed or
+// became a draft, say), and nothing edits the comment again in those cases. It
+// doesn't call the commit newer either, as it may be an older one.
 func (n reviewNotice) supersededBody(newHead string) string {
-	pushed := "A newer commit was pushed"
+	pushed := "The branch was pushed"
 	if newHead != "" && newHead != n.head {
-		pushed = fmt.Sprintf("A newer commit (`%s`) was pushed", short(newHead))
+		pushed = fmt.Sprintf("The branch was pushed to `%s`", short(newHead))
 	}
 	return n.body("⏭️ **"+n.kind()+" stopped**", fmt.Sprintf(
-		"%s, so this %s was stopped before it finished and nothing was posted for this commit. The newer commit is reviewed next, and this comment will be updated when that starts.",
+		"%s, so this %s was stopped before it finished and nothing was posted for this commit. If the new commit is due for review, this comment will be updated when that starts.",
 		pushed, n.lower()))
 }
 
@@ -522,9 +525,14 @@ func reviewBody(ri reviewInfo) string {
 	fmt.Fprintf(&sb, "%s\n\n", strings.TrimSpace(ri.summary))
 
 	if len(ri.inline)+len(ri.notes) == 0 {
-		if ri.rereview {
+		switch {
+		case ri.since != "":
 			sb.WriteString("No new issues found in this update.\n\n")
-		} else {
+		case ri.rereview:
+			// Nothing narrowed it to an update (asked for by hand, or the
+			// commits couldn't be compared): it looked at the whole pull request.
+			sb.WriteString("No new issues found.\n\n")
+		default:
 			sb.WriteString("No issues found.\n\n")
 		}
 	} else {
