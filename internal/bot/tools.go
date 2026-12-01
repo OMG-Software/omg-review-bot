@@ -173,6 +173,36 @@ func (rt *repoTools) run(ctx context.Context, call llm.ToolCall, limit int) stri
 	return out
 }
 
+// toolDoing says what a tool call does, for the progress shown on the PR's
+// page. The arguments are the model's own, so they're cut short.
+func toolDoing(c llm.ToolCall) string {
+	var a struct {
+		Path    string `json:"path"`
+		Pattern string `json:"pattern"`
+		Dir     string `json:"dir"`
+	}
+	_ = json.Unmarshal([]byte(c.Arguments), &a)
+	// what is the call's subject, or the fallback if it names none.
+	what := func(subject, fallback string) string {
+		if subject == "" {
+			return fallback
+		}
+		return subject
+	}
+	var s string
+	switch c.Name {
+	case "read_file":
+		s = "reading " + what(a.Path, "a file")
+	case "search_code":
+		s = "searching for " + what(a.Pattern, "a pattern")
+	case "list_files":
+		s = "listing " + what(a.Dir, "the files")
+	default:
+		s = "using " + c.Name
+	}
+	return textutil.Truncate(s, 100)
+}
+
 func cleanRepoPath(p string) string {
 	p = strings.TrimSpace(strings.ReplaceAll(p, "\\", "/"))
 	p = strings.TrimPrefix(strings.TrimPrefix(p, "./"), "/")
@@ -529,6 +559,7 @@ func (b *Bot) chatTools(ctx context.Context, lc llm.Client, st settings.Settings
 			break
 		}
 		// MaxTokens 0: the answering model's own output cap (see tuned).
+		b.noteDoing(ctx, "thinking")
 		resp, err := lc.Chat(ctx, llm.Request{Messages: msgs, Tools: rt.defs(), Temperature: st.LLM.Temperature})
 		if errors.Is(err, llm.ErrToolsUnsupported) {
 			rt.disable()
@@ -584,6 +615,7 @@ func (b *Bot) chatTools(ctx context.Context, lc llm.Client, st settings.Settings
 				res = "Not run: the room for tool results in this review is used up."
 				fmt.Fprintf(&raw, "[tool] %s skipped (no room left)\n", c.Name)
 			default:
+				b.noteDoing(ctx, toolDoing(c))
 				res = rt.run(ctx, c, min(perCall, max(room-used, 200)))
 				fmt.Fprintf(&raw, "[tool] %s %s -> %d chars\n", c.Name, textutil.Truncate(c.Arguments, 300), len(res))
 			}
@@ -594,6 +626,7 @@ func (b *Bot) chatTools(ctx context.Context, lc llm.Client, st settings.Settings
 	// Added before flattening so it merges into any user message that ends
 	// the conversation: the roles must still alternate.
 	msgs = flattenTools(append(msgs, llm.Message{Role: "user", Content: "Now reply with ONLY the JSON object in the required format, nothing else."}))
+	b.noteDoing(ctx, "writing up the findings")
 	u, r, err := b.chatJSONMsgs(ctx, lc, st, schema, schemaName, msgs, out)
 	total.PromptTokens += u.PromptTokens
 	total.CompletionTokens += u.CompletionTokens

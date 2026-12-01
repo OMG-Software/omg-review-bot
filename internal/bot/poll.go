@@ -201,7 +201,7 @@ func (b *Bot) pollRepo(ctx context.Context, st settings.Settings, app *github.Ap
 			newPRs = append(newPRs, fmt.Sprintf("#%d", p.Number))
 		}
 		if u.activity && conversationsOn(st) {
-			replyJobs = append(replyJobs, job{kind: jobReplies, repo: r.FullName, number: p.Number})
+			replyJobs = append(replyJobs, job{kind: jobReplies, repo: r.FullName, number: p.Number, org: r.AccountID})
 		}
 	}
 	if b.closeMissing(st, r.FullName, open, fetched) {
@@ -334,7 +334,13 @@ func (b *Bot) applyPull(st settings.Settings, r store.Repo, p *github.PullReques
 	}
 	b.recompute(pr, st)
 	u.pr = pr
-	return u, b.store.SavePR(pr)
+	err = b.store.SavePR(pr)
+	if err == nil && u.pushed {
+		// The review of the previous commit, if one is under way, is stopped:
+		// this commit's replaces it.
+		b.supersede(pr)
+	}
+	return u, err
 }
 
 // recompute derives a PR's status from its facts and the settings.

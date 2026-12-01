@@ -150,6 +150,7 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /orgs/{org}/activity", s.orgActivity)
 	m.HandleFunc("GET /orgs/{org}/metrics", s.orgMetrics)
 	m.HandleFunc("GET /prs/{owner}/{repo}/{number}", s.prPage)
+	m.HandleFunc("GET /prs/{owner}/{repo}/{number}/progress", s.prProgress)
 	m.HandleFunc("POST /prs/{owner}/{repo}/{number}/review", s.prReview)
 	m.HandleFunc("POST /prs/{owner}/{repo}/{number}/replies", s.prReplies)
 	m.HandleFunc("POST /prs/{owner}/{repo}/{number}/skip", s.prSkip)

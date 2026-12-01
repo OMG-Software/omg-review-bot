@@ -255,6 +255,7 @@ func (s *Server) prPage(w http.ResponseWriter, r *http.Request) {
 	org, _ := s.store.GetOrg(pr.AccountID)
 	s.render(w, r, "pr.html", page{Title: fmt.Sprintf("%s#%d", pr.Repo, pr.Number), Nav: "prs", Org: org, Tab: "prs", D: map[string]any{
 		"PR": pr, "Reviews": reviews, "Activity": acts, "CanManage": me(r).CanManage(pr.AccountID),
+		"Progress": s.progressOf(pr),
 	}})
 }
 
