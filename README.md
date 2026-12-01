@@ -551,9 +551,10 @@ event checks it for replies, so polling only catches anything missed.
    the model never gets more than four requests at a time. A PR's own jobs run one after another.
    The dashboard shows the four review slots, each with the PR it's working on or `Idle`. A PR's own
    page shows a progress card while the bot has work for it: `Queued` while it waits for a slot, then
-   what the bot is doing, how long that step and the whole job have taken, and, in a review, one cell
-   for each part of the diff (done, being reviewed, waiting), the part's pass, the findings so far and
-   the file the model is reading. There is no percentage or estimate: how many passes a part takes
+   what the bot is doing, how long that step and the whole job have taken, and, in a review, a cell
+   for each part of the diff (done, being reviewed, waiting; up to 24 parts, past which the part is
+   only given in words), the part's pass, the findings so far and the file the model is reading.
+   There is no percentage or estimate: how many passes a part takes
    depends on what the model finds. The card updates every few seconds while the page is open, and the
    page reloads when the work ends. It isn't shown for PRs that are idle when the page is opened.
 2. Files that are ignored, deleted or binary are skipped. Each remaining diff line is labelled

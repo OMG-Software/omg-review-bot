@@ -53,6 +53,14 @@ func (b *Bot) startRun(j job, cancel context.CancelCauseFunc) (end func()) {
 //
 // It takes prMu, as applyPull's callers hold it: a push is either recorded
 // before this looks, and seen here, or after, and stops the review then.
+//
+// The tracker's PR counts as newer only if its updated_at is strictly later
+// than the fetch's. GitHub's are to the second, so a push in the very second of
+// the fetch isn't seen here, and the review goes on to post its commit, as
+// every review did before a push could stop one; the new commit follows it.
+// Treating a tie as newer would stop a review whose fetch is the newer one
+// (the tracker is behind GitHub until a webhook or poll catches up), and that
+// happens, so the head alone can't decide either.
 func (b *Bot) trackHead(pr *store.PR, head, updatedAt string) error {
 	b.prMu.Lock()
 	defer b.prMu.Unlock()

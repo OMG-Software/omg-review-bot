@@ -13,12 +13,20 @@ import (
 // a new commit is pushed to the PR, as a person pushing while it reviews, and
 // delivers the push's webhook.
 func pushDuringModelCall(e *reviewEnv, sha, updatedAt string) {
-	pushed := false
+	pushDuringNthModelCall(e, 1, sha, updatedAt)
+}
+
+// pushDuringNthModelCall is pushDuringModelCall at the review request that is
+// the nth, so a review can be stopped after the passes before it.
+func pushDuringNthModelCall(e *reviewEnv, nth int, sha, updatedAt string) {
+	asked := 0
 	e.lm.seen = func(kind string, _ bool) {
-		if kind != "code_review" || pushed {
+		if kind != "code_review" {
 			return
 		}
-		pushed = true
+		if asked++; asked != nth {
+			return
+		}
 		e.gh.mu.Lock()
 		e.gh.head, e.gh.updatedAt = sha, updatedAt
 		e.gh.mu.Unlock()
@@ -99,6 +107,43 @@ func TestPushStopsTheReviewUnderWay(t *testing.T) {
 				t.Errorf("%d notice comments posted, want the one kept current: %q", len(e.gh.posted), e.gh.posted)
 			}
 		})
+	}
+}
+
+// A push that stops a review after one of its passes found something is not
+// a review to post: reviewPass keeps what earlier passes found when a later
+// one fails, so this is the case where a stopped review could look whole.
+func TestPushDuringALaterPassPostsNothing(t *testing.T) {
+	e := newReviewEnv(t, reviewOf(), noApproval)
+	e.lm.reviews = []string{reviewOf(divFinding), reviewOf(divFinding, printFinding)}
+	e.b.pollOnce(e.ctx)
+	pushDuringNthModelCall(e, 2, "bbb222", "2026-01-01T00:10:00Z")
+	drain(e.ctx, e.b)
+
+	e.lm.mu.Lock()
+	n := len(e.lm.prompts["code_review"])
+	e.lm.mu.Unlock()
+	if n != 2 {
+		t.Fatalf("the model was asked %d times, want 2 (the pass that found something, and the one the push stopped)", n)
+	}
+	if len(e.gh.reviews) != 0 {
+		t.Fatalf("a review of the old commit was posted with what the first pass found: %+v", e.gh.reviews)
+	}
+	if held, _, err := e.st.HeldFindings(500, "acme/web", 7); err != nil || len(held) != 0 {
+		t.Errorf("the stopped review kept findings for the next one: %+v (%v)", held, err)
+	}
+	pr, err := e.st.GetPR("acme/web", 7)
+	if err != nil || pr == nil || pr.HeadSHA != "bbb222" || pr.ReviewedSHA != "" || pr.Status != "pending" || pr.Attempts != 0 {
+		t.Errorf("after the stop: %+v (%v)", pr, err)
+	}
+	if rv := lastReview(t, e.st); rv.Status != "skipped" || rv.HeadSHA != "aaa111" || rv.PromptTokens == 0 {
+		t.Errorf("the stopped review is recorded as %+v; want skipped, with the tokens its passes used", rv)
+	}
+
+	e.b.enqueueDue(e.cfg)
+	drain(e.ctx, e.b)
+	if len(e.gh.reviews) != 1 || e.gh.reviews[0].CommitID != "bbb222" {
+		t.Fatalf("expected one review, of bbb222: %+v", e.gh.reviews)
 	}
 }
 

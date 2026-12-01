@@ -802,7 +802,7 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 		rec.PromptTokens += ps.usage.PromptTokens
 		rec.CompletionTokens += ps.usage.CompletionTokens
 		if ps.err != nil {
-			if len(lcs) > 1 {
+			if len(lcs) > 1 && !superseded(ctx) {
 				b.logf("warn", pr.Repo, pr.Number, "model %s couldn't review %s, so the review goes ahead without it: %v", ps.label, short(head), ps.err)
 			}
 			if failed == nil {
@@ -813,6 +813,13 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 		answered = append(answered, ps.label)
 		lists = append(lists, ps.findings)
 		summaries = append(summaries, ps.summaries...)
+	}
+	// A push that stopped the passes leaves what the earlier ones found, as a
+	// pass that failed does. It's not a review of anything now: stop here,
+	// without the summary and the rest of the work, and with the passes' raw
+	// output and tokens kept in the record above.
+	if superseded(ctx) {
+		return nil, errSuperseded
 	}
 	if len(answered) == 0 {
 		return nil, failed // every model failed
