@@ -71,6 +71,8 @@ type fakeGitHub struct {
 	perms         map[string]string // login -> repository permission; others have "read"
 	permCalls     int               // repository permission lookups
 	extraDocs     map[string]string // more files in the repository's tree, read like the guideline docs
+	denyResolve   bool              // resolving a thread is refused: the App's installation isn't allowed to
+	resolveTries  int               // requests to resolve a thread, refused or not
 }
 
 // projectDocs are the repository's guideline files in the fake.
@@ -286,6 +288,11 @@ func (f *fakeGitHub) handler(t *testing.T) http.Handler {
 			}
 			_ = json.NewDecoder(r.Body).Decode(&q)
 			if strings.Contains(q.Query, "resolveReviewThread") {
+				f.resolveTries++
+				if f.denyResolve {
+					send(map[string]any{"errors": []any{map[string]any{"type": "FORBIDDEN", "message": "Resource not accessible by integration"}}})
+					return
+				}
 				id, _ := q.Variables["id"].(string)
 				f.resolves = append(f.resolves, id)
 				var root int64
@@ -333,6 +340,8 @@ type fakeLLM struct {
 	failOffer   int              // the Nth request offering tools fails with a 500 (0: none)
 	prose       int              // tool-offering requests answered in prose instead of JSON
 	proseText   string           // what they say; "" = a sentence of prose
+	reviewCalls int              // code reviews asked for
+	hangAfter   int              // reviews past this many never answer: the server waits for the client to give up (0: none)
 	// seen is told of each request as it arrives, before it's answered, with
 	// its kind and whether it offers tools. It runs under mu: it must not use l.
 	seen func(kind string, tools bool)
@@ -437,6 +446,13 @@ func (l *fakeLLM) handler(t *testing.T) http.Handler {
 		case "code_review":
 			if strings.Contains(user, "go.sum") {
 				t.Errorf("ignored file go.sum was sent to the model")
+			}
+			l.reviewCalls++
+			if l.hangAfter > 0 && l.reviewCalls > l.hangAfter {
+				l.mu.Unlock()
+				<-r.Context().Done()
+				l.mu.Lock() // the deferred unlock needs it held
+				return
 			}
 			reply := l.review
 			if len(l.reviews) > 0 {

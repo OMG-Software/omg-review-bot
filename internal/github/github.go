@@ -781,10 +781,20 @@ func (c *Client) ReviewThreads(ctx context.Context, fullName string, number int)
 	return out, nil
 }
 
+// ErrThreadAccess means GitHub refused to resolve a review thread because the
+// App's installation isn't allowed to ("Resource not accessible by
+// integration"). Asking again for another thread gets the same answer, until
+// someone changes the installation's permissions.
+var ErrThreadAccess = errors.New("the GitHub App isn't allowed to resolve review threads here")
+
 // ResolveReviewThread marks an inline review thread as resolved.
 func (c *Client) ResolveReviewThread(ctx context.Context, threadID string) error {
-	return c.graphql(ctx, `mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{isResolved}}}`,
+	err := c.graphql(ctx, `mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{isResolved}}}`,
 		map[string]any{"id": threadID}, nil)
+	if err != nil && strings.Contains(err.Error(), "Resource not accessible by integration") {
+		return fmt.Errorf("%w (%v)", ErrThreadAccess, err)
+	}
+	return err
 }
 
 // FileContent returns a file's raw content at ref.

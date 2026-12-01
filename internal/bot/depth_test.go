@@ -423,8 +423,11 @@ func TestMinPasses(t *testing.T) {
 	}
 }
 
-// A part of a few hundred lines that comes back clean is looked at again,
-// and told that nothing found is the doubtful answer. A small one isn't.
+// linesFor is how many lines of addedPatch make a diff of about chars.
+func linesFor(chars int) int { return chars*1000/len(addedPatch(1000)) + 1 }
+
+// A part of several hundred lines that comes back clean is looked at again,
+// and told that nothing found is the doubtful answer. A smaller one isn't.
 func TestCleanLargePartGetsASecondLook(t *testing.T) {
 	e := newReviewEnv(t, reviewOf(), noApproval)
 	e.b.pollOnce(e.ctx)
@@ -434,7 +437,7 @@ func TestCleanLargePartGetsASecondLook(t *testing.T) {
 	}
 
 	e = newReviewEnv(t, reviewOf(), noApproval)
-	e.gh.extraFiles = []any{addedFile("big.go", 200)} // about 22,000 characters
+	e.gh.extraFiles = []any{addedFile("big.go", linesFor(secondLookChars+5_000))}
 	e.b.pollOnce(e.ctx)
 	drain(e.ctx, e.b)
 	prompts := e.lm.prompts["code_review"]
@@ -451,6 +454,112 @@ func TestCleanLargePartGetsASecondLook(t *testing.T) {
 	}
 	if strings.Contains(prompts[1], "how the parts fit together") || strings.Contains(prompts[1], "split into") {
 		t.Errorf("a single part got the cross-part prompt")
+	}
+}
+
+// An ordinary pull request, bigger than a few lines but short of the deep
+// look, is reviewed once when the model finds nothing, and when it does find
+// something the next pass is the plain "look again", not the long checklist
+// that sends the model through every changed function with its tools: each
+// pass of that costs minutes on a model that reasons.
+func TestOrdinaryPullRequestIsNotReviewedDeeply(t *testing.T) {
+	// Twice what used to be enough for a second look (12,000 characters).
+	mid := linesFor(24_000)
+
+	e := newReviewEnv(t, reviewOf(), noApproval)
+	e.gh.extraFiles = []any{addedFile("mid.go", mid)}
+	e.b.pollOnce(e.ctx)
+	drain(e.ctx, e.b)
+	if n := len(e.lm.prompts["code_review"]); n != 1 {
+		t.Fatalf("a clean diff of %d lines took %d requests, want 1", mid, n)
+	}
+
+	e = newReviewEnv(t, reviewOf(), noApproval)
+	e.gh.extraFiles = []any{addedFile("mid.go", mid)}
+	e.lm.reviews = []string{reviewOf(divFinding), reviewOf()}
+	e.b.pollOnce(e.ctx)
+	drain(e.ctx, e.b)
+	prompts := e.lm.prompts["code_review"]
+	if len(prompts) != 2 {
+		t.Fatalf("a diff of %d lines with one finding took %d requests, want 2", mid, len(prompts))
+	}
+	if !strings.Contains(prompts[1], "This is pass 2") || !strings.Contains(prompts[1], "error handling, edge cases") {
+		t.Errorf("the repeat pass is not the plain look again:\n%s", prompts[1])
+	}
+	for _, deep := range []string{"If a later step fails after an earlier one succeeded", "Go through the changed functions one by one"} {
+		if strings.Contains(prompts[1], deep) {
+			t.Errorf("an ordinary diff's repeat pass carries the deep checklist (%q)", deep)
+		}
+	}
+
+	// A large one's repeat pass does carry it, after a first pass that found something.
+	e = newReviewEnv(t, reviewOf(), noApproval)
+	e.gh.extraFiles = []any{addedFile("big.go", linesFor(secondLookChars+5_000))}
+	e.lm.reviews = []string{reviewOf(divFinding), reviewOf(), reviewOf()}
+	e.b.pollOnce(e.ctx)
+	drain(e.ctx, e.b)
+	prompts = e.lm.prompts["code_review"]
+	if len(prompts) < 2 || !strings.Contains(prompts[1], "If a later step fails after an earlier one succeeded") {
+		t.Errorf("a large diff's repeat pass lacks the deep checklist (%d requests)", len(prompts))
+	}
+}
+
+// A repeat pass can begin with nothing to list for its part: what the pass
+// before found was in another part's file, or was held from an earlier review.
+// The prompt must not say issues are listed below then, in either mode.
+func TestRepeatPassWithNothingListedSaysSo(t *testing.T) {
+	ordinary := batch{text: strings.Repeat("x", secondLookChars-1)}
+	large := batch{text: strings.Repeat("x", secondLookChars)}
+	listed := []string{"main.go:11 [P2] Division by zero panics"}
+	const promise = "found the issues listed below"
+	for _, c := range []struct {
+		name  string
+		bt    batch
+		found []string
+		want  string
+		not   string
+	}{
+		{"an ordinary part with findings listed", ordinary, listed, promise, "found nothing"},
+		{"an ordinary part with none listed", ordinary, nil, "found nothing in this part's files", promise},
+		{"a large part with findings listed", large, listed, promise, "found nothing"},
+		{"a large part with none listed", large, nil, "found nothing", promise},
+	} {
+		got := batchPrompt("PR\n", 0, 2, c.bt, nil, c.found, 2, 1000, nil)
+		if !strings.Contains(got, c.want) {
+			t.Errorf("%s: the prompt lacks %q", c.name, c.want)
+		}
+		if strings.Contains(got, c.not) {
+			t.Errorf("%s: the prompt says %q", c.name, c.not)
+		}
+	}
+}
+
+// The empty list above is not only reachable by calling the prompt: a model
+// reviewing one part can report a defect in another part's file, which counts
+// as new and sends the part through another pass with nothing of its own to
+// list. Here a small part is followed by a file too big to share it.
+func TestRepeatPassAfterAFindingInAnotherPart(t *testing.T) {
+	e := newReviewEnv(t, reviewOf(), bigContext)
+	e.gh.extraFiles = []any{addedFile("small.go", 100), addedFile("big.go", 1100)}
+	elsewhere := `{"path":"big.go","line":5,"severity":"P2","title":"Replay accepts what small.go refuses","body":"x"}`
+	e.lm.reviews = []string{reviewOf(elsewhere), reviewOf(), reviewOf(), reviewOf(), reviewOf()}
+	e.b.pollOnce(e.ctx)
+	drain(e.ctx, e.b)
+
+	prompts := e.lm.prompts["code_review"]
+	if len(prompts) < 2 || !strings.Contains(prompts[0], "This is part 1 of 2") {
+		t.Fatalf("want a first request for part 1 of 2, got %d requests", len(prompts))
+	}
+	second := prompts[1]
+	if !strings.Contains(second, "This is part 1 of 2") || !strings.Contains(second, "This is pass 2") {
+		t.Fatalf("the second request is not part 1's second pass:\n%.600s", second)
+	}
+	if !strings.Contains(second, "found nothing in this part's files") || strings.Contains(second, "found the issues listed below") {
+		t.Errorf("part 1's second pass was told what it found, with nothing of its own to list:\n%.1200s", second)
+	}
+	// The finding is not lost: it is posted, and part 2's reviewer is told of it.
+	if len(e.gh.reviews) != 1 || len(e.gh.reviews[0].Comments) != 1 || e.gh.reviews[0].Comments[0].Path != "big.go" {
+		t.Errorf("reviews posted = %+v, want one comment on big.go", e.gh.reviews)
 	}
 }
 
