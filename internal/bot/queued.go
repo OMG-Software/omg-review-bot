@@ -56,7 +56,9 @@ func (b *Bot) postQueued(qn *queuedNotice, j job) {
 		return
 	}
 	qn.cl, qn.repo, qn.number, qn.head = app.Installation(pr.InstallationID), pr.Repo, pr.Number, pr.HeadSHA
-	qn.id = b.announceNotice(ctx, qn.cl, pr, queuedBody(pr.HeadSHA, time.Now()))
+	// Called a re-review once the bot has posted a review of the PR (see reviewPR).
+	posted, postedErr := b.store.PostedReviews(pr.AccountID, pr.Repo, pr.Number)
+	qn.id = b.announceNotice(ctx, qn.cl, pr, queuedBody(pr.HeadSHA, time.Now(), postedErr == nil && posted > 0))
 }
 
 // takeQueued returns review job j's queued comment once its post has
