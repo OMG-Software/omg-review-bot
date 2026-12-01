@@ -554,8 +554,9 @@ event checks it for replies, so polling only catches anything missed.
    what the bot is doing, how long that step and the whole job have taken, and, in a review, a cell
    for each part of the diff (done, being reviewed, waiting; up to 24 parts, past which the part is
    only given in words), the part's pass, the findings so far and the file the model is reading.
-   There is no percentage or estimate: how many passes a part takes
-   depends on what the model finds. The card updates every few seconds while the page is open, and the
+   When several models review at once there is no one part, pass or file to show, so the card says
+   how many models are reviewing, with the times. There is no percentage or estimate: how many
+   passes a part takes depends on what the model finds. The card updates every few seconds while the page is open, and the
    page reloads when the work ends. It isn't shown for PRs that are idle when the page is opened.
 2. Files that are ignored, deleted or binary are skipped. Each remaining diff line is labelled
    with its new-file line number, so the model doesn't have to work out line numbers inside diff
