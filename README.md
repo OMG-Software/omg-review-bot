@@ -549,7 +549,13 @@ event checks it for replies, so polling only catches anything missed.
 1. When a PR's head commit changes, the PR becomes `pending`. After the *wait after push*
    delay, it's queued. Up to four jobs (reviews or replies) run at once, each on a different PR, so
    the model never gets more than four requests at a time. A PR's own jobs run one after another.
-   The dashboard shows the four review slots, each with the PR it's working on or `Idle`.
+   The dashboard shows the four review slots, each with the PR it's working on or `Idle`. A PR's own
+   page shows a progress card while the bot has work for it: `Queued` while it waits for a slot, then
+   what the bot is doing, how long that step and the whole job have taken, and, in a review, one cell
+   for each part of the diff (done, being reviewed, waiting), the part's pass, the findings so far and
+   the file the model is reading. There is no percentage or estimate: how many passes a part takes
+   depends on what the model finds. The card updates every few seconds while the page is open, and the
+   page reloads when the work ends. It isn't shown for PRs that are idle when the page is opened.
 2. Files that are ignored, deleted or binary are skipped. Each remaining diff line is labelled
    with its new-file line number, so the model doesn't have to work out line numbers inside diff
    hunks. Large diffs are split into parts that fit the context, and no part carries more than
@@ -629,7 +635,11 @@ event checks it for replies, so polling only catches anything missed.
    until the next push or **Review now**. Clicking **Review now** while an automatic review of the
    PR is already queued turns that queued review into the manual one, so the request isn't lost,
    and a manual review that has to wait (for example, when its org's settings can't be read) keeps
-   its place even if the queue is full when it's retried.
+   its place even if the queue is full when it's retried. A PR never has two reviews running: a
+   push while one is under way stops it, and nothing is posted for the old commit (the review
+   notice says so, and it isn't counted as a failure). The new commit is reviewed after the
+   *Wait after push* delay, and a review someone asked for by hand stays asked for. A review
+   that has reached the posting step finishes first, then the new commit follows.
 9. Each posted review counts as one round on the PR, and its body says which ("Bot review number
    3 of 10"). Once the bot has posted *Most reviews per PR* reviews, the next push isn't reviewed:
    the PR shows `limit` and gets one comment saying the limit is reached. Later pushes aren't

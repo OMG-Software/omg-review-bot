@@ -60,7 +60,21 @@ type Activity struct {
 	// another account while the job runs.
 	Account int64
 	Since   time.Time // when What started (each step of a job restarts it)
-	started time.Time // when the job started, which orders Working
+	Started time.Time // when the job started, which orders Working
+	// Progress is how far a review has got, for the steps that can say.
+	Progress Progress
+}
+
+// Progress is how far a review has got, as far as the bot can tell. What it
+// can't know isn't here: how many passes a part takes depends on what the model
+// finds, so there is no total for them, and so no percentage.
+type Progress struct {
+	Phase string // the step in a few words; "" for a step that has only What
+	Parts int    // how many parts the diff was split into; 0 until that's known
+	Part  int    // the part being reviewed, from 1; Parts+1 once every part is done
+	Pass  int    // that part's pass, from 1
+	Found int    // findings so far in this review
+	Doing string // what the model is at: "thinking", "reading a file", ...
 }
 
 // workers is how many jobs run at once. Jobs for the same PR still run one
@@ -150,6 +164,9 @@ type Bot struct {
 	// can't take over the running review's comment.
 	running map[string]bool
 	after   map[string]job
+	// runs holds the review under way for each PR (prKey), so a push to the PR
+	// can stop it (see supersede).
+	runs map[string]*reviewRun
 	// repliesWaiting holds the PRs (prKey) whose thread replies wait for the
 	// review of a new push (see replyThreads), so that review's end answers them.
 	repliesWaiting map[string]bool
@@ -222,6 +239,7 @@ func New(st *store.Store, dataDir string, log *slog.Logger) *Bot {
 		notices:         map[string]*queuedNotice{},
 		running:         map[string]bool{},
 		after:           map[string]job{},
+		runs:            map[string]*reviewRun{},
 		repliesWaiting:  map[string]bool{},
 		commandsTaken:   map[int64]bool{},
 		active:          map[string][]job{},
@@ -382,7 +400,7 @@ func (b *Bot) Status() Status {
 			s.Slots[i] = a
 		}
 	}
-	sort.SliceStable(s.Working, func(i, j int) bool { return s.Working[i].started.Before(s.Working[j].started) })
+	sort.SliceStable(s.Working, func(i, j int) bool { return s.Working[i].Started.Before(s.Working[j].Started) })
 	s.QueueLen = len(b.queued)
 	s.Stopped = b.Stopped()
 	if b.app != nil {
@@ -395,19 +413,63 @@ func (b *Bot) Status() Status {
 
 // setCurrent records what the worker running ctx's job is doing.
 func (b *Bot) setCurrent(ctx context.Context, pr *store.PR, format string, args ...any) {
+	b.setStep(ctx, pr, Progress{}, format, args...)
+}
+
+// setStep is setCurrent for a step that has progress to show. A step's
+// progress is its own: the next step starts without it.
+func (b *Bot) setStep(ctx context.Context, pr *store.PR, p Progress, format string, args ...any) {
 	slot, ok := ctx.Value(workerSlot{}).(int)
 	if !ok || slot < 0 || slot >= workers {
 		return // not run by a worker, so there's no worker's progress to show
 	}
 	now := time.Now()
 	b.mu.Lock()
-	started := b.working[slot].started
+	started := b.working[slot].Started
 	if started.IsZero() {
 		started = now
 	}
 	b.working[slot] = Activity{What: fmt.Sprintf(format, args...), Repo: pr.Repo, Number: pr.Number, Title: pr.Title,
-		Account: pr.AccountID, Since: now, started: started}
+		Account: pr.AccountID, Since: now, Started: started, Progress: p}
 	b.mu.Unlock()
+}
+
+// noteDoing says what the model in the review this worker is on is doing,
+// without restarting the step's clock. It does nothing unless the step shows
+// parts: with several models reviewing at once there is no one thing to show.
+func (b *Bot) noteDoing(ctx context.Context, doing string) {
+	slot, ok := ctx.Value(workerSlot{}).(int)
+	if !ok || slot < 0 || slot >= workers {
+		return
+	}
+	b.mu.Lock()
+	if b.working[slot].Progress.Parts > 0 {
+		b.working[slot].Progress.Doing = doing
+	}
+	b.mu.Unlock()
+}
+
+// PRWork is what the bot is doing for one pull request right now: the step
+// of the worker on it, or that a job for it is waiting for a worker. account
+// is the PR's own, so work for a PR that has since passed to another account
+// under the same name isn't shown against it.
+func (b *Bot) PRWork(repo string, number int, account int64) (act Activity, working, queued bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, a := range b.working {
+		if a.What != "" && a.Number == number && a.Account == account && strings.EqualFold(a.Repo, repo) {
+			return a, true, false
+		}
+	}
+	for _, kind := range []jobKind{jobReview, jobReplies} {
+		want := job{kind: kind, repo: repo, number: number}.key()
+		for k := range b.queued {
+			if strings.EqualFold(k, want) {
+				return Activity{}, false, true
+			}
+		}
+	}
+	return Activity{}, false, false
 }
 
 // admit starts j in worker slot unless new work is stopped, in which case it
@@ -425,7 +487,7 @@ func (b *Bot) admit(ctx context.Context, slot int, j job) bool {
 		stopped, ch := b.stopped, b.resumed
 		if !stopped {
 			now := time.Now()
-			b.working[slot] = Activity{What: "Starting", Repo: j.repo, Number: j.number, Account: j.org, Since: now, started: now}
+			b.working[slot] = Activity{What: "Starting", Repo: j.repo, Number: j.number, Account: j.org, Since: now, Started: now}
 		}
 		b.stopMu.Unlock()
 		b.mu.Unlock()
@@ -641,7 +703,7 @@ func (b *Bot) work(ctx context.Context, slot int, run func(context.Context, job)
 }
 
 // prKey names the PR a job is for, whatever its kind.
-func prKey(j job) string { return fmt.Sprintf("%s#%d", strings.ToLower(j.repo), j.number) }
+func prKey(j job) string { return prNumberKey(j.repo, j.number) }
 
 // jobOrg returns the account j's PR belongs to (0 if it isn't tracked).
 func (b *Bot) jobOrg(j job) int64 {
@@ -799,11 +861,16 @@ func (b *Bot) runJob(ctx context.Context, j job) {
 			b.log.Error("panic", "stack", string(debug.Stack()))
 		}
 	}()
-	jctx, cancel := context.WithTimeout(ctx, 45*time.Minute)
+	// The cause lets a newer push stop a review (see supersede) apart from a
+	// shutdown or the time limit.
+	jctx, cancelCause := context.WithCancelCause(ctx)
+	defer cancelCause(nil)
+	jctx, cancel := context.WithTimeout(jctx, 45*time.Minute)
 	defer cancel()
 	switch j.kind {
 	case jobReview:
 		defer b.reviewDone(j)
+		defer b.startRun(j, cancelCause)() // ends first, so reviewDone sees no run
 		b.handleReview(jctx, j)
 	case jobReplies:
 		b.handleReplies(jctx, j)

@@ -141,8 +141,11 @@ func (b *Bot) handleReview(ctx context.Context, j job) {
 	_ = b.store.SavePR(pr)
 	b.prMu.Unlock()
 
-	b.setCurrent(ctx, pr, "Reviewing %s#%d", pr.Repo, pr.Number)
+	b.setStep(ctx, pr, Progress{Phase: "Getting the diff ready"}, "Reviewing %s#%d", pr.Repo, pr.Number)
 	fetchedPull, err := b.reviewPR(ctx, st, pr, qn, force)
+	if err != nil && superseded(ctx) {
+		err = errSuperseded // whatever the cancelled calls failed with
+	}
 	if qn != nil && !qn.claimed {
 		// The review stopped before it could take the comment over (GitHub
 		// unreachable, say, or the PR closed); the status below says whether
@@ -177,6 +180,12 @@ func (b *Bot) handleReview(ctx context.Context, j job) {
 	switch {
 	case errors.Is(err, errSkip):
 		b.recompute(cur, st)
+	case errors.Is(err, errSuperseded):
+		// Not a failure: the new commit is due (after its debounce), and a
+		// review asked for by hand is still asked for.
+		cur.ForceRetry = force && cur.Open
+		b.recompute(cur, st)
+		b.logf("info", cur.Repo, cur.Number, "review stopped: a newer commit (%s) was pushed", short(cur.HeadSHA))
 	case err != nil && !errors.Is(err, errAlreadyReviewed):
 		cur.LastError = err.Error()
 		if cur.AttemptSHA != cur.HeadSHA {
@@ -533,6 +542,10 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 		b.logf("info", pr.Repo, pr.Number, "skipping automatic review of %s: commit already reviewed", short(head))
 		return gp, errAlreadyReviewed
 	}
+	// From here a push to the PR stops this review (see supersede).
+	if err := b.trackHead(pr, head, gp.UpdatedAt); err != nil {
+		return nil, err
+	}
 	sk := b.loadSkill(st)
 	// The organization's own models if it has them, else the instance's.
 	if st, err = b.modelSettings(st, pr.AccountID); err != nil {
@@ -564,6 +577,9 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 	}
 	var raw strings.Builder
 	defer func() {
+		if err != nil && superseded(ctx) {
+			err = errSuperseded // not what the cancelled calls failed with
+		}
 		switch {
 		case noticeID == 0:
 		case err == nil && rec.Status == "nothing to review":
@@ -575,6 +591,8 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 			// Not returned once the notice is up today, but if it ever is,
 			// the notice shouldn't stay "under way" either.
 			b.updateNotice(cl, pr, noticeID, notice.skippedBody())
+		case errors.Is(err, errSuperseded):
+			b.updateNotice(cl, pr, noticeID, notice.supersededBody())
 		default:
 			// Same count handleReview uses to decide on a retry, from the PR
 			// as stored now: pr is from before the fetch, and a push since
@@ -590,6 +608,8 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 		switch {
 		case errors.Is(err, errSkip):
 			rec.Status = "skipped"
+		case errors.Is(err, errSuperseded):
+			rec.Status, rec.Error = "skipped", "Stopped: a newer commit was pushed."
 		case err != nil:
 			rec.Status, rec.Error = "error", err.Error()
 		}
@@ -737,7 +757,7 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 	// Set after the held check, which shows its own progress: with several
 	// models, the passes don't set it, and this is what the bot is doing.
 	if len(lcs) > 1 {
-		b.setCurrent(ctx, pr, "Reviewing %s#%d with %d models", pr.Repo, pr.Number, len(lcs))
+		b.setStep(ctx, pr, Progress{Phase: fmt.Sprintf("Reviewing with %d models", len(lcs))}, "Reviewing %s#%d with %d models", pr.Repo, pr.Number, len(lcs))
 	}
 	// Each model reviews the whole diff; with several (collate), side by side.
 	passes := make([]reviewPass, len(lcs))
@@ -791,9 +811,16 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 	case len(summaries) == 1:
 		summary = summaries[0]
 	default:
+		b.setStep(ctx, pr, doneParts(p, len(inline)+len(notes), "Writing the summary"), "Writing the summary of %s#%d", pr.Repo, pr.Number)
 		summary = b.synthesizeSummary(ctx, aux, st, gp, summaries, append(append([]finding{}, inline...), notes...))
 	}
 	summary = sanitizeModelText(summary)
+	// Until now a push to the PR stops this review. A pass the push cut short
+	// leaves the findings of those before it, which would post as if whole.
+	if err := b.commitReview(ctx, pr); err != nil {
+		return nil, err
+	}
+	b.setStep(ctx, pr, doneParts(p, len(inline)+len(notes), "Posting the review"), "Posting the review of %s#%d", pr.Repo, pr.Number)
 
 	// Request changes while anything at or above the request-changes level is
 	// open; otherwise approve when nothing at or above the approval level is:
@@ -918,6 +945,12 @@ func passRank(st settings.Settings) int {
 // never approved.
 var errEmptyReview = errors.New("the model's review was empty: no summary and no findings for any part")
 
+// doneParts is the progress of a step that follows the parts' own passes:
+// every part is done, so the one that came last isn't shown as under review.
+func doneParts(p plan, found int, phase string) Progress {
+	return Progress{Phase: phase, Parts: len(p.batches), Part: len(p.batches) + 1, Found: found}
+}
+
 // reviewPass is one model's review of the whole diff, batch by batch.
 type reviewPass struct {
 	label     string // the model(s) that answered
@@ -1007,7 +1040,8 @@ func (b *Bot) reviewPass(ctx context.Context, st settings.Settings, pr *store.PR
 			if many {
 				label = lc.Label() + ", " + label
 			} else {
-				b.setCurrent(ctx, pr, "Reviewing %s#%d (%s)", pr.Repo, pr.Number, label)
+				b.setStep(ctx, pr, Progress{Phase: "Reviewing", Parts: len(p.batches), Part: i + 1, Pass: pass, Found: len(all)},
+					"Reviewing %s#%d (%s)", pr.Repo, pr.Number, label)
 			}
 			var found []string
 			for _, f := range all {
@@ -1080,7 +1114,8 @@ func (b *Bot) integrationPass(ctx context.Context, st settings.Settings, pr *sto
 	if many {
 		label = lc.Label() + ", " + label
 	} else {
-		b.setCurrent(ctx, pr, "Reviewing %s#%d (%s)", pr.Repo, pr.Number, label)
+		b.setStep(ctx, pr, doneParts(p, len(all), "Following the changes across the parts"),
+			"Reviewing %s#%d (%s)", pr.Repo, pr.Number, label)
 	}
 	var found, paths []string
 	for _, f := range all {

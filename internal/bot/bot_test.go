@@ -52,6 +52,7 @@ type fakeGitHub struct {
 	// as it starts (read and cleared outside mu, by the test's wrapper)
 	requestDuring bool
 	docRefs       []string          // refs project docs were read at
+	onFileRead    func(name string) // told of each file the model reads through its tools; runs under mu
 	posted        []string          // PR conversation comments the bot posted
 	edited        map[int64]string  // the latest text of each comment the bot edited
 	editLog       []string          // every edit, in order
@@ -270,6 +271,9 @@ func (f *fakeGitHub) handler(t *testing.T) http.Handler {
 				return
 			}
 			f.fileReads = append(f.fileReads, r.URL.Query().Get("ref")+":"+name)
+			if f.onFileRead != nil {
+				f.onFileRead(name)
+			}
 			if s, ok := f.fileAt[r.URL.Query().Get("ref")+":"+name]; ok {
 				_, _ = io.WriteString(w, s)
 				return
@@ -329,6 +333,9 @@ type fakeLLM struct {
 	failOffer   int              // the Nth request offering tools fails with a 500 (0: none)
 	prose       int              // tool-offering requests answered in prose instead of JSON
 	proseText   string           // what they say; "" = a sentence of prose
+	// seen is told of each request as it arrives, before it's answered, with
+	// its kind and whether it offers tools. It runs under mu: it must not use l.
+	seen func(kind string, tools bool)
 }
 
 func (l *fakeLLM) handler(t *testing.T) http.Handler {
@@ -355,6 +362,13 @@ func (l *fakeLLM) handler(t *testing.T) http.Handler {
 		kind := "text"
 		if req.ResponseFormat != nil {
 			kind = req.ResponseFormat.JSONSchema.Name
+		}
+		if l.seen != nil {
+			seenKind := kind
+			if len(req.Tools) > 0 {
+				seenKind = "code_review"
+			}
+			l.seen(seenKind, len(req.Tools) > 0)
 		}
 		if len(req.Tools) > 0 {
 			kind = "code_review"

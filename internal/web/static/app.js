@@ -133,6 +133,26 @@
     });
   }
 
+  // A PR page while the bot works on the PR: keep its progress card current,
+  // and reload once the work is over so the page shows what it did. Nothing
+  // polls once the PR is idle, and polling waits while the tab is hidden.
+  const progress = document.getElementById("progress");
+  if (progress && progress.dataset.poll) {
+    const wait = () => setTimeout(poll, 3000);
+    const poll = async () => {
+      if (document.hidden) return wait();
+      try {
+        const res = await fetch(progress.dataset.poll, { cache: "no-store", credentials: "same-origin" });
+        if (res.ok && res.headers.get("X-Progress") === "idle") return location.reload();
+        if (res.ok) progress.innerHTML = await res.text();
+      } catch (_) {
+        // The bot may be restarting: ask again.
+      }
+      wait();
+    };
+    wait();
+  }
+
   // Dashboard auto-refresh (paused while the tab is hidden).
   const secs = Number(document.body.dataset.refresh || 0);
   if (secs > 0) {

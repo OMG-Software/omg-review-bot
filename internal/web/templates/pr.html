@@ -24,6 +24,12 @@
 </div>
 {{end}}
 
+{{with .D.Progress}}
+<div class="card progress" id="progress" role="group" aria-label="Progress" data-state="{{.State}}" data-poll="/prs/{{$.D.PR.Repo}}/{{$.D.PR.Number}}/progress">
+  {{template "pr-progress" .}}
+</div>
+{{end}}
+
 <div class="card">
   <h2>Reviews</h2>
   {{if .D.Reviews}}
@@ -52,6 +58,14 @@
   <h2>Activity</h2>
   {{template "pr-activity" .D.Activity}}
 </div>
+{{end}}
+
+{{/* The bot's work on this PR: where it is, from what it knows (see progressView). */}}
+{{define "pr-progress"}}
+<div class="head"><span class="dot" aria-hidden="true"></span><strong>{{.Label}}</strong>{{if .Detail}} <span class="muted">· {{join .Detail " · "}}</span>{{end}}</div>
+{{if .Cells}}<ol class="track" aria-label="Parts of the diff">{{range $i, $c := .Cells}}<li class="{{$c}}" title="Part {{add $i 1}} of {{len $.Cells}}"></li>{{end}}</ol>{{end}}
+{{if .Doing}}<p class="doing muted">The model is {{.Doing}}</p>{{end}}
+{{if .Step}}<p class="times muted">This step {{.Step}}{{if .Total}} · running {{.Total}}{{end}}</p>{{end}}
 {{end}}
 
 {{define "pr-activity"}}
