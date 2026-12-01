@@ -27,6 +27,9 @@ type queuedNotice struct {
 	repo   string
 	number int
 	head   string // the commit the comment names
+	// rereview: the bot has posted a review of the PR before, so the review
+	// this comment is for is called a re-review (see reviewNotice).
+	rereview bool
 	// claimed: reviewPR has taken the comment over and keeps it current.
 	// Only the worker uses it, after done.
 	claimed bool
@@ -56,7 +59,10 @@ func (b *Bot) postQueued(qn *queuedNotice, j job) {
 		return
 	}
 	qn.cl, qn.repo, qn.number, qn.head = app.Installation(pr.InstallationID), pr.Repo, pr.Number, pr.HeadSHA
-	qn.id = b.announceNotice(ctx, qn.cl, pr, queuedBody(pr.HeadSHA, time.Now()))
+	// Called a re-review once the bot has posted a review of the PR (see reviewPR).
+	posted, postedErr := b.store.PostedReviews(pr.AccountID, pr.Repo, pr.Number)
+	qn.rereview = postedErr == nil && posted > 0
+	qn.id = b.announceNotice(ctx, qn.cl, pr, queuedBody(pr.HeadSHA, time.Now(), qn.rereview))
 }
 
 // takeQueued returns review job j's queued comment once its post has
@@ -86,5 +92,5 @@ func (b *Bot) closeQueued(qn *queuedNotice, reason string) {
 	if qn == nil {
 		return
 	}
-	b.updateNotice(qn.cl, &store.PR{Repo: qn.repo, Number: qn.number}, qn.id, notStartedBody(qn.head, reason))
+	b.updateNotice(qn.cl, &store.PR{Repo: qn.repo, Number: qn.number}, qn.id, notStartedBody(qn.head, reason, qn.rereview))
 }

@@ -642,9 +642,20 @@ event checks it for replies, so polling only catches anything missed.
    and a manual review that has to wait (for example, when its org's settings can't be read) keeps
    its place even if the queue is full when it's retried. A PR never has two reviews running: a
    push while one is under way stops it, and nothing is posted for the old commit (the review
-   notice says so, and it isn't counted as a failure). The new commit is reviewed after the
-   *Wait after push* delay, and a review someone asked for by hand stays asked for. A review
-   that has reached the posting step finishes first, then the new commit follows.
+   notice says so and names the new commit, and it isn't counted as a failure). The new commit
+   is reviewed after the *Wait after push* delay, and a review someone asked for by hand stays
+   asked for. A review that has reached the posting step finishes first, then the new commit
+   follows. Once the bot has posted a review of a PR, the next ones are called re-reviews. Each
+   re-review's notice, the PR's one comment from the bot about its reviews, says, when it
+   starts, which commit it reviews and which earlier review it counts from ("Changes since"),
+   and that the comment will be updated. When the re-review is done it's edited to link the posted
+   review, still naming the commit; the review is called a re-review too. A re-review a push has
+   stopped counts from the last review that was posted, not from the one that was stopped, so the
+   re-review that replaces it covers everything since then. A re-review asked for by hand, or one
+   where the bot can't compare the two commits, covers the whole pull request, and its notice
+   doesn't say "Changes since". The notice of a review a push stopped says what was pushed, and
+   that the comment is updated if that commit is then reviewed: it may not be (the PR was closed,
+   say, or the branch was pushed back to the commit last reviewed).
 9. Each posted review counts as one round on the PR, and its body says which ("Bot review number
    3 of 10"). Once the bot has posted *Most reviews per PR* reviews, the next push isn't reviewed:
    the PR shows `limit` and gets one comment saying the limit is reached. Later pushes aren't

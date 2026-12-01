@@ -594,6 +594,18 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 	}
 	ctx = withCallTag(ctx, callTag{kind: store.CallReview, accountID: pr.AccountID, reviewID: rec.ID})
 	notice := reviewNotice{head: head, model: rec.Model, skill: sk.Name, started: time.Unix(rec.StartedAt, 0)}
+	// A re-review is any review once the bot has posted one: a stopped or failed
+	// review posted nothing, so the next is still called a review, not a re-review.
+	// Known before the notice goes up, so every edit of it uses the same name.
+	//
+	// lastPosted is the commit of that review, the one a re-review counts from.
+	// It isn't pr.ReviewedSHA: that also moves on for a run with nothing to
+	// review, which posts nothing, so after review A, a push B with nothing
+	// reviewable and a push C, C is compared with A, not B.
+	var lastPosted string
+	if rv, err := b.store.LatestPostedReview(pr.AccountID, pr.Repo, pr.Number); err == nil && rv != nil {
+		notice.rereview, lastPosted = true, rv.HeadSHA
+	}
 	var noticeID int64
 	if qn != nil {
 		noticeID, qn.claimed = qn.id, true // from here on, the deferred edit below keeps it current
@@ -618,7 +630,13 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 			// the notice shouldn't stay "under way" either.
 			b.updateNotice(cl, pr, noticeID, notice.skippedBody())
 		case errors.Is(err, errSuperseded):
-			b.updateNotice(cl, pr, noticeID, notice.supersededBody())
+			// The push is saved before it stops the review (see applyPull), so
+			// the PR as stored now names the commit that replaces this one.
+			newHead := ""
+			if cur, _ := b.store.GetPR(pr.Repo, pr.Number); cur != nil && cur.AccountID == pr.AccountID {
+				newHead = cur.HeadSHA
+			}
+			b.updateNotice(cl, pr, noticeID, notice.supersededBody(newHead))
 		default:
 			// Same count handleReview uses to decide on a retry, from the PR
 			// as stored now: pr is from before the fetch, and a push since
@@ -715,6 +733,21 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 		fmt.Fprintf(&raw, "full files sent: %s\n\n", strings.Join(sent, ", "))
 	}
 	rec.Batches = len(p.batches)
+	// An automatic re-review raises new findings only on what changed since
+	// the bot's last review; the rest was reviewed then. A review asked for
+	// by hand, or one after a review that was never posted (a baseline, say),
+	// looks at everything. A review stopped by a push, or one that found
+	// nothing to review, posted nothing, so the re-review that follows counts
+	// from the last review that was posted (lastPosted).
+	//
+	// It's worked out before the notice goes up, so the notice says what the
+	// review covers only if the comparison worked (see changedSince).
+	var scope *reviewScope
+	if len(p.batches) > 0 && !force && lastPosted != "" && lastPosted != head {
+		if scope = b.changedSince(ctx, cl, pr, lastPosted, head); scope != nil {
+			notice.since = lastPosted
+		}
+	}
 	if len(p.batches) > 0 {
 		// Only when there's code to review, so a PR with nothing reviewable
 		// doesn't get a notice that's never followed by a review. A queued
@@ -759,17 +792,6 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 			}, nil)
 		}
 		return gp, nil
-	}
-
-	// An automatic re-review raises new findings only on what changed since
-	// the bot's last review; the rest was reviewed then. A review asked for
-	// by hand, or one after a review that was never posted (a baseline, say),
-	// looks at everything.
-	var scope *reviewScope
-	if !force && pr.ReviewedSHA != "" && pr.ReviewedSHA != head {
-		if n, err := b.store.PostedReviews(pr.AccountID, pr.Repo, pr.Number); err == nil && n > 0 {
-			scope = b.changedSince(ctx, cl, pr, pr.ReviewedSHA, head)
-		}
 	}
 
 	// Findings an earlier review held back go first, where they still apply.
@@ -864,8 +886,12 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 	}
 	blocking, requesting := open(st.Review.ApprovalLevel), open(st.Review.RequestChangesLevel)
 	event := reviewEvent(st, blocking, requesting)
+	// The review is called what the notice that links to it calls it: a
+	// re-review once the bot has posted one. pr.ReviewedSHA can't say so: it's
+	// set for a PR first seen as a baseline, with no review posted, and equals
+	// the head when a review of the same commit is asked for by hand.
 	ri := reviewInfo{summary: summary, head: head, inline: inline, notes: notes, held: held, plan: p, dropped: dropped,
-		model: rec.Model, skill: sk.Name, rereview: pr.ReviewedSHA != "" && pr.ReviewedSHA != head, fixed: fixed,
+		model: rec.Model, skill: sk.Name, rereview: notice.rereview, fixed: fixed,
 		round: round, maxRounds: st.Review.MaxRounds, maxComments: limit}
 	if scope != nil {
 		ri.since = scope.since
