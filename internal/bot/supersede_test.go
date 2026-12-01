@@ -53,7 +53,12 @@ func TestPushStopsTheReviewUnderWay(t *testing.T) {
 			if len(e.gh.reviews) != 0 {
 				t.Fatalf("a review of the old commit was posted: %+v", e.gh.reviews)
 			}
-			if n := len(e.lm.prompts["code_review"]); n != 1 {
+			// The fake model finishes the request the bot gave up on, under its
+			// lock: taking it waits for that, and keeps the read from racing it.
+			e.lm.mu.Lock()
+			n := len(e.lm.prompts["code_review"])
+			e.lm.mu.Unlock()
+			if n != 1 {
 				t.Errorf("the model was asked %d times; the stopped review should not have gone on", n)
 			}
 			pr, err := e.st.GetPR("acme/web", 7)

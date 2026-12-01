@@ -2,6 +2,7 @@ package web
 
 import (
 	"bytes"
+	"encoding/json"
 	"net/http"
 	"net/url"
 	"reflect"
@@ -120,8 +121,10 @@ func TestPRProgressEndpoint(t *testing.T) {
 		t.Errorf("an idle PR's page has a progress card")
 	}
 	code, body, hdr := s.get("/prs/acme/web/7/progress")
-	if code != http.StatusOK || hdr.Get("X-Progress") != "idle" || body != "" || hdr.Get("Cache-Control") != "no-store" {
-		t.Errorf("idle: %d %q %v", code, body, hdr)
+	var card progressView
+	if err := json.Unmarshal([]byte(body), &card); err != nil || code != http.StatusOK || card.State != "idle" ||
+		!strings.HasPrefix(hdr.Get("Content-Type"), "application/json") || hdr.Get("Cache-Control") != "no-store" {
+		t.Errorf("idle: %d %q %v (%v)", code, body, hdr, err)
 	}
 
 	// Review now queues a job, and nothing here runs it: the PR is waiting.
@@ -135,9 +138,11 @@ func TestPRProgressEndpoint(t *testing.T) {
 		}
 	}
 	code, body, hdr = s.get("/prs/acme/web/7/progress")
-	if code != http.StatusOK || hdr.Get("X-Progress") != "queued" || !strings.Contains(body, "waiting for a free worker") ||
-		!strings.HasPrefix(hdr.Get("Content-Type"), "text/html") || strings.Contains(body, "<html") {
-		t.Errorf("queued: %d %q %v", code, body, hdr)
+	card = progressView{}
+	if err := json.Unmarshal([]byte(body), &card); err != nil || code != http.StatusOK || card.State != "queued" || card.Label != "Queued" ||
+		len(card.Detail) != 1 || card.Detail[0] != "waiting for a free worker" ||
+		!strings.HasPrefix(hdr.Get("Content-Type"), "application/json") || strings.Contains(body, "<") {
+		t.Errorf("queued: %d %q %v (%v)", code, body, hdr, err)
 	}
 
 	// Another organization's PR: not even its existence.

@@ -1,7 +1,6 @@
 package web
 
 import (
-	"bytes"
 	"fmt"
 	"net/http"
 	"time"
@@ -18,14 +17,18 @@ const maxCells = 24
 // PR. It shows only what the bot knows. There is no percentage: how many
 // passes each part takes depends on what the model finds, so the one total
 // that would make it a fraction can't be known.
+//
+// The page draws it from the "pr-progress" template, and keeps it current from
+// the JSON of the same fields (see prProgress), so that nothing the bot or the
+// model named is ever parsed as HTML in the browser.
 type progressView struct {
-	State  string   // "working", or "queued": the job is waiting for a worker
-	Label  string   // what the bot is doing
-	Cells  []string // one per part of the diff: "done", "now" or "todo"; none until it is split
-	Detail []string // where it is, in short phrases: "part 3 of 5", "pass 2", "4 findings so far"
-	Doing  string   // what the model is at, while it reviews
-	Step   string   // how long this step has taken
-	Total  string   // how long the job has run
+	State  string   `json:"state"`  // "working", or "queued": the job is waiting for a worker
+	Label  string   `json:"label"`  // what the bot is doing
+	Cells  []string `json:"cells"`  // one per part of the diff: "done", "now" or "todo"; none until it is split
+	Detail []string `json:"detail"` // where it is, in short phrases: "part 3 of 5", "pass 2", "4 findings so far"
+	Doing  string   `json:"doing"`  // what the model is at, while it reviews
+	Step   string   `json:"step"`   // how long this step has taken
+	Total  string   `json:"total"`  // how long the job has run
 }
 
 // progressFor builds the card from what bot.PRWork reported; nil when the bot
@@ -105,10 +108,9 @@ func (s *Server) progressOf(pr *store.PR) *progressView {
 	return progressFor(act, working, queued, time.Now())
 }
 
-// prProgress is the PR page's progress card as HTML, for the page to swap in
-// while the bot works on the PR. The X-Progress header says whether it is
-// ("working" or "queued") and, as "idle", that it has stopped, so the page
-// reloads to show what it did.
+// prProgress is the PR page's progress card as JSON, for the page to draw
+// while the bot works on the PR. Its state is "working" or "queued" and, as
+// "idle", that the work has stopped, so the page reloads to show what it did.
 func (s *Server) prProgress(w http.ResponseWriter, r *http.Request) {
 	pr := s.prFor(w, r)
 	if pr == nil {
@@ -117,16 +119,7 @@ func (s *Server) prProgress(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	v := s.progressOf(pr)
 	if v == nil {
-		w.Header().Set("X-Progress", "idle")
-		return
+		v = &progressView{State: "idle"}
 	}
-	var buf bytes.Buffer
-	if err := s.pages["pr.html"].ExecuteTemplate(&buf, "pr-progress", v); err != nil {
-		s.log.Error("render", "page", "pr-progress", "err", err)
-		http.Error(w, "template error", http.StatusInternalServerError)
-		return
-	}
-	w.Header().Set("X-Progress", v.State)
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = buf.WriteTo(w)
+	writeJSON(w, http.StatusOK, v)
 }

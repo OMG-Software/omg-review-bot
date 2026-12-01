@@ -138,13 +138,46 @@
   // polls once the PR is idle, and polling waits while the tab is hidden.
   const progress = document.getElementById("progress");
   if (progress && progress.dataset.poll) {
+    // The card as the "pr-progress" template draws it, built from text only:
+    // what the bot and the model name (a file, a step) is never parsed as HTML.
+    const node = (tag, cls, text) => {
+      const n = document.createElement(tag);
+      n.className = cls;
+      n.textContent = text;
+      return n;
+    };
+    const draw = (v) => {
+      progress.dataset.state = v.state;
+      const dot = node("span", "dot", "");
+      dot.setAttribute("aria-hidden", "true");
+      const head = node("div", "head", "");
+      head.append(dot, node("strong", "", v.label));
+      if (v.detail && v.detail.length) head.append(" ", node("span", "muted", "· " + v.detail.join(" · ")));
+      const parts = [head];
+      if (v.cells && v.cells.length) {
+        const track = node("ol", "track", "");
+        track.setAttribute("aria-label", "Parts of the diff");
+        v.cells.forEach((state, i) => {
+          const cell = node("li", state, "");
+          cell.title = `Part ${i + 1} of ${v.cells.length}`;
+          track.append(cell);
+        });
+        parts.push(track);
+      }
+      if (v.doing) parts.push(node("p", "doing muted", "The model is " + v.doing));
+      if (v.step) parts.push(node("p", "times muted", "This step " + v.step + (v.total ? " · running " + v.total : "")));
+      progress.replaceChildren(...parts);
+    };
     const wait = () => setTimeout(poll, 3000);
     const poll = async () => {
       if (document.hidden) return wait();
       try {
         const res = await fetch(progress.dataset.poll, { cache: "no-store", credentials: "same-origin" });
-        if (res.ok && res.headers.get("X-Progress") === "idle") return location.reload();
-        if (res.ok) progress.innerHTML = await res.text();
+        if (res.ok) {
+          const v = await res.json();
+          if (v.state === "idle") return location.reload();
+          draw(v);
+        }
       } catch (_) {
         // The bot may be restarting: ask again.
       }
