@@ -214,6 +214,8 @@ type Bot struct {
 	// roundRobin counts the jobs each set of models has started (key: the
 	// organization whose own set it is, 0 for the instance's).
 	roundRobin map[int64]int
+	// outClamps are the output caps model servers refused as too high.
+	outClamps outputClamps
 	// orgBusy counts the workers running each organization's jobs, and
 	// orgHeld holds jobs taken off the queue while their organization had
 	// its share of the workers (see claimPR), oldest first.

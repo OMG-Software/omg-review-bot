@@ -128,7 +128,10 @@ In **Settings → Models → Manage models**:
    leaving the other half for the prompt. A server that reports nothing gets 131072 / 16384, and the
    page says so. For LM Studio, load the model with that context length; for Ollama the context sets
    `num_ctx`, which also sets how much memory the model takes, so lower it if your machine can't
-   hold it.
+   hold it. If you type a **Max output tokens** above the model's maximum, the server refuses the
+   request and says what the maximum is. The bot then asks again once with that maximum, uses it for
+   that model until the bot restarts, and logs a warning. It doesn't change your saved setting, so
+   lower it on the Models page.
 4. Click **Test model**, then **Save**.
 
 You can add more models (up to 8) and choose how they're used:
@@ -746,7 +749,7 @@ defaults; an org owner can override them for their org (see
 | Poll interval | 60 s | Repo list refreshes every 15 min |
 | While webhooks arrive, poll every | 900 s | Used instead of *Poll interval* while webhook deliveries arrive (one in the last 24 h) |
 | Public URL / Client ID / Client secret / Webhook secret | empty | See [Organizations and sign-in](#organizations-and-sign-in) and [Webhooks](#webhooks) |
-| Context tokens / Max output tokens | the model's maximums (131072 / 16384 if its server doesn't say) | Must match how the model is loaded |
+| Context tokens / Max output tokens | the model's maximums (131072 / 16384 if its server doesn't say) | Must match how the model is loaded. An output value above the model's maximum is lowered to it when the server refuses it, until restart |
 | Temperature | 0.2 | |
 
 ### Command-line flags
