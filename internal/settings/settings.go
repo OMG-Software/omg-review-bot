@@ -328,7 +328,7 @@ func Defaults() Settings {
 				"*.lock", "go.sum", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "Cargo.lock",
 				"vendor/", "node_modules/", "dist/", "*.min.js", "*.min.css", "*.map", "*.pb.go", "*.snap", "*.svg",
 			},
-			DebounceSeconds:     60,
+			DebounceSeconds:     600,
 			MaxComments:         20,
 			CommentLevel:        "P5",
 			ApprovalLevel:       "P3",

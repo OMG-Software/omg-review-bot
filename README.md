@@ -547,7 +547,7 @@ event checks it for replies, so polling only catches anything missed.
 **Reviewing.**
 
 1. When a PR's head commit changes, the PR becomes `pending`. After the *wait after push*
-   delay, it's queued. Up to four jobs (reviews or replies) run at once, each on a different PR, so
+   delay, it's queued. Every push, seen by the poll or a webhook, restarts that wait. Up to four jobs (reviews or replies) run at once, each on a different PR, so
    the model never gets more than four requests at a time. A PR's own jobs run one after another.
    The dashboard shows the four review slots, each with the PR it's working on or `Idle`. A PR's own
    page shows a progress card while the bot has work for it: `Queued` while it waits for a slot, then
@@ -641,11 +641,16 @@ event checks it for replies, so polling only catches anything missed.
    PR is already queued turns that queued review into the manual one, so the request isn't lost,
    and a manual review that has to wait (for example, when its org's settings can't be read) keeps
    its place even if the queue is full when it's retried. A PR never has two reviews running: a
-   push while one is under way stops it, and nothing is posted for the old commit (the review
-   notice says so and names the new commit, and it isn't counted as a failure). The new commit
-   is reviewed after the *Wait after push* delay, and a review someone asked for by hand stays
-   asked for. A review that has reached the posting step finishes first, then the new commit
-   follows. Once the bot has posted a review of a PR, the next ones are called re-reviews. Each
+   push while one is under way stops it only if it has done less than half of its parts, and
+   nothing is posted for the old commit (the review notice says so and names the new commit, and
+   it isn't counted as a failure). A review of one part counts as half done once its first pass
+   ends. The commit that stopped a review doesn't wait out the *Wait after push* delay again,
+   because the review had waited already; a later push restarts the wait as usual. A review someone
+   asked for by hand stays asked for. A review that has done half of its parts or more is
+   not stopped: it finishes and posts, naming the commit it reviewed, and its notice says what
+   was pushed meanwhile and that it covers the old commit only. The new commit is then
+   reviewed as a re-review from that commit, after the *Wait after push* delay. A review that has
+   reached the posting step finishes the same way. Once the bot has posted a review of a PR, the next ones are called re-reviews. Each
    re-review's notice, the PR's one comment from the bot about its reviews, says, when it
    starts, which commit it reviews and which earlier review it counts from ("Changes since"),
    and that the comment will be updated. When the re-review is done it's edited to link the posted
@@ -731,7 +736,7 @@ defaults; an org owner can override them for their org (see
 
 | Setting | Default | |
 |---|---|---|
-| Wait after push | 60 s | Delay before reviewing, so several quick pushes trigger one review |
+| Wait after push | 600 s | Quiet period before reviewing. Every push restarts it, so a burst of pushes gets one review. Agents often push fixes every 5 to 15 minutes, which is why it is 10 minutes. A saved value is not changed. **Review now** ignores it |
 | Max comments per review | 20 | The most severe findings are posted; the rest are held for the next review (the last automatic review posts them all) |
 | Post comments at | `[P5] NIT` and above | Lower levels are counted in the summary, not posted. Replaces *Minimum severity*: a saved `nit`/`minor`/`major`/`critical` becomes P5/P4/P2/P1. |
 | Approve when nothing is unresolved at | `[P3] MINOR (Defect)` and above | A level from P1 to P5, or *Never approve*. Can't be broader than the comment level. For example, comments at P4 with approval at P3: the bot approves when no P1–P3 finding is open, even with open P4 comments. An instance that saved *Never approve* before P3 became the default keeps it. |

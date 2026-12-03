@@ -324,7 +324,8 @@ func (b *Bot) applyPull(st settings.Settings, r store.Repo, p *github.PullReques
 	if p.Head.SHA != "" && pr.HeadSHA != p.Head.SHA {
 		pr.HeadSHA = p.Head.SHA
 		u.pushed = true
-		// Debounce: people often push several commits in a row.
+		// Debounce: people often push several commits in a row, so every push
+		// restarts the wait. A poll and a webhook both come here.
 		pr.NotBefore = now + int64(st.Review.DebounceSeconds)
 	}
 	pr.GHUpdatedAt = p.UpdatedAt
@@ -336,9 +337,14 @@ func (b *Bot) applyPull(st settings.Settings, r store.Repo, p *github.PullReques
 	u.pr = pr
 	err = b.store.SavePR(pr)
 	if err == nil && u.pushed {
-		// The review of the previous commit, if one is under way, is stopped:
-		// this commit's replaces it.
-		b.supersede(pr)
+		// The review of the previous commit, if one is under way and little
+		// done, is stopped: this commit's replaces it. That review already
+		// waited out the quiet period, so the commit that stopped it doesn't
+		// wait a second one; a push after this one restarts the wait as usual.
+		if b.supersede(pr) {
+			pr.NotBefore = now
+			err = b.store.SavePR(pr)
+		}
 	}
 	return u, err
 }

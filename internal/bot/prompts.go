@@ -270,11 +270,17 @@ func (n reviewNotice) startedBody() string {
 	return n.body("🔍 **"+n.kind()+" started**", fmt.Sprintf("The %s will be posted when it's done, and this comment will be updated then.", n.lower()))
 }
 
-// postedBody says the review is done, with a link to it.
-func (n reviewNotice) postedBody(url string) string {
+// postedBody says the review is done, with a link to it. newHead is the
+// commit the PR was pushed to while the review ran ("" if none): the review
+// covers n.head only, and the notice says so. It doesn't promise a review of
+// newHead, which may not be due one.
+func (n reviewNotice) postedBody(url, newHead string) string {
 	note := fmt.Sprintf("The %s is posted below.", n.lower())
 	if url != "" {
 		note = fmt.Sprintf("The %s is posted [here](%s).", n.lower(), url)
+	}
+	if newHead != "" && newHead != n.head {
+		note += fmt.Sprintf(" The branch was pushed to `%s` while it ran, so the %s covers `%s` only. If that commit is due for review, this comment will be updated when that starts.", short(newHead), n.lower(), short(n.head))
 	}
 	return n.body("✅ **"+n.kind()+" posted**", note)
 }

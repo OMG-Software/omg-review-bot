@@ -108,7 +108,8 @@
 <label class="check"><input type="checkbox" name="rv_skip_drafts" {{if $p.Review.SkipDrafts}}checked{{end}}> Skip draft PRs until they're marked ready</label>
 <label class="check"><input type="checkbox" name="rv_existing" {{if $p.Review.ReviewExisting}}checked{{end}}> Also review PRs that were already open when a repository is first watched</label>
 <div class="row">
-  <label>Wait after push (s) <input name="rv_debounce" type="number" min="0" value="{{$p.Review.DebounceSeconds}}"></label>
+  <label>Wait after push (s) <input name="rv_debounce" type="number" min="0" value="{{$p.Review.DebounceSeconds}}">
+    <small>The wait starts again on every push, so a PR is reviewed once its pushes pause. The default is 600 (10 minutes), which suits authors, such as coding agents, that push fixes in bursts. <b>Review now</b> doesn't wait.</small></label>
   <label>Max comments per review <input name="rv_max_comments" type="number" min="1" max="100" value="{{$p.Review.MaxComments}}"></label>
   <label>Max files per PR <input name="rv_max_files" type="number" min="1" value="{{$p.Review.MaxFiles}}"></label>
   <label>Most reviews per PR <input name="rv_max_rounds" type="number" min="5" max="30" value="{{$p.Review.MaxRounds}}">

@@ -12,7 +12,9 @@ import (
 // errSuperseded ends a review that a newer commit made pointless: the PR was
 // pushed to while it ran, so the review is stopped (nothing is posted for the
 // old commit) and the new one is reviewed instead. It's not a failure, so it
-// doesn't count as an attempt.
+// doesn't count as an attempt. Only a review that has done less than half of
+// its parts is stopped (see reviewRun.pastHalf); a later one finishes and posts
+// its own commit, and the push is reviewed after it.
 var errSuperseded = errors.New("a newer commit was pushed")
 
 // superseded reports whether ctx was ended by a newer commit (see supersede).
@@ -22,7 +24,33 @@ func superseded(ctx context.Context) bool { return errors.Is(context.Cause(ctx),
 type reviewRun struct {
 	head      string // the commit it reviews; "" until it has fetched the PR
 	committed bool   // it's posting its review, which a push no longer stops
+	parts     int    // the parts its passes review, over all its models; 0 until planned
+	done      int    // the parts its passes have finished
 	cancel    context.CancelCauseFunc
+}
+
+// pastHalf reports whether the review has done at least half of its parts, so
+// a push should let it finish rather than throw the work away. Before the parts
+// are planned it hasn't. A review of one part counts as done once that part's
+// first pass ends (see reviewPass), as the passes after it only look again.
+func (r *reviewRun) pastHalf() bool { return r.parts > 0 && r.done*2 >= r.parts }
+
+// planParts records how many parts the review of pr under way will review.
+func (b *Bot) planParts(pr *store.PR, parts int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if run := b.runs[prNumberKey(pr.Repo, pr.Number)]; run != nil {
+		run.parts = parts
+	}
+}
+
+// partDone records that one of those parts is finished.
+func (b *Bot) partDone(pr *store.PR) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if run := b.runs[prNumberKey(pr.Repo, pr.Number)]; run != nil {
+		run.done++
+	}
 }
 
 // prNumberKey is prKey for a PR named by its repository and number.
@@ -77,23 +105,31 @@ func (b *Bot) trackHead(pr *store.PR, head, updatedAt string) error {
 }
 
 // supersede stops the review under way for pr if it's of a commit other than
-// pr's head, as recorded just now by a push. The caller holds prMu. A review
-// that's posting is left to finish: stopping it there could leave the
-// findings it held back saved for a review that was never posted.
-func (b *Bot) supersede(pr *store.PR) {
+// pr's head, as recorded just now by a push, and has done less than half of its
+// parts (see reviewRun.pastHalf). It reports whether it stopped one. The caller
+// holds prMu. A review that's posting is left to finish: stopping it there
+// could leave the findings it held back saved for a review that was never
+// posted. So is one that's past half: it posts a review that names its own
+// commit, and the push is reviewed after it as a re-review.
+func (b *Bot) supersede(pr *store.PR) (stopped bool) {
 	b.mu.Lock()
 	run := b.runs[prNumberKey(pr.Repo, pr.Number)]
-	stop := run != nil && !run.committed && run.head != "" && run.head != pr.HeadSHA
-	var old string
-	if stop {
-		old = run.head
-		run.head = "" // so the next push doesn't stop it, or log it, again
+	if run == nil || run.committed || run.head == "" || run.head == pr.HeadSHA {
+		b.mu.Unlock()
+		return false
+	}
+	old, finish := run.head, run.pastHalf()
+	run.head = "" // so the next push doesn't stop it, or log it, again
+	if !finish {
 		run.cancel(errSuperseded)
 	}
 	b.mu.Unlock()
-	if stop {
-		b.logAs(pr.AccountID, "info", pr.Repo, pr.Number, "stopping the review of %s: %s was pushed", short(old), short(pr.HeadSHA))
+	if finish {
+		b.logAs(pr.AccountID, "info", pr.Repo, pr.Number, "letting the review of %s finish: %s was pushed, but half of it or more is done", short(old), short(pr.HeadSHA))
+		return false
 	}
+	b.logAs(pr.AccountID, "info", pr.Repo, pr.Number, "stopping the review of %s: %s was pushed", short(old), short(pr.HeadSHA))
+	return true
 }
 
 // commitReview is the review's point of no return, just before it posts. It
