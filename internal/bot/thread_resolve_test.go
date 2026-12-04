@@ -1,11 +1,13 @@
 package bot
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/OMG-Software/omg-review-bot/internal/github"
 	"github.com/OMG-Software/omg-review-bot/internal/store"
 )
 
@@ -60,7 +62,7 @@ func TestThreadReplySaysWhatHappenedToTheThread(t *testing.T) {
 			}
 			reply := replies[0]
 			if tc.wantNote == "" {
-				for _, note := range []string{resolveNote(resolveDone), resolveNote(resolveDenied), resolveNote(resolveFailed)} {
+				for _, note := range []string{resolveNote(resolveDone), resolveNote(resolveAlready), resolveNote(resolveDenied), resolveNote(resolveFailed)} {
 					if strings.Contains(reply, note) {
 						t.Errorf("reply to an open finding says %q:\n%s", note, reply)
 					}
@@ -142,5 +144,41 @@ func TestThreadReopenedWhenItsReplyFails(t *testing.T) {
 	}
 	if !e.st.IsHandled(901) {
 		t.Error("the message wasn't marked handled after the reply posted")
+	}
+}
+
+// A reply can fail because the job's context ended, and opening the thread
+// again must still go out then.
+func TestReopenThreadOutlivesTheJobsContext(t *testing.T) {
+	e := newReviewEnv(t, reviewOf(divFinding), noApproval)
+	e.b.pollOnce(e.ctx) // sets up the App and posts the finding
+	drain(e.ctx, e.b)
+	const findingID = int64(1000)
+	e.gh.mu.Lock()
+	e.gh.resolved[findingID] = true
+	e.gh.mu.Unlock()
+
+	ctx, cancel := context.WithCancel(e.ctx)
+	cancel()
+	pr, _ := e.st.GetPR("acme/web", 7)
+	root := &github.ReviewComment{ID: findingID, Path: "main.go"}
+	e.b.reopenThread(ctx, e.b.app.Installation(10), pr, root, fmt.Sprintf("T%d", findingID))
+
+	e.gh.mu.Lock()
+	defer e.gh.mu.Unlock()
+	if len(e.gh.unresolves) != 1 || e.gh.resolved[findingID] {
+		t.Errorf("opened again %v, resolved now %v; want the thread opened again despite the cancelled job", e.gh.unresolves, e.gh.resolved[findingID])
+	}
+}
+
+// Each outcome has its own closing line, so the reply says what GitHub did.
+func TestResolveNotesDiffer(t *testing.T) {
+	seen := map[string]resolveOutcome{}
+	for _, o := range []resolveOutcome{resolveDone, resolveAlready, resolveDenied, resolveFailed} {
+		n := resolveNote(o)
+		if prev, ok := seen[n]; ok {
+			t.Errorf("outcomes %d and %d share the note %q", prev, o, n)
+		}
+		seen[n] = o
 	}
 }

@@ -698,9 +698,11 @@ thread (for an outdated comment, ±60 lines). It can agree that an issue is reso
 comment, or answer the question. When it agrees the concern no longer applies, because the code
 now fixes it or the person showed it isn't a real problem, it resolves the thread and then says
 so in its reply. The reply's last line says what happened to the thread, from GitHub's answer
-rather than the model's text: resolved, or left open because GitHub refused (see the *Contents*
-permission in [Create the GitHub App](#1-create-the-github-app)) and the person should resolve
-it. If the reply then fails to post, the bot opens the thread again and answers on its next
+rather than the model's text: resolved, already resolved, or left open for the person to
+resolve. A thread left open says whether GitHub refused for lack of permission (see the
+*Contents* permission in [Create the GitHub App](#1-create-the-github-app)) or failed for
+another reason, such as an error or a thread missing from GitHub's list; only a refusal calls
+for a permission change, and the activity log has the details. If the reply then fails to post, the bot opens the thread again and answers on its next
 check. (A fix check, described above, still replies first and then resolves.) A reply posted while a new push waits for its review ("Fixed in
 abc1234") is answered after that review: if the review's fix check confirms the fix, the thread
 is resolved with no answer, and otherwise the reply is answered against the new code.

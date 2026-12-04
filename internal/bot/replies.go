@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/OMG-Software/omg-review-bot/internal/github"
 	"github.com/OMG-Software/omg-review-bot/internal/llm"
@@ -232,8 +233,10 @@ const (
 // never says the thread is resolved while it stays open.
 func resolveNote(o resolveOutcome) string {
 	switch o {
-	case resolveDone, resolveAlready:
+	case resolveDone:
 		return "Marking this thread resolved."
+	case resolveAlready:
+		return "This thread is already resolved."
 	case resolveDenied:
 		return "I can't resolve this thread: GitHub doesn't let this App resolve review threads in this repository " +
 			"(its installation needs **Contents: Read and write**). Please resolve it yourself."
@@ -244,8 +247,12 @@ func resolveNote(o resolveOutcome) string {
 
 // reopenThread opens again a thread resolved for a reply that then failed to
 // post. If that fails too, the log says the thread is closed without a reply.
+// The reply may have failed because the job's context ended, so this request
+// gets its own short deadline rather than the job's.
 func (b *Bot) reopenThread(ctx context.Context, cl *github.Client, pr *store.PR, root *github.ReviewComment, threadID string) {
-	if err := cl.UnresolveReviewThread(ctx, threadID); err != nil {
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	if err := cl.UnresolveReviewThread(rctx, threadID); err != nil {
 		b.logf("warn", pr.Repo, pr.Number, "the thread on %s:%d is resolved, but the reply saying why didn't post and it couldn't be opened again: %v",
 			root.Path, root.AnyLine(), err)
 		return
