@@ -153,7 +153,7 @@ func countLevels(level string, sevs []string) int {
 // logResolveDenied says that GitHub won't let the bot resolve review threads,
 // and what that means. A job says it once, for the first thread, not for each.
 func (b *Bot) logResolveDenied(pr *store.PR, root *github.ReviewComment, err error) {
-	b.logf("warn", pr.Repo, pr.Number, "could not close the finding on %s:%d: %v. Findings confirmed fixed stay open (which can hold up approving) until someone resolves them; the other threads of this job aren't tried. Check the GitHub App's permissions on %s's installation.",
+	b.logf("warn", pr.Repo, pr.Number, "could not close the finding on %s:%d: %v. Findings confirmed fixed stay open (which can hold up approving) until someone resolves them; the other threads of this job aren't tried. GitHub lets an App resolve review threads only with the repository permission Contents: Read and write; grant it to the App and accept it on %s's installation.",
 		root.Path, root.AnyLine(), err, strings.SplitN(pr.Repo, "/", 2)[0])
 }
 

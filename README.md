@@ -99,7 +99,7 @@ Developer Program.
 | Homepage URL | anything, e.g. your org's page |
 | Callback URL | `<bot address>/auth/github/callback`, for [GitHub sign-in](#organizations-and-sign-in). The bot shows the exact URL in **Settings → Sign-in and webhooks**. |
 | Webhook → Active | **unticked** to poll, or ticked to use [webhooks](#webhooks) |
-| Repository permissions | **Pull requests: Read and write** · **Contents: Read-only** · **Metadata: Read-only** |
+| Repository permissions | **Pull requests: Read and write** · **Contents: Read-only** · **Metadata: Read-only**. To let the bot resolve review threads, give **Contents: Read and write** instead: GitHub refuses an App's request to resolve a thread without it, even with *Pull requests: Read and write*. It also lets the App push to the repositories it's installed on, which the bot never does. Without it the bot leaves its threads open and says so in them, and an open finding at the request-changes level keeps the change request until someone resolves it. |
 | Organization permissions | **Members: Read-only** (lets sign-in read each person's role in the org) |
 | Where can this App be installed | Only on this account, or **Any account** to serve several orgs (see [Adding more organizations](#adding-more-organizations)) |
 
@@ -696,8 +696,11 @@ event checks it for replies, so polling only catches anything missed.
 thread. It's given the diff hunk, the current code around the line (±30 lines) and the whole
 thread (for an outdated comment, ±60 lines). It can agree that an issue is resolved, defend its
 comment, or answer the question. When it agrees the concern no longer applies, because the code
-now fixes it or the person showed it isn't a real problem, it says so in its reply and then
-resolves the thread. A reply posted while a new push waits for its review ("Fixed in
+now fixes it or the person showed it isn't a real problem, it resolves the thread and then says
+so in its reply. The reply's last line says what happened to the thread, from GitHub's answer
+rather than the model's text: resolved, or left open because GitHub refused (see the *Contents*
+permission in [Create the GitHub App](#1-create-the-github-app)) and the person should resolve
+it. A reply posted while a new push waits for its review ("Fixed in
 abc1234") is answered after that review: if the review's fix check confirms the fix, the thread
 is resolved with no answer, and otherwise the reply is answered against the new code.
 When someone writes `@<app-name>` in the PR conversation, the bot answers there, using the
@@ -1014,7 +1017,7 @@ Notes:
 | An org's PRs aren't reviewed any more | The *Only these orgs* setting excludes it. That pauses the org: its repositories, settings and history are kept and people keep their access, but nothing is polled, reviewed or replied to until it's allowed again. |
 | An open PR is never reviewed | It's probably `baseline` (it was open before the repo was watched). Push to it or click **Review now**. |
 | Reviews post with zero findings | Open the review's **Raw model output**. An empty `"comments": []` means the model found nothing, which small models often do, so try a larger code model. If the raw output has comments that weren't posted, they were filtered as duplicates or below the comment level. |
-| Fixed findings aren't resolved, or the bot never approves | Thread states come from GitHub's GraphQL API. Check the activity log for "could not read review thread states". While they can't be read, every finding counts as open, so the bot doesn't approve. The model's fix checks are in the review's raw output under `fix check:`. |
+| Fixed findings aren't resolved, or the bot never approves | If the activity log says "could not close the finding" or "the GitHub App isn't allowed to resolve review threads", give the App **Contents: Read and write** and accept the new permission on the org's installation. Thread states come from GitHub's GraphQL API. Check the activity log for "could not read review thread states". While they can't be read, every finding counts as open, so the bot doesn't approve. The model's fix checks are in the review's raw output under `fix check:`. |
 | "could not withdraw approval" or "could not withdraw change request" | The base branch's protection limits who can dismiss reviews. Allow the App to dismiss reviews, or dismiss the review by hand. |
 | "used all its output tokens on reasoning" | Reasoning model; raise **Max output tokens** or switch model. |
 | "model context … is too small" | Raise **Context tokens** (and the model's loaded context), or shorten the skill. |

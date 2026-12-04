@@ -101,9 +101,9 @@ func (b *Bot) replyThreads(ctx context.Context, st settings.Settings, mc *jobCli
 
 	var threadStates map[int64]github.ReviewThread // fetched on first need
 	denied := false                                // GitHub refused to resolve a thread: the others aren't tried
-	resolveThread := func(root *github.ReviewComment) {
+	resolveThread := func(root *github.ReviewComment) resolveOutcome {
 		if denied {
-			return
+			return resolveDenied
 		}
 		if threadStates == nil {
 			threadStates = map[int64]github.ReviewThread{}
@@ -116,19 +116,24 @@ func (b *Bot) replyThreads(ctx context.Context, st settings.Settings, mc *jobCli
 			}
 		}
 		t, ok := threadStates[root.ID]
-		if !ok || t.IsResolved {
-			return
+		if !ok {
+			b.logf("warn", pr.Repo, pr.Number, "could not resolve the thread on %s:%d: GitHub didn't list it", root.Path, root.AnyLine())
+			return resolveFailed
+		}
+		if t.IsResolved {
+			return resolveDone
 		}
 		if err := cl.ResolveReviewThread(ctx, t.ID); err != nil {
 			if errors.Is(err, github.ErrThreadAccess) {
 				denied = true
 				b.logResolveDenied(pr, root, err)
-				return
+				return resolveDenied
 			}
 			b.logf("warn", pr.Repo, pr.Number, "could not resolve the thread on %s:%d: %v", root.Path, root.AnyLine(), err)
-			return
+			return resolveFailed
 		}
 		b.logf("info", pr.Repo, pr.Number, "resolved the thread on %s:%d after discussion", root.Path, root.AnyLine())
+		return resolveDone
 	}
 
 	for _, rootID := range roots {
@@ -179,7 +184,16 @@ func (b *Bot) replyThreads(ctx context.Context, st settings.Settings, mc *jobCli
 		if err != nil {
 			return err
 		}
-		posted, err := cl.ReplyToReviewComment(ctx, pr.Repo, pr.Number, rootID, sanitizeModelText(text))
+		body := sanitizeModelText(text)
+		if resolved {
+			// Resolve before replying, so the reply can say what happened
+			// rather than what the model hoped would: GitHub may refuse. The
+			// model is told not to mention resolving (threadSystemPrompt).
+			// Should the reply then fail to post, the messages stay
+			// unhandled and the next check answers them.
+			body += "\n\n" + resolveNote(resolveThread(root))
+		}
+		posted, err := cl.ReplyToReviewComment(ctx, pr.Repo, pr.Number, rootID, body)
 		if err != nil {
 			return err
 		}
@@ -187,9 +201,6 @@ func (b *Bot) replyThreads(ctx context.Context, st settings.Settings, mc *jobCli
 			_ = b.store.MarkHandled(c.ID, "thread", pr.Repo, pr.Number, posted.ID)
 		}
 		b.logf("info", pr.Repo, pr.Number, "replied to @%s on %s:%d", last.User.Login, root.Path, root.AnyLine())
-		if resolved {
-			resolveThread(root) // only after the reply, so the thread says why
-		}
 	}
 	if waiting > 0 {
 		b.mu.Lock()
@@ -198,6 +209,30 @@ func (b *Bot) replyThreads(ctx context.Context, st settings.Settings, mc *jobCli
 		b.logf("info", pr.Repo, pr.Number, "%d thread repl(ies) wait for the review of %s, whose fix check may resolve them", waiting, short(pr.HeadSHA))
 	}
 	return nil
+}
+
+// resolveOutcome is what came of resolving a thread after discussion.
+type resolveOutcome int
+
+const (
+	resolveDone   resolveOutcome = iota // resolved now, or already resolved
+	resolveDenied                       // the App's installation isn't allowed to resolve threads
+	resolveFailed                       // any other failure
+)
+
+// resolveNote is the reply's closing line for a thread the model agreed is
+// settled. It comes from what GitHub did, not from the model, so a reply
+// never says the thread is resolved while it stays open.
+func resolveNote(o resolveOutcome) string {
+	switch o {
+	case resolveDone:
+		return "Marking this thread resolved."
+	case resolveDenied:
+		return "I can't resolve this thread: GitHub doesn't let this App resolve review threads in this repository " +
+			"(its installation needs **Contents: Read and write**). Please resolve it yourself."
+	default:
+		return "I couldn't resolve this thread just now; please resolve it yourself."
+	}
 }
 
 // releaseReplies queues the reply check for thread replies that waited for a

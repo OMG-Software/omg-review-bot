@@ -326,6 +326,7 @@ type fakeLLM struct {
 	review  string // code_review reply
 	verify  string // fix_check reply
 	held    string // held_check reply
+	thread  string // thread_reply reply; "" = one that keeps the thread open
 	prompts map[string][]string
 	systems map[string][]string
 	lasts   map[string][]string // each request's last message (a retry's hint), by kind
@@ -465,6 +466,9 @@ func (l *fakeLLM) handler(t *testing.T) http.Handler {
 			content = l.held
 		case "thread_reply":
 			content = `{"reply":"Good point. Dividing by a constant zero will panic at runtime, so please guard it.","resolved":false}`
+			if l.thread != "" {
+				content = l.thread
+			}
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"choices": []any{map[string]any{"message": map[string]any{"content": content}, "finish_reason": "stop"}},

@@ -783,8 +783,10 @@ func (c *Client) ReviewThreads(ctx context.Context, fullName string, number int)
 
 // ErrThreadAccess means GitHub refused to resolve a review thread because the
 // App's installation isn't allowed to ("Resource not accessible by
-// integration"). Asking again for another thread gets the same answer, until
-// someone changes the installation's permissions.
+// integration"). GitHub asks for the Contents: Read and write permission to
+// resolve a thread; Pull requests: Read and write isn't enough. Asking again
+// for another thread gets the same answer, until someone changes the
+// installation's permissions.
 var ErrThreadAccess = errors.New("the GitHub App isn't allowed to resolve review threads here")
 
 // ResolveReviewThread marks an inline review thread as resolved.
