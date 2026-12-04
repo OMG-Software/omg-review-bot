@@ -182,3 +182,97 @@ func TestResolveNotesDiffer(t *testing.T) {
 		seen[n] = o
 	}
 }
+
+// twoSettledReplies posts two findings, has a person answer both, and has the
+// model agree with both. It returns the findings' IDs in posting order.
+func twoSettledReplies(t *testing.T, e *reviewEnv) []int64 {
+	t.Helper()
+	e.b.pollOnce(e.ctx)
+	drain(e.ctx, e.b)
+	e.gh.mu.Lock()
+	defer e.gh.mu.Unlock()
+	var ids []int64
+	for _, c := range e.gh.comments {
+		if c["in_reply_to_id"] == nil {
+			ids = append(ids, c["id"].(int64))
+		}
+	}
+	if len(ids) != 2 {
+		t.Fatalf("first review left %d findings, want 2", len(ids))
+	}
+	for i, id := range ids {
+		e.gh.comments = append(e.gh.comments, map[string]any{"id": int64(901 + i), "in_reply_to_id": id,
+			"user": map[string]any{"login": "alice", "type": "User"}, "body": "Not a problem, by design.",
+			"path": "main.go", "line": 11, "created_at": time.Now().Add(time.Minute).Format(time.RFC3339)})
+	}
+	e.lm.mu.Lock()
+	e.lm.thread = `{"reply":"Thanks, agreed.","resolved":true}`
+	e.lm.mu.Unlock()
+	return ids
+}
+
+func (e *reviewEnv) checkReplies(t *testing.T) {
+	t.Helper()
+	pr, _ := e.st.GetPR("acme/web", 7)
+	if err := e.b.CheckReplies("acme/web", 7, pr.AccountID); err != nil {
+		t.Fatal(err)
+	}
+	drain(e.ctx, e.b)
+}
+
+// After GitHub refuses to resolve one thread, a thread that is already
+// resolved is still said to be resolved, not left to the person.
+func TestAlreadyResolvedThreadAfterARefusal(t *testing.T) {
+	e := newReviewEnv(t, reviewOf(divFinding, printFinding), noApproval)
+	ids := twoSettledReplies(t, e)
+	e.gh.mu.Lock()
+	e.gh.denyResolve = true
+	e.gh.resolved[ids[1]] = true
+	e.gh.mu.Unlock()
+	e.checkReplies(t)
+
+	e.gh.mu.Lock()
+	defer e.gh.mu.Unlock()
+	if len(e.gh.replies) != 2 {
+		t.Fatalf("replies = %q, want two", e.gh.replies)
+	}
+	if !strings.HasSuffix(e.gh.replies[0], resolveNote(resolveDenied)) || !strings.HasSuffix(e.gh.replies[1], resolveNote(resolveAlready)) {
+		t.Errorf("replies = %q; want the first refused and the second already resolved", e.gh.replies)
+	}
+	if e.gh.resolveTries != 1 {
+		t.Errorf("resolve requests = %d, want 1", e.gh.resolveTries)
+	}
+}
+
+// A thread someone opens again while the model writes its reply is resolved
+// then, not taken as resolved from what GitHub said earlier in the job.
+func TestThreadStateIsReadWhenResolving(t *testing.T) {
+	e := newReviewEnv(t, reviewOf(divFinding, printFinding), noApproval)
+	ids := twoSettledReplies(t, e)
+	e.gh.mu.Lock()
+	e.gh.resolved[ids[1]] = true
+	e.gh.mu.Unlock()
+	replies := 0
+	e.lm.mu.Lock()
+	e.lm.seen = func(kind string, _ bool) {
+		if kind != "thread_reply" {
+			return
+		}
+		if replies++; replies == 2 { // the second thread's reply is being written
+			e.gh.mu.Lock()
+			e.gh.resolved[ids[1]] = false
+			e.gh.mu.Unlock()
+		}
+	}
+	e.lm.mu.Unlock()
+	e.checkReplies(t)
+
+	e.gh.mu.Lock()
+	defer e.gh.mu.Unlock()
+	if len(e.gh.replies) != 2 || !strings.HasSuffix(e.gh.replies[1], resolveNote(resolveDone)) {
+		t.Fatalf("replies = %q; want the second thread resolved now", e.gh.replies)
+	}
+	if !e.gh.resolved[ids[0]] || !e.gh.resolved[ids[1]] || len(e.gh.resolves) != 2 {
+		t.Errorf("resolved %v, requests %v; want both threads resolved by the bot", e.gh.resolved, e.gh.resolves)
+	}
+}
