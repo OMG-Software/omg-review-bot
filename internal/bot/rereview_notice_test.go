@@ -154,7 +154,7 @@ func TestReviewNoticeNamesAReReview(t *testing.T) {
 		wants []string
 	}{
 		"started": {n.startedBody(), []string{"**Re-review started** on `ccc3330`", "- **Changes since:** `aaa1110`", "this comment will be updated"}},
-		"posted":  {n.postedBody("https://github.example/r/1"), []string{"**Re-review posted** on `ccc3330`", "The re-review is posted [here](https://github.example/r/1)."}},
+		"posted":  {n.postedBody("https://github.example/r/1", ""), []string{"**Re-review posted** on `ccc3330`", "The re-review is posted [here](https://github.example/r/1)."}},
 		"stopped": {n.supersededBody("ddd4440000"), []string{"**Re-review stopped** on `ccc3330`", "pushed to `ddd4440`", "this re-review was stopped"}},
 		"skipped": {n.skippedBody(), []string{"**Re-review skipped** on `ccc3330`"}},
 		"failed":  {n.failedBody(true), []string{"**Re-review didn't finish** on `ccc3330`"}},

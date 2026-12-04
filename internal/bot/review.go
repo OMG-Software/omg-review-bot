@@ -623,8 +623,14 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 		case err == nil && rec.Status == "nothing to review":
 			b.updateNotice(cl, pr, noticeID, notice.nothingBody())
 		case err == nil:
-			// So the notice doesn't go on saying a review is under way.
-			b.updateNotice(cl, pr, noticeID, notice.postedBody(rec.URL))
+			// So the notice doesn't go on saying a review is under way. A push
+			// that came while it ran didn't stop it (see supersede); say so.
+			// The PR as stored now names the commit that follows.
+			newHead := ""
+			if cur, _ := b.store.GetPR(pr.Repo, pr.Number); cur != nil && cur.AccountID == pr.AccountID && cur.HeadSHA != head {
+				newHead = cur.HeadSHA
+			}
+			b.updateNotice(cl, pr, noticeID, notice.postedBody(rec.URL, newHead))
 		case errors.Is(err, errSkip):
 			// Not returned once the notice is up today, but if it ever is,
 			// the notice shouldn't stay "under way" either.
@@ -810,6 +816,7 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 	// Each model reviews the whole diff; with several (collate), side by side.
 	passes := make([]reviewPass, len(lcs))
 	var wg sync.WaitGroup
+	b.planParts(pr, touchedParts(p, scope)*len(lcs))
 	for k, lc := range lcs {
 		wg.Add(1)
 		go func() {
@@ -1094,6 +1101,8 @@ func (b *Bot) reviewPass(ctx context.Context, st settings.Settings, pr *store.PR
 			inPart[path] = true
 		}
 		summarized := false // a part's summary is the first a pass gives
+		counted := false    // the part is counted as done (see reviewRun.pastHalf)
+		whole := touchedParts(p, in.scope) == 1
 		for pass := 1; pass <= maxFindPasses; pass++ {
 			label := fmt.Sprintf("part %d/%d, pass %d", i+1, len(p.batches), pass)
 			if many {
@@ -1130,9 +1139,18 @@ func (b *Bot) reviewPass(ctx context.Context, st settings.Settings, pr *store.PR
 					ps.summaries, summarized = append(ps.summaries, s), true
 				}
 			}
+			if whole && !counted {
+				// The only part has no later one to count: its first pass is
+				// the review, and the rest look again.
+				counted = true
+				b.partDone(pr)
+			}
 			if fresh := take(out); fresh == 0 && pass >= minPasses(bt, in.scope) {
 				break
 			}
+		}
+		if !counted {
+			b.partDone(pr)
 		}
 	}
 	// Each part had its own review, by a model that saw only that part. What
@@ -1141,6 +1159,18 @@ func (b *Bot) reviewPass(ctx context.Context, st settings.Settings, pr *store.PR
 		b.integrationPass(ctx, st, pr, lc, many, p, in, all, &ps, &raw, take)
 	}
 	return ps
+}
+
+// touchedParts is how many of the plan's parts the review looks at: all, or
+// for a re-review those with code changed since the last one.
+func touchedParts(p plan, scope *reviewScope) int {
+	n := 0
+	for _, bt := range p.batches {
+		if scope.touches(bt) {
+			n++
+		}
+	}
+	return n
 }
 
 // secondLookChars is how much diff a part must hold to get the deep look: a

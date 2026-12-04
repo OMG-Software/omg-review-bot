@@ -114,7 +114,8 @@ func TestPushStopsTheReviewUnderWay(t *testing.T) {
 // a review to post: reviewPass keeps what earlier passes found when a later
 // one fails, so this is the case where a stopped review could look whole.
 func TestPushDuringALaterPassPostsNothing(t *testing.T) {
-	e := newReviewEnv(t, reviewOf(), noApproval)
+	// Two parts: the push lands in the first, before half is done.
+	e := twoPartEnv(t, nil)
 	e.lm.reviews = []string{reviewOf(divFinding), reviewOf(divFinding, printFinding)}
 	e.b.pollOnce(e.ctx)
 	pushDuringNthModelCall(e, 2, "bbb222", "2026-01-01T00:10:00Z")
