@@ -644,8 +644,8 @@ event checks it for replies, so polling only catches anything missed.
    push while one is under way stops it only if it has done less than half of its parts, and
    nothing is posted for the old commit (the review notice says so and names the new commit, and
    it isn't counted as a failure). A review of one part counts as half done once its first pass
-   ends. The commit that stopped a review doesn't wait out the *Wait after push* delay again,
-   because the review had waited already; a later push restarts the wait as usual. A review someone
+   ends. The replacement review waits the full *Wait after push* delay from the push that
+   stopped the old one, and a later push restarts the wait. A review someone
    asked for by hand stays asked for. A review that has done half of its parts or more is
    not stopped: it finishes and posts, naming the commit it reviewed, and its notice says what
    was pushed meanwhile and that it covers the old commit only. The new commit is then

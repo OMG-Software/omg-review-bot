@@ -338,13 +338,10 @@ func (b *Bot) applyPull(st settings.Settings, r store.Repo, p *github.PullReques
 	err = b.store.SavePR(pr)
 	if err == nil && u.pushed {
 		// The review of the previous commit, if one is under way and little
-		// done, is stopped: this commit's replaces it. That review already
-		// waited out the quiet period, so the commit that stopped it doesn't
-		// wait a second one; a push after this one restarts the wait as usual.
-		if b.supersede(pr) {
-			pr.NotBefore = now
-			err = b.store.SavePR(pr)
-		}
+		// done, is stopped: this commit's replaces it. The replacement waits
+		// the full quiet period from this push, as any push does. Reviewing at
+		// once would let the next push stop it again, before it was half done.
+		b.supersede(pr)
 	}
 	return u, err
 }

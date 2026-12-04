@@ -222,9 +222,9 @@ func TestEveryPushRestartsTheQuietPeriod(t *testing.T) {
 	}
 }
 
-// The commit that stopped a review doesn't wait out a second quiet period; the
-// next push does.
-func TestStoppedReviewIsNotFollowedByAnotherFullWait(t *testing.T) {
+// The review that replaces a stopped one waits the full quiet period from the
+// push that stopped the old one, so it isn't stopped again at once.
+func TestStoppedReviewIsReplacedAfterTheFullWait(t *testing.T) {
 	const wait = 600
 	e := twoPartEnv(t, func(cfg *settings.Settings) { cfg.Review.DebounceSeconds = wait })
 	e.b.pollOnce(e.ctx)
@@ -238,18 +238,12 @@ func TestStoppedReviewIsNotFollowedByAnotherFullWait(t *testing.T) {
 	drain(e.ctx, e.b)
 
 	pr, _ = e.st.GetPR("acme/web", 7)
-	if pr.HeadSHA != "bbb222" || pr.Status != "pending" || pr.NotBefore > time.Now().Unix() {
-		t.Fatalf("after the stop: head %s, status %s, waits until %d (now %d); want it due now", pr.HeadSHA, pr.Status, pr.NotBefore, time.Now().Unix())
+	if pr.HeadSHA != "bbb222" || pr.Status != "pending" || pr.NotBefore < time.Now().Unix()+wait-5 {
+		t.Fatalf("after the stop: head %s, status %s, waits until %d (now %d); want a full wait of %d s", pr.HeadSHA, pr.Status, pr.NotBefore, time.Now().Unix(), wait)
 	}
 	e.b.enqueueDue(e.cfg)
 	drain(e.ctx, e.b)
-	if len(e.gh.reviews) != 1 || e.gh.reviews[0].CommitID != "bbb222" {
-		t.Fatalf("expected the review of bbb222 without a further wait: %+v", e.gh.reviews)
-	}
-	// A later push, with nothing running, waits as usual.
-	e.push("ccc333", e.gh.patch, e.gh.content, reviewOf(), "2026-01-01T00:20:00Z")
-	e.b.pollOnce(e.ctx)
-	if pr, _ = e.st.GetPR("acme/web", 7); pr.NotBefore < time.Now().Unix()+wait-5 {
-		t.Errorf("a push with no review running waits until %d, want about %d", pr.NotBefore, time.Now().Unix()+wait)
+	if len(e.gh.reviews) != 0 {
+		t.Fatalf("the replacement was reviewed inside the quiet period: %+v", e.gh.reviews)
 	}
 }
