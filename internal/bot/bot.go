@@ -190,6 +190,9 @@ type Bot struct {
 	stopped bool
 	resumed chan struct{}
 
+	// pauses holds the model accounts paused for their usage limit.
+	pauses *pauseSet
+
 	docsMu    sync.Mutex
 	docsCache map[string]docsEntry // project guideline docs by repo@ref
 
@@ -214,6 +217,8 @@ type Bot struct {
 	// roundRobin counts the jobs each set of models has started (key: the
 	// organization whose own set it is, 0 for the instance's).
 	roundRobin map[int64]int
+	// outClamps are the output caps model servers refused as too high.
+	outClamps outputClamps
 	// orgBusy counts the workers running each organization's jobs, and
 	// orgHeld holds jobs taken off the queue while their organization had
 	// its share of the workers (see claimPR), oldest first.
@@ -237,6 +242,7 @@ func New(st *store.Store, dataDir string, log *slog.Logger) *Bot {
 		store:           st,
 		dataDir:         dataDir,
 		log:             log,
+		pauses:          newPauseSet(),
 		queued:          map[string]bool{},
 		queuedFor:       map[string]int64{},
 		upgrades:        map[string]job{},
@@ -277,6 +283,7 @@ func (b *Bot) Run(ctx context.Context) {
 	for {
 		st := b.Settings()
 		b.refreshSlotLimit()
+		b.expirePauses()
 		interval := b.pollInterval(st)
 		if pollNow || time.Since(b.lastPollTime()) >= interval {
 			b.pollOnce(ctx)

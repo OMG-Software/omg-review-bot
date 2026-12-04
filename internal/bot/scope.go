@@ -18,6 +18,11 @@ import (
 type reviewScope struct {
 	since string                   // the commit last reviewed
 	files map[string]*changedLines // path at head -> what changed in it since
+	// carried counts the files of the scope that a partial review left out (see
+	// partialReview), which count whole. resumes: the scope is that alone, on the
+	// same commit, so there is no change since to speak of.
+	carried int
+	resumes bool
 }
 
 // changedLines is what changed in one file since the last review: the

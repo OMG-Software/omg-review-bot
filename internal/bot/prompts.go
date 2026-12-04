@@ -85,7 +85,9 @@ func batchPrompt(header string, i, n int, bt batch, previous, found []string, pa
 	if n > 1 {
 		fmt.Fprintf(&sb, "\nThe diff is large, so it is split into %d parts. This is part %d of %d; review only the files in this part.\n", n, i+1, n)
 	}
-	if s := scope.describe(bt); s != "" {
+	if s := scope.describe(bt); s != "" && scope.resumes {
+		fmt.Fprintf(&sb, "\nAn earlier review of this commit stopped before it reached the files listed below, and the rest of the pull request was reviewed then. Review the files below in full; findings anywhere else are discarded.\n%s", s)
+	} else if s != "" {
 		fmt.Fprintf(&sb, "\nThis is a re-review after new commits. The rest of the pull request was reviewed before, at commit %s. Report only problems in the code changed since then, listed below, including problems those changes cause elsewhere; put each finding on one of these lines, or within %d lines of one. Findings anywhere else are discarded.\n%s", short(scope.since), scopeSlack, s)
 	}
 	switch {
@@ -270,13 +272,30 @@ func (n reviewNotice) startedBody() string {
 	return n.body("🔍 **"+n.kind()+" started**", fmt.Sprintf("The %s will be posted when it's done, and this comment will be updated then.", n.lower()))
 }
 
-// postedBody says the review is done, with a link to it.
-func (n reviewNotice) postedBody(url string) string {
+// postedBody says the review is done, with a link to it. newHead is the
+// commit the PR was pushed to while the review ran ("" if none): the review
+// covers n.head only, and the notice says so. It doesn't promise a review of
+// newHead, which may not be due one.
+func (n reviewNotice) postedBody(url, newHead string) string {
 	note := fmt.Sprintf("The %s is posted below.", n.lower())
 	if url != "" {
 		note = fmt.Sprintf("The %s is posted [here](%s).", n.lower(), url)
 	}
+	if newHead != "" && newHead != n.head {
+		note += fmt.Sprintf(" The branch was pushed to `%s` while it ran, so the %s covers `%s` only. If that commit is due for review, this comment will be updated when that starts.", short(newHead), n.lower(), short(n.head))
+	}
 	return n.body("✅ **"+n.kind()+" posted**", note)
+}
+
+// partialBody says the review was posted without some files (see partialReview).
+func (n reviewNotice) partialBody(url string, pr *partialReview) string {
+	link := "The partial " + n.lower() + " is posted below."
+	if url != "" {
+		link = fmt.Sprintf("The partial %s is posted [here](%s).", n.lower(), url)
+	}
+	return n.body("⚠️ **"+n.kind()+" partly done**", fmt.Sprintf(
+		"The %s stopped early because %s, so %d file(s) were not reviewed. %s %s",
+		n.lower(), pr.reason, len(pr.unreviewed), link, pr.followUpText()))
 }
 
 // skippedBody says no review was posted after all (the PR closed, say).
@@ -307,6 +326,12 @@ func (n reviewNotice) failedBody(retrying bool) string {
 		next = "It will be tried again automatically."
 	}
 	return n.body("⚠️ **"+n.kind()+" didn't finish**", next)
+}
+
+// pausedBody says the review waits for the model's usage limit to lift.
+func (n reviewNotice) pausedBody(until time.Time) string {
+	return n.body("⏸️ **"+n.kind()+" waiting**", fmt.Sprintf(
+		"The model's usage limit is reached. The %s will run again automatically after %s.", n.lower(), until.UTC().Format(pauseTimeFormat)))
 }
 
 // nothingBody says the review found no code to look at.
@@ -437,13 +462,15 @@ type reviewInfo struct {
 	dropped       int
 	model, skill  string
 	rereview      bool
-	since         string    // a scoped re-review's last reviewed commit: new findings are on the changes since
-	fixed         int       // earlier findings confirmed fixed and resolved during this review
-	verdict       string    // approval or change-request line; "" when there's nothing to say
-	round         int       // this review's number on the PR; 0 when it couldn't be counted
-	maxRounds     int       // how many reviews the bot posts automatically
-	held          []finding // past the comment limit: posted with the next review
-	maxComments   int       // the comment limit applied (0: none)
+	since         string         // a scoped re-review's last reviewed commit: new findings are on the changes since
+	fixed         int            // earlier findings confirmed fixed and resolved during this review
+	verdict       string         // approval or change-request line; "" when there's nothing to say
+	round         int            // this review's number on the PR; 0 when it couldn't be counted
+	maxRounds     int            // how many reviews the bot posts automatically
+	held          []finding      // past the comment limit: posted with the next review
+	maxComments   int            // the comment limit applied (0: none)
+	partial       *partialReview // set when files were not reviewed: what stopped the review, and which
+	carried       int            // files a partial review left out that this one covers
 }
 
 // roundLine numbers the review on the PR, against the automatic limit.
@@ -522,10 +549,26 @@ func reviewBody(ri reviewInfo) string {
 	if ri.since != "" {
 		fmt.Fprintf(&sb, "_New findings are only on code changed since the last review (`%s`); the rest was reviewed then._\n\n", short(ri.since))
 	}
+	if ri.carried > 0 {
+		fmt.Fprintf(&sb, "_This review also covers the %d file(s) an earlier partial review did not reach._\n\n", ri.carried)
+	}
+	if pr := ri.partial; pr != nil {
+		fmt.Fprintf(&sb, "> ⚠️ **Partial review.** The review stopped early because %s, so %d file(s) were **not reviewed**. This review has what the earlier parts found, and it does not approve the pull request. %s\n>\n", pr.reason, len(pr.unreviewed), pr.followUpText())
+		for i, path := range pr.unreviewed {
+			if i == 50 {
+				fmt.Fprintf(&sb, "> - …and %d more\n", len(pr.unreviewed)-50)
+				break
+			}
+			fmt.Fprintf(&sb, "> - %s\n", codePath(path))
+		}
+		sb.WriteString("\n")
+	}
 	fmt.Fprintf(&sb, "%s\n\n", strings.TrimSpace(ri.summary))
 
 	if len(ri.inline)+len(ri.notes) == 0 {
 		switch {
+		case ri.partial != nil:
+			sb.WriteString("No issues found in the files that were reviewed.\n\n")
 		case ri.since != "":
 			sb.WriteString("No new issues found in this update.\n\n")
 		case ri.rereview:

@@ -128,7 +128,11 @@ In **Settings → Models → Manage models**:
    leaving the other half for the prompt. A server that reports nothing gets 131072 / 16384, and the
    page says so. For LM Studio, load the model with that context length; for Ollama the context sets
    `num_ctx`, which also sets how much memory the model takes, so lower it if your machine can't
-   hold it.
+   hold it. If you type a **Max output tokens** above the model's maximum, the server refuses the
+   request and says what the maximum is. The bot then asks again once with that maximum, uses it for
+   that model on that server until the bot restarts, and logs a warning. **Test model** does the
+   same and says the setting is too high. It doesn't change your saved setting, so lower it on the
+   Models page.
 4. Click **Test model**, then **Save**.
 
 You can add more models (up to 8) and choose how they're used:
@@ -138,9 +142,24 @@ You can add more models (up to 8) and choose how they're used:
 | One model | Every review and reply uses the selected model; the others are kept, ready to switch to. |
 | Failover | The first model in the list; if it fails or times out, the next one takes over. |
 | Round-robin | Each review or reply uses the next model in turn. |
-| Collate | Every model reviews each PR; their findings are merged, duplicates removed, keeping the more severe level. |
+| Collate | Every model reviews each PR; their findings are merged, duplicates removed, keeping the more severe level. A model that fails, or whose account is paused for its usage limit, is left out of that review, which goes ahead with the others: its footer names the models that answered, and the PR's activity says which was left out and why. |
 
 With several models, prompts are sized to fit the one with the smallest context.
+
+**Usage limits.** When a provider answers HTTP 429 (an account's quota or rate limit is used up), the
+bot pauses that account. Models that share the provider, address and API key (or ChatGPT sign-in)
+share the pause. The pause lasts until the reset time the provider gives (`Retry-After` or
+`x-ratelimit-reset` headers, at most a day). If it gives none, the pause is 15 minutes, then 30,
+then 1 hour, then 2 hours for each further limit in a row. A successful request starts it over.
+While an account is paused:
+- No review or reply request is sent on it. **Failover** skips its models and uses one on another
+  account. Replies wait and are answered after the pause.
+- A review with no other model to use waits, and runs when the pause ends. It stays `pending`,
+  isn't counted as a failed attempt, and doesn't end in `error`. The review comment says it is
+  waiting, and the review is listed as `skipped`, not as an error.
+- The Models page shows the pause on each model.
+
+The activity log has one warning when an account is paused and one line when it resumes.
 
 ### 4. Add your skill
 
@@ -417,7 +436,8 @@ Things to know:
 - Use only your own account. The sign-in is stored encrypted, bound to the set of models it was
   made for (the instance's, or one org's), and only that model uses it.
 - The plan's [usage limits](https://chatgpt.com/settings/usage) apply. When they're used up,
-  reviews fail with a message that links there; with **Failover**, the next model takes over.
+  the account is paused (see **Usage limits** above) and reviews wait for it; with **Failover**,
+  a model on another account takes over meanwhile.
 - The preview limits what a request can use
   ([preview limitations](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations)):
   answers are streamed and not stored at OpenAI, there's no temperature or output cap (the
@@ -547,7 +567,7 @@ event checks it for replies, so polling only catches anything missed.
 **Reviewing.**
 
 1. When a PR's head commit changes, the PR becomes `pending`. After the *wait after push*
-   delay, it's queued. Up to four jobs (reviews or replies) run at once, each on a different PR, so
+   delay, it's queued. Every push, seen by the poll or a webhook, restarts that wait. Up to four jobs (reviews or replies) run at once, each on a different PR, so
    the model never gets more than four requests at a time. A PR's own jobs run one after another.
    The dashboard shows the four review slots, each with the PR it's working on or `Idle`. A PR's own
    page shows a progress card while the bot has work for it: `Queued` while it waits for a slot, then
@@ -636,16 +656,44 @@ event checks it for replies, so polling only catches anything missed.
    approval, and the next review requests changes again. A reply in the PR triggers the
    check within a poll; a thread resolved by hand with no new comment isn't visible in the PR list,
    so it's picked up by the 15-minute re-check instead.
-8. A failed review is retried twice, after 2 and 8 minutes. After that the PR shows `error`
-   until the next push or **Review now**. Clicking **Review now** while an automatic review of the
+8. A review that fails with nothing to show is retried twice, after 2 and 8 minutes. After that
+   the PR shows `error` until the next push or **Review now**. A model's usage limit (HTTP 429)
+   isn't a failure: the account is paused, the PR stays `pending` with no attempt counted, and the
+   review runs when the pause ends. Replies and answers to mentions wait for it too, but a
+   request for a review in the PR is acted on at once (the review it queues waits). A review that fails after at
+   least one part finished is not thrown away. The job's time can run out, the model can
+   refuse a request (a rate limit, say), or its reply can be invalid. The bot then posts a
+   **partial review**: the findings of the parts that finished, never an approval (it is a
+   comment, or a change request if the findings call for one). Its body says it is partial,
+   why it stopped, and lists the files it did not review, and the notice comment says the
+   same. A part that finished its first pass counts as finished, as it does when a later pass
+   of that part fails. A failure in the cross-part pass doesn't make a review partial, because
+   no file is left out. A push that stops a review still posts nothing. A partial review is
+   not a failed attempt and doesn't put the PR in `error`: the PR stays `pending`, and
+   a follow-up review starts after 5 minutes, or when the account's pause ends if a usage
+   limit stopped it. The follow-up covers the files the partial
+   review did not reach, whole, on the same commit or on a later one (on a later one it also
+   covers the code changed since the partial review). Its findings are checked against the
+   comments the bot already posted, so the partial review's findings aren't posted again. If
+   the follow-up is partial too, the next one covers what is still left. A partial review
+   counts as a round, so *Most reviews per PR* and the daily limit bound the follow-ups: a
+   partial review that is the last automatic one says the rest needs a request, or a higher
+   *Most reviews per PR*. A partial review
+   asked for by hand keeps its follow-up, even with automatic reviews off. On
+   the review's page it shows as `posted`, with the reason in its error text. Clicking **Review now** while an automatic review of the
    PR is already queued turns that queued review into the manual one, so the request isn't lost,
    and a manual review that has to wait (for example, when its org's settings can't be read) keeps
    its place even if the queue is full when it's retried. A PR never has two reviews running: a
-   push while one is under way stops it, and nothing is posted for the old commit (the review
-   notice says so and names the new commit, and it isn't counted as a failure). The new commit
-   is reviewed after the *Wait after push* delay, and a review someone asked for by hand stays
-   asked for. A review that has reached the posting step finishes first, then the new commit
-   follows. Once the bot has posted a review of a PR, the next ones are called re-reviews. Each
+   push while one is under way stops it only if it has done less than half of its parts, and
+   nothing is posted for the old commit (the review notice says so and names the new commit, and
+   it isn't counted as a failure). A review of one part counts as half done once its first pass
+   ends. The replacement review waits the full *Wait after push* delay from the push that
+   stopped the old one, and a later push restarts the wait. A review someone
+   asked for by hand stays asked for. A review that has done half of its parts or more is
+   not stopped: it finishes and posts, naming the commit it reviewed, and its notice says what
+   was pushed meanwhile and that it covers the old commit only. The new commit is then
+   reviewed as a re-review from that commit, after the *Wait after push* delay. A review that has
+   reached the posting step finishes the same way. Once the bot has posted a review of a PR, the next ones are called re-reviews. Each
    re-review's notice, the PR's one comment from the bot about its reviews, says, when it
    starts, which commit it reviews and which earlier review it counts from ("Changes since"),
    and that the comment will be updated. When the re-review is done it's edited to link the posted
@@ -662,7 +710,7 @@ event checks it for replies, so polling only catches anything missed.
    reviewed either, and the comment isn't repeated. Raising the limit gets the latest push reviewed
    as soon as the new limit is saved. **Review now** goes past the limit, and that review counts
    as a round too. Failed reviews, reviews with nothing to review and approvals between pushes
-   don't count.
+   don't count; a partial review does.
 9. Each org also has a **daily review limit**: at most that many posted reviews in any 24 hours
    (100 by default). A review counts from when it started, and reviews under way count too, so
    no two workers can take the last place. A review past the limit isn't run: the PR shows
@@ -681,7 +729,7 @@ event checks it for replies, so polling only catches anything missed.
 
 | Status | Meaning |
 |---|---|
-| `pending` | New commits waiting to be reviewed (or waiting out the *wait after push* delay) |
+| `pending` | New commits waiting to be reviewed (or waiting out the *wait after push* delay, or for a model's usage limit to lift) |
 | `reviewing` | A review is running |
 | `reviewed` | The current head commit has been reviewed |
 | `baseline` | Was already open when the repo was first watched; will be reviewed on the next push |
@@ -731,7 +779,7 @@ defaults; an org owner can override them for their org (see
 
 | Setting | Default | |
 |---|---|---|
-| Wait after push | 60 s | Delay before reviewing, so several quick pushes trigger one review |
+| Wait after push | 600 s | Quiet period before reviewing. Every push restarts it, so a burst of pushes gets one review. Agents often push fixes every 5 to 15 minutes, which is why it is 10 minutes. A saved value is not changed. **Review now** ignores it |
 | Max comments per review | 20 | The most severe findings are posted; the rest are held for the next review (the last automatic review posts them all) |
 | Post comments at | `[P5] NIT` and above | Lower levels are counted in the summary, not posted. Replaces *Minimum severity*: a saved `nit`/`minor`/`major`/`critical` becomes P5/P4/P2/P1. |
 | Approve when nothing is unresolved at | `[P3] MINOR (Defect)` and above | A level from P1 to P5, or *Never approve*. Can't be broader than the comment level. For example, comments at P4 with approval at P3: the bot approves when no P1–P3 finding is open, even with open P4 comments. An instance that saved *Never approve* before P3 became the default keeps it. |
@@ -746,7 +794,7 @@ defaults; an org owner can override them for their org (see
 | Poll interval | 60 s | Repo list refreshes every 15 min |
 | While webhooks arrive, poll every | 900 s | Used instead of *Poll interval* while webhook deliveries arrive (one in the last 24 h) |
 | Public URL / Client ID / Client secret / Webhook secret | empty | See [Organizations and sign-in](#organizations-and-sign-in) and [Webhooks](#webhooks) |
-| Context tokens / Max output tokens | the model's maximums (131072 / 16384 if its server doesn't say) | Must match how the model is loaded |
+| Context tokens / Max output tokens | the model's maximums (131072 / 16384 if its server doesn't say) | Must match how the model is loaded. An output value above the model's maximum is lowered to it when the server refuses it, until restart |
 | Temperature | 0.2 | |
 
 ### Command-line flags
