@@ -303,7 +303,7 @@ func TestManualPartialReviewKeepsItsFollowUp(t *testing.T) {
 // The last automatic review, when partial, doesn't promise a follow-up that
 // the round limit won't let run.
 func TestFollowUpLine(t *testing.T) {
-	if l := followUpLine(false, 3, 3); !strings.Contains(l, "only if someone asks") {
+	if l := followUpLine(false, 3, 3); !strings.Contains(l, "only if someone asks") || !strings.Contains(l, "is raised") {
 		t.Errorf("at the round limit: %q", l)
 	}
 	if l := followUpLine(true, 5, 3); strings.Contains(l, "only if someone asks") {

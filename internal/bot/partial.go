@@ -41,7 +41,7 @@ func followUpLine(force bool, round, maxRounds int) string {
 	case force:
 		return "The bot reviews the rest in a follow-up review."
 	case round > 0 && round >= maxRounds:
-		return "This was the last review the bot posts automatically on this pull request, so the rest is reviewed only if someone asks for a review."
+		return "This was the last review the bot posts automatically on this pull request, so the rest is reviewed only if someone asks for a review, or once *Most reviews per PR* is raised."
 	}
 	return "The bot reviews the rest in a follow-up review, within its round and daily limits."
 }

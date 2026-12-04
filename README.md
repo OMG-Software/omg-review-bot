@@ -677,7 +677,8 @@ event checks it for replies, so polling only catches anything missed.
    comments the bot already posted, so the partial review's findings aren't posted again. If
    the follow-up is partial too, the next one covers what is still left. A partial review
    counts as a round, so *Most reviews per PR* and the daily limit bound the follow-ups: a
-   partial review that is the last automatic one says the rest needs a request. A partial review
+   partial review that is the last automatic one says the rest needs a request, or a higher
+   *Most reviews per PR*. A partial review
    asked for by hand keeps its follow-up, even with automatic reviews off. On
    the review's page it shows as `posted`, with the reason in its error text. Clicking **Review now** while an automatic review of the
    PR is already queued turns that queued review into the manual one, so the request isn't lost,

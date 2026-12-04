@@ -32,9 +32,10 @@ const (
 	// tried again, which costs one request.
 	pauseLongest = 24 * time.Hour
 	// pauseShortest is the least pause, for a reset the provider gives that
-	// is now or past (Retry-After: 0, or a clock a little behind the
-	// server's): the limit is about to lift, but requests aren't sent again
-	// at once, which a server that keeps saying 0 would turn into a loop.
+	// is sooner than this, now or past included (Retry-After: 0, or a clock a
+	// little behind the server's): the limit is about to lift, but requests
+	// aren't sent again at once, which a server that keeps saying 0 would
+	// turn into a loop.
 	pauseShortest = 30 * time.Second
 )
 
