@@ -190,6 +190,14 @@ func (b *Bot) replyThreads(ctx context.Context, st settings.Settings, mc *jobCli
 			waiting++
 			continue
 		}
+		// A thread resolved for a reply that never posted is opened first;
+		// until it is, it isn't answered, so no reply sits in it resolved.
+		b.mu.Lock()
+		owed, isOwed := b.reopenOwed[rootID]
+		b.mu.Unlock()
+		if isOwed && !b.reopenThread(ctx, cl, pr, root, owed) {
+			continue
+		}
 		b.setCurrent(ctx, pr, "Replying to @%s on %s#%d", last.User.Login, pr.Repo, pr.Number)
 		text, resolved, err := b.threadReply(ctx, st, mc, cl, pr, root, list, login, last)
 		if err != nil {
@@ -256,18 +264,29 @@ func resolveNote(o resolveOutcome) string {
 }
 
 // reopenThread opens again a thread resolved for a reply that then failed to
-// post. If that fails too, the log says the thread is closed without a reply.
+// post, and reports whether it did. If it couldn't, the thread is owed a
+// reopen (reopenOwed), which comes before the thread is answered again, so a
+// later reply that disagrees isn't posted in a thread left resolved.
 // The reply may have failed because the job's context ended, so this request
 // gets its own short deadline rather than the job's.
-func (b *Bot) reopenThread(ctx context.Context, cl *github.Client, pr *store.PR, root *github.ReviewComment, threadID string) {
+func (b *Bot) reopenThread(ctx context.Context, cl *github.Client, pr *store.PR, root *github.ReviewComment, threadID string) bool {
 	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
-	if err := cl.UnresolveReviewThread(rctx, threadID); err != nil {
-		b.logf("warn", pr.Repo, pr.Number, "the thread on %s:%d is resolved, but the reply saying why didn't post and it couldn't be opened again: %v",
+	err := cl.UnresolveReviewThread(rctx, threadID)
+	b.mu.Lock()
+	if err != nil {
+		b.reopenOwed[root.ID] = threadID
+	} else {
+		delete(b.reopenOwed, root.ID)
+	}
+	b.mu.Unlock()
+	if err != nil {
+		b.logf("warn", pr.Repo, pr.Number, "the thread on %s:%d is resolved, but the reply saying why didn't post and it couldn't be opened again (tried again before the thread is next answered): %v",
 			root.Path, root.AnyLine(), err)
-		return
+		return false
 	}
 	b.logf("info", pr.Repo, pr.Number, "opened the thread on %s:%d again: the reply saying why it was resolved didn't post", root.Path, root.AnyLine())
+	return true
 }
 
 // releaseReplies queues the reply check for thread replies that waited for a

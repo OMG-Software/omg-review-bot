@@ -276,3 +276,66 @@ func TestThreadStateIsReadWhenResolving(t *testing.T) {
 		t.Errorf("resolved %v, requests %v; want both threads resolved by the bot", e.gh.resolved, e.gh.resolves)
 	}
 }
+
+// When the reply fails and opening the thread again fails too, the thread is
+// owed a reopen. It isn't answered until that reopen works, so a later reply
+// that disagrees never sits in a thread left resolved.
+func TestOwedReopenComesBeforeTheNextReply(t *testing.T) {
+	e := newReviewEnv(t, reviewOf(divFinding), noApproval)
+	e.b.pollOnce(e.ctx)
+	drain(e.ctx, e.b)
+	const findingID = int64(1000)
+	e.gh.mu.Lock()
+	e.gh.failReplies, e.gh.failUnresolve = true, true
+	e.gh.comments = append(e.gh.comments, map[string]any{"id": int64(901), "in_reply_to_id": findingID,
+		"user": map[string]any{"login": "alice", "type": "User"}, "body": "This can't happen: the divisor is a constant.",
+		"path": "main.go", "line": 11, "created_at": time.Now().Add(time.Minute).Format(time.RFC3339)})
+	e.gh.mu.Unlock()
+	e.lm.mu.Lock()
+	e.lm.thread = `{"reply":"Thanks, agreed.","resolved":true}`
+	e.lm.mu.Unlock()
+	e.checkReplies(t)
+	state := func() (resolved bool, replies int, modelReplies int) {
+		e.gh.mu.Lock()
+		resolved, replies = e.gh.resolved[findingID], len(e.gh.replies)
+		e.gh.mu.Unlock()
+		e.lm.mu.Lock()
+		modelReplies = len(e.lm.prompts["thread_reply"])
+		e.lm.mu.Unlock()
+		return
+	}
+	if resolved, _, _ := state(); !resolved {
+		t.Fatal("the thread isn't resolved: the case under test didn't happen")
+	}
+
+	// Replies post again, and the model no longer agrees, but the reopen
+	// still fails: the thread isn't answered.
+	e.gh.mu.Lock()
+	e.gh.failReplies = false
+	e.gh.mu.Unlock()
+	e.lm.mu.Lock()
+	e.lm.thread = ""
+	e.lm.mu.Unlock()
+	e.checkReplies(t)
+	if resolved, replies, asked := state(); !resolved || replies != 0 || asked != 1 {
+		t.Fatalf("resolved %v, replies %d, model asked %d times; want the thread left unanswered while it can't be opened", resolved, replies, asked)
+	}
+	if e.st.IsHandled(901) {
+		t.Fatal("the message was marked handled although it wasn't answered")
+	}
+
+	// The reopen works now: the thread is opened, then answered, and stays open.
+	e.gh.mu.Lock()
+	e.gh.failUnresolve = false
+	e.gh.mu.Unlock()
+	e.checkReplies(t)
+	if resolved, replies, _ := state(); resolved || replies != 1 {
+		t.Errorf("resolved %v, replies %d; want the thread opened and answered once", resolved, replies)
+	}
+	e.b.mu.Lock()
+	owed := len(e.b.reopenOwed)
+	e.b.mu.Unlock()
+	if owed != 0 {
+		t.Errorf("%d reopens still owed after the thread was opened", owed)
+	}
+}

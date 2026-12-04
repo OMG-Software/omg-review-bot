@@ -75,6 +75,7 @@ type fakeGitHub struct {
 	resolveTries  int               // requests to resolve a thread, refused or not
 	unresolves    []string          // thread IDs opened again through GraphQL
 	failReplies   bool              // posting a thread reply fails with a 502
+	failUnresolve bool              // opening a thread again fails with a GraphQL error
 }
 
 // projectDocs are the repository's guideline files in the fake.
@@ -294,6 +295,10 @@ func (f *fakeGitHub) handler(t *testing.T) http.Handler {
 			}
 			_ = json.NewDecoder(r.Body).Decode(&q)
 			if strings.Contains(q.Query, "unresolveReviewThread") {
+				if f.failUnresolve {
+					send(map[string]any{"errors": []any{map[string]any{"message": "Something went wrong"}}})
+					return
+				}
 				id, _ := q.Variables["id"].(string)
 				f.unresolves = append(f.unresolves, id)
 				var root int64

@@ -750,8 +750,9 @@ rather than the model's text: resolved, already resolved, or left open for the p
 resolve. A thread left open says whether GitHub refused for lack of permission (see the
 *Contents* permission in [Create the GitHub App](#1-create-the-github-app)) or failed for
 another reason, such as an error or a thread missing from GitHub's list; only a refusal calls
-for a permission change, and the activity log has the details. If the reply then fails to post, the bot opens the thread again and answers on its next
-check. (A fix check, described above, still replies first and then resolves.) A reply posted while a new push waits for its review ("Fixed in
+for a permission change, and the activity log has the details. If the reply then fails to post, the bot tries to open the thread again and answers on its next
+check. If that fails too, the activity log says the thread was left resolved, and the bot opens
+it before it answers that thread again. (A fix check, described above, still replies first and then resolves.) A reply posted while a new push waits for its review ("Fixed in
 abc1234") is answered after that review: if the review's fix check confirms the fix, the thread
 is resolved with no answer, and otherwise the reply is answered against the new code.
 When someone writes `@<app-name>` in the PR conversation, the bot answers there, using the
@@ -1068,7 +1069,7 @@ Notes:
 | An org's PRs aren't reviewed any more | The *Only these orgs* setting excludes it. That pauses the org: its repositories, settings and history are kept and people keep their access, but nothing is polled, reviewed or replied to until it's allowed again. |
 | An open PR is never reviewed | It's probably `baseline` (it was open before the repo was watched). Push to it or click **Review now**. |
 | Reviews post with zero findings | Open the review's **Raw model output**. An empty `"comments": []` means the model found nothing, which small models often do, so try a larger code model. If the raw output has comments that weren't posted, they were filtered as duplicates or below the comment level. |
-| Fixed findings aren't resolved, or the bot never approves | If the activity log says "could not close the finding" or "the GitHub App isn't allowed to resolve review threads", give the App **Contents: Read and write** and accept the new permission on the org's installation. Thread states come from GitHub's GraphQL API. Check the activity log for "could not read review thread states". While they can't be read, every finding counts as open, so the bot doesn't approve. The model's fix checks are in the review's raw output under `fix check:`. |
+| Fixed findings aren't resolved, or the bot never approves | Read the error after "could not close the finding" or "could not resolve the thread" in the activity log. Only when it says "the GitHub App isn't allowed to resolve review threads" (GitHub's "Resource not accessible by integration") does the App need **Contents: Read and write**, accepted on the org's installation; any other error is not about permissions and granting it won't help. Thread states come from GitHub's GraphQL API. Check the activity log for "could not read review thread states". While they can't be read, every finding counts as open, so the bot doesn't approve. The model's fix checks are in the review's raw output under `fix check:`. |
 | "could not withdraw approval" or "could not withdraw change request" | The base branch's protection limits who can dismiss reviews. Allow the App to dismiss reviews, or dismiss the review by hand. |
 | "used all its output tokens on reasoning" | Reasoning model; raise **Max output tokens** or switch model. |
 | "model context … is too small" | Raise **Context tokens** (and the model's loaded context), or shorten the skill. |
