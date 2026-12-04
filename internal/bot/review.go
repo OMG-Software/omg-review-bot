@@ -153,6 +153,16 @@ func (b *Bot) handleReview(ctx context.Context, j job) {
 		b.announceDailyLimit(ctx, st, pr, q)
 		return
 	}
+	if until, paused := b.reviewPaused(st, pr.AccountID); paused {
+		// Every model is on an account at its usage limit: no request is sent,
+		// and this isn't an attempt. It runs again once the pause ends.
+		b.deferForPause(pr, force, until)
+		_ = b.store.SavePR(pr)
+		b.prMu.Unlock()
+		b.closeQueued(qn, "The model's usage limit is reached. The review will run automatically once it lifts.")
+		b.kickDue()
+		return
+	}
 	pr.Status = "reviewing"
 	pr.LastError = ""
 	pr.HeldAt = 0 // any place the daily limit kept for it is taken now
@@ -204,6 +214,12 @@ func (b *Bot) handleReview(ctx context.Context, j job) {
 		cur.ForceRetry = force && cur.Open
 		b.recompute(cur, st)
 		b.logf("info", cur.Repo, cur.Number, "review stopped: a newer commit (%s) was pushed", short(cur.HeadSHA))
+	case isPause(err):
+		// A usage limit, not a failure of this review: no attempt is counted,
+		// and the review is due again when the account's pause ends.
+		until, _ := pauseUntil(err)
+		cur.ForceRetry = force && cur.Open
+		b.deferForPause(cur, force, until)
 	case err != nil && !errors.Is(err, errAlreadyReviewed):
 		cur.LastError = err.Error()
 		if cur.AttemptSHA != cur.HeadSHA {
@@ -637,6 +653,9 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 				newHead = cur.HeadSHA
 			}
 			b.updateNotice(cl, pr, noticeID, notice.supersededBody(newHead))
+		case isPause(err):
+			until, _ := pauseUntil(err)
+			b.updateNotice(cl, pr, noticeID, notice.pausedBody(until))
 		default:
 			// Same count handleReview uses to decide on a retry, from the PR
 			// as stored now: pr is from before the fetch, and a push since
@@ -654,6 +673,11 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 			rec.Status = "skipped"
 		case errors.Is(err, errSuperseded):
 			rec.Status, rec.Error = "skipped", "Stopped: a newer commit was pushed."
+		case isPause(err):
+			// Not a failure: the review waits for the limit to lift and is
+			// tried again, so it isn't counted as an error.
+			until, _ := pauseUntil(err)
+			rec.Status, rec.Error = "skipped", pausedLine(until)
 		case err != nil:
 			rec.Status, rec.Error = "error", err.Error()
 		}

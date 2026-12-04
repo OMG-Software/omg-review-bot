@@ -342,6 +342,8 @@ type fakeLLM struct {
 	proseText   string           // what they say; "" = a sentence of prose
 	reviewCalls int              // code reviews asked for
 	hangAfter   int              // reviews past this many never answer: the server waits for the client to give up (0: none)
+	quota       bool             // every request is refused with 429, as an account at its usage limit is
+	retryAfter  string           // the Retry-After header of that answer ("": none)
 	// seen is told of each request as it arrives, before it's answered, with
 	// its kind and whether it offers tools. It runs under mu: it must not use l.
 	seen func(kind string, tools bool)
@@ -355,6 +357,14 @@ func (l *fakeLLM) handler(t *testing.T) http.Handler {
 			t.Errorf("unexpected LLM call %s", r.URL.Path)
 		}
 		l.calls++
+		if l.quota {
+			if l.retryAfter != "" {
+				w.Header().Set("Retry-After", l.retryAfter)
+			}
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, `{"error":"you (someone) have reached your session usage limit, upgrade for higher limits"}`)
+			return
+		}
 		var req struct {
 			Messages []struct {
 				Role    string `json:"role"`

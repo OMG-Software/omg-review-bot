@@ -91,6 +91,9 @@ type modelView struct {
 	// SignInURL starts the ChatGPT sign-in the viewer began for it, waiting
 	// for the address it ended on ("" when there's none).
 	SignInURL string
+	// PausedUntil is when the model's account resumes, if its usage limit
+	// paused it ("" when it isn't paused).
+	PausedUntil string
 }
 
 // usageDays is the period the models page counts each model's use over.
@@ -126,9 +129,13 @@ func (s *Server) modelsPage(w http.ResponseWriter, r *http.Request, sc modelScop
 	}
 	for i, c := range m.Configs {
 		key := c.APIKey != ""
+		paused := ""
+		if ps := s.bot.PausedModels(sc.set(), []settings.LLM{c}); len(ps) > 0 {
+			paused = ps[0].Until.UTC().Format("2006-01-02 15:04 UTC")
+		}
 		c.APIKey = ""
 		shown.Configs[i] = c
-		views[i] = modelView{LLM: c, HasKey: key, Usage: usage[c.ID]}
+		views[i] = modelView{LLM: c, HasKey: key, Usage: usage[c.ID], PausedUntil: paused}
 		if p, ok := s.pendingSignIn(sc, c.ID, me(r)); ok && !readOnly {
 			views[i].SignInURL = p.url
 		}

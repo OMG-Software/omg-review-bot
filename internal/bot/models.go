@@ -146,6 +146,8 @@ type modelUse struct {
 	set int64 // whose model: 0 = the instance's, else the organization's own (settings.OwnModels)
 	// meter, if set, records each call (see Bot.meterCall).
 	meter func(ctx context.Context, u modelUse, resp *llm.Response, err error, took time.Duration)
+	// bot, if set, holds the account's usage-limit pause (see pause.go).
+	bot *Bot
 }
 
 // modelClient is an llm.Client that can say which model answered.
@@ -189,10 +191,19 @@ func (t tuned) Chat(ctx context.Context, req llm.Request) (*llm.Response, error)
 	if req.MaxTokens <= 0 || req.MaxTokens > t.cfg.MaxOutputTokens {
 		req.MaxTokens = t.cfg.MaxOutputTokens
 	}
+	if t.bot != nil {
+		// No request goes out on a paused account.
+		if until, paused := t.bot.accountPausedUntil(t.cfg, t.set); paused {
+			return nil, &pauseError{until: until, label: t.cfg.Label(), blocked: true}
+		}
+	}
 	start := time.Now()
 	resp, err := t.lc.Chat(ctx, req)
 	if t.meter != nil {
 		t.meter(ctx, t.modelUse, resp, err, time.Since(start))
+	}
+	if t.bot != nil {
+		err = t.bot.noteResult(t.modelUse, err)
 	}
 	return resp, err
 }
@@ -239,7 +250,11 @@ func (f *failover) Chat(ctx context.Context, req llm.Request) (*llm.Response, er
 			return nil, err
 		}
 		errs = append(errs, fmt.Errorf("%s: %w", f.uses[i].Label(), err))
-		if i+1 < len(f.uses) && f.onSwitch != nil {
+		// A model skipped because its account is paused is no news: the
+		// pause was logged when it began.
+		var pe *pauseError
+		skipped := errors.As(err, &pe) && pe.blocked
+		if i+1 < len(f.uses) && f.onSwitch != nil && !skipped {
 			f.onSwitch(f.uses[i].Label(), f.uses[i+1].Label(), err)
 		}
 	}
@@ -330,6 +345,24 @@ func (b *Bot) usableModels(st settings.Settings, pr *store.PR) ([]tuned, error) 
 	uses, skipped, err := b.modelUses(st)
 	for i := range uses {
 		uses[i].meter = b.meterCall
+		uses[i].bot = b
+	}
+	if err == nil {
+		// Models on a paused account aren't used while others can be.
+		live := uses[:0:0]
+		var until time.Time
+		for _, u := range uses {
+			at, paused := b.accountPausedUntil(u.cfg, u.set)
+			if !paused {
+				live = append(live, u)
+			} else if until.IsZero() || at.Before(until) {
+				until = at
+			}
+		}
+		if len(live) == 0 {
+			return nil, &pauseError{until: until, label: uses[0].cfg.Label(), blocked: true}
+		}
+		uses = live
 	}
 	if skipped != nil {
 		if pr != nil {

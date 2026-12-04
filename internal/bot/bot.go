@@ -190,6 +190,9 @@ type Bot struct {
 	stopped bool
 	resumed chan struct{}
 
+	// pauses holds the model accounts paused for their usage limit.
+	pauses *pauseSet
+
 	docsMu    sync.Mutex
 	docsCache map[string]docsEntry // project guideline docs by repo@ref
 
@@ -237,6 +240,7 @@ func New(st *store.Store, dataDir string, log *slog.Logger) *Bot {
 		store:           st,
 		dataDir:         dataDir,
 		log:             log,
+		pauses:          newPauseSet(),
 		queued:          map[string]bool{},
 		queuedFor:       map[string]int64{},
 		upgrades:        map[string]job{},
@@ -277,6 +281,7 @@ func (b *Bot) Run(ctx context.Context) {
 	for {
 		st := b.Settings()
 		b.refreshSlotLimit()
+		b.expirePauses(st)
 		interval := b.pollInterval(st)
 		if pollNow || time.Since(b.lastPollTime()) >= interval {
 			b.pollOnce(ctx)

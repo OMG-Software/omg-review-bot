@@ -248,6 +248,9 @@ func anthropicError(err error) error {
 	if ae.Request != nil {
 		he.method, he.url = ae.Request.Method, ae.Request.URL.String()
 	}
+	if ae.Response != nil {
+		he.reset = resetFrom(ae.Response.Header, time.Now())
+	}
 	if t := string(ae.Type()); t != "" {
 		he.body = strings.TrimSpace(t + ": " + he.body)
 	}
