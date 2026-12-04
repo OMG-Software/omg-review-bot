@@ -145,6 +145,21 @@ You can add more models (up to 8) and choose how they're used:
 
 With several models, prompts are sized to fit the one with the smallest context.
 
+**Usage limits.** When a provider answers HTTP 429 (an account's quota or rate limit is used up), the
+bot pauses that account. Models that share the provider, address and API key (or ChatGPT sign-in)
+share the pause. The pause lasts until the reset time the provider gives (`Retry-After` or
+`x-ratelimit-reset` headers, at most a day). If it gives none, the pause is 15 minutes, then 30,
+then 1 hour, then 2 hours for each further limit in a row. A successful request starts it over.
+While an account is paused:
+- No review or reply request is sent on it. **Failover** skips its models and uses one on another
+  account. Replies wait and are answered after the pause.
+- A review with no other model to use waits, and runs when the pause ends. It stays `pending`,
+  isn't counted as a failed attempt, and doesn't end in `error`. The review comment says it is
+  waiting, and the review is listed as `skipped`, not as an error.
+- The Models page shows the pause on each model.
+
+The activity log has one warning when an account is paused and one line when it resumes.
+
 ### 4. Add your skill
 
 Until you add one, the bot uses short built-in review guidelines. We recommend
@@ -420,7 +435,8 @@ Things to know:
 - Use only your own account. The sign-in is stored encrypted, bound to the set of models it was
   made for (the instance's, or one org's), and only that model uses it.
 - The plan's [usage limits](https://chatgpt.com/settings/usage) apply. When they're used up,
-  reviews fail with a message that links there; with **Failover**, the next model takes over.
+  the account is paused (see **Usage limits** above) and reviews wait for it; with **Failover**,
+  a model on another account takes over meanwhile.
 - The preview limits what a request can use
   ([preview limitations](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations)):
   answers are streamed and not stored at OpenAI, there's no temperature or output cap (the
@@ -640,7 +656,9 @@ event checks it for replies, so polling only catches anything missed.
    check within a poll; a thread resolved by hand with no new comment isn't visible in the PR list,
    so it's picked up by the 15-minute re-check instead.
 8. A review that fails with nothing to show is retried twice, after 2 and 8 minutes. After that
-   the PR shows `error` until the next push or **Review now**. A review that fails after at
+   the PR shows `error` until the next push or **Review now**. A model's usage limit (HTTP 429)
+   isn't a failure: the account is paused, the PR stays `pending` with no attempt counted, and the
+   review runs when the pause ends. A review that fails after at
    least one part finished is not thrown away. The job's time can run out, the model can
    refuse a request (a rate limit, say), or its reply can be invalid. The bot then posts a
    **partial review**: the findings of the parts that finished, never an approval (it is a
@@ -650,7 +668,8 @@ event checks it for replies, so polling only catches anything missed.
    of that part fails. A failure in the cross-part pass doesn't make a review partial, because
    no file is left out. A push that stops a review still posts nothing. A partial review is
    not a failed attempt and doesn't put the PR in `error`: the PR stays `pending`, and
-   a follow-up review starts after 5 minutes. The follow-up covers the files the partial
+   a follow-up review starts after 5 minutes, or when the account's pause ends if a usage
+   limit stopped it. The follow-up covers the files the partial
    review did not reach, whole, on the same commit or on a later one (on a later one it also
    covers the code changed since the partial review). Its findings are checked against the
    comments the bot already posted, so the partial review's findings aren't posted again. If
@@ -705,7 +724,7 @@ event checks it for replies, so polling only catches anything missed.
 
 | Status | Meaning |
 |---|---|
-| `pending` | New commits waiting to be reviewed (or waiting out the *wait after push* delay) |
+| `pending` | New commits waiting to be reviewed (or waiting out the *wait after push* delay, or for a model's usage limit to lift) |
 | `reviewing` | A review is running |
 | `reviewed` | The current head commit has been reviewed |
 | `baseline` | Was already open when the repo was first watched; will be reviewed on the next push |

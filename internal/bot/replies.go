@@ -43,14 +43,20 @@ func (b *Bot) handleReplies(ctx context.Context, j job) {
 	}
 	ctx = withCallTag(ctx, callTag{kind: store.CallReply, accountID: pr.AccountID})
 	mc := &jobClient{b: b, st: st, pr: pr}
-	if st.Replies.Enabled && err == nil {
-		if err := b.replyThreads(ctx, st, mc, cl, pr, login); err != nil {
-			b.logf("error", pr.Repo, pr.Number, "replying to review threads: %v", err)
+	// While the models' usage limit holds, no reply is attempted: the threads
+	// and mentions are still unanswered, so a later job (the next sweep, push
+	// or poll) answers them. Nothing is logged for each job that waits.
+	_, paused := b.modelsPaused(st)
+	if err == nil && !paused {
+		if st.Replies.Enabled {
+			if err := b.replyThreads(ctx, st, mc, cl, pr, login); err != nil && !isPause(err) {
+				b.logf("error", pr.Repo, pr.Number, "replying to review threads: %v", err)
+			}
 		}
-	}
-	if st.Replies.Mentions && err == nil {
-		if err := b.replyMentions(ctx, st, mc, cl, pr, login); err != nil {
-			b.logf("error", pr.Repo, pr.Number, "replying to mentions: %v", err)
+		if st.Replies.Mentions {
+			if err := b.replyMentions(ctx, st, mc, cl, pr, login); err != nil && !isPause(err) {
+				b.logf("error", pr.Repo, pr.Number, "replying to mentions: %v", err)
+			}
 		}
 	}
 	if err := b.syncApproval(ctx, st, cl, pr, login); err != nil {
@@ -294,10 +300,14 @@ func (b *Bot) threadReply(ctx context.Context, st settings.Settings, mc *jobClie
 		Reply    string `json:"reply"`
 		Resolved bool   `json:"resolved"`
 	}
-	if _, _, err := b.chatJSON(ctx, lc, st, threadSchema, "thread_reply", system, sb.String(), &out); err == nil {
+	_, _, jerr := b.chatJSON(ctx, lc, st, threadSchema, "thread_reply", system, sb.String(), &out)
+	if jerr == nil {
 		if r := strings.TrimSpace(out.Reply); r != "" {
 			return r, out.Resolved, nil
 		}
+	}
+	if isPause(jerr) {
+		return "", false, jerr // the account's usage limit: the reply waits
 	}
 	// The model couldn't produce the JSON: still answer, but don't resolve.
 	b.logf("warn", pr.Repo, pr.Number, "model gave no structured thread reply; answering in plain text")

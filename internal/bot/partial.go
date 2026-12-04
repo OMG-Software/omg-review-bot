@@ -41,6 +41,8 @@ func (e *partialReview) Unwrap() error { return e.cause }
 func failureReason(err error) string {
 	var bad badJSON
 	switch s := strings.ToLower(err.Error()); {
+	case isPause(err):
+		return "the model's usage limit was reached"
 	case errors.Is(err, context.DeadlineExceeded) || strings.Contains(s, "deadline exceeded") || strings.Contains(s, "timed out"):
 		return "the time limit was reached"
 	case strings.Contains(s, "http 429") || strings.Contains(s, "rate limit"):

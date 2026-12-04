@@ -128,6 +128,8 @@ type httpError struct {
 	method, url string
 	status      int
 	body        string
+	// reset is when a 429's limit lifts, if the answer said (see RateLimit).
+	reset time.Time
 }
 
 func (e *httpError) Error() string {
@@ -292,7 +294,7 @@ func doJSONHeaders(ctx context.Context, hc *http.Client, method, u string, h htt
 		return err
 	}
 	if resp.StatusCode >= 300 {
-		return &httpError{method: method, url: u, status: resp.StatusCode, body: textutil.Truncate(strings.TrimSpace(string(data)), 500)}
+		return &httpError{method: method, url: u, status: resp.StatusCode, body: textutil.Truncate(strings.TrimSpace(string(data)), 500), reset: resetFrom(resp.Header, time.Now())}
 	}
 	if out != nil {
 		if err := json.Unmarshal(data, out); err != nil {

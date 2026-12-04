@@ -296,7 +296,7 @@ func (c *responses) send(ctx context.Context, method, u string, body []byte, acc
 // failed reads a refused request's answer as an error.
 func failed(resp *http.Response, method, u string) error {
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	return planError(&httpError{method: method, url: u, status: resp.StatusCode, body: textutil.Truncate(strings.TrimSpace(string(data)), 500)})
+	return planError(&httpError{method: method, url: u, status: resp.StatusCode, body: textutil.Truncate(strings.TrimSpace(string(data)), 500), reset: resetFrom(resp.Header, time.Now())})
 }
 
 // stream posts body and reads the event stream up to its terminal event.

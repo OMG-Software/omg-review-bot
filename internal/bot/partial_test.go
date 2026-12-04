@@ -17,11 +17,11 @@ import (
 const part1Finding = `{"path":"big1.go","line":5,"severity":"P2","title":"Replay accepts what it refuses","body":"x"}`
 const part2Finding = `{"path":"big3.go","line":7,"severity":"P2","title":"Second half drops the error","body":"x"}`
 
-// twoPartEnv is a review of a pull request that splits into two parts, the
+// threeFileEnv is a review of a pull request that splits into two parts, the
 // first with main.go, big1.go and big2.go and the second with big3.go. Each
 // part is large enough to get two passes. The default approval and
 // request-changes levels apply.
-func twoPartEnv(t *testing.T) *reviewEnv {
+func threeFileEnv(t *testing.T) *reviewEnv {
 	t.Helper()
 	e := newReviewEnv(t, reviewOf(), func(cfg *settings.Settings) {
 		cfg.LLM.ContextTokens, cfg.LLM.MaxOutputTokens = 400_000, 4096
@@ -44,7 +44,7 @@ func prOf(t *testing.T, e *reviewEnv) (pending bool, attempts int) {
 // The next review covers only the file that was left out, and doesn't post
 // part 1's finding again.
 func TestPartialReviewAfterAModelErrorThenFollowUp(t *testing.T) {
-	e := twoPartEnv(t)
+	e := threeFileEnv(t)
 	e.lm.reviews = []string{reviewOf(part1Finding), reviewOf()} // part 1, two passes
 	e.lm.failOffer = 3                                          // part 2's first request fails
 	e.b.pollOnce(e.ctx)
@@ -119,14 +119,14 @@ func TestPartialReviewAfterAModelErrorThenFollowUp(t *testing.T) {
 // A review that would be approved, because what finished was clean, is not
 // approved when files were left out.
 func TestPartialReviewNeverApproves(t *testing.T) {
-	whole := twoPartEnv(t)
+	whole := threeFileEnv(t)
 	whole.b.pollOnce(whole.ctx)
 	drain(whole.ctx, whole.b)
 	if len(whole.gh.reviews) != 1 || whole.gh.reviews[0].Event != "APPROVE" {
 		t.Fatalf("a clean review of the whole pull request = %+v, want an approval", whole.gh.reviews)
 	}
 
-	e := twoPartEnv(t)
+	e := threeFileEnv(t)
 	e.lm.failOffer = 3
 	e.b.pollOnce(e.ctx)
 	drain(e.ctx, e.b)
@@ -145,7 +145,7 @@ func TestPartialReviewAfterTheDeadline(t *testing.T) {
 	postReserve = 2 * time.Second
 	t.Cleanup(func() { postReserve = old })
 
-	e := twoPartEnv(t)
+	e := threeFileEnv(t)
 	e.lm.reviews = []string{reviewOf(part1Finding), reviewOf()}
 	e.lm.hangAfter = 2 // part 1's two passes answer; part 2 never does
 	ctx, cancel := context.WithTimeout(e.ctx, 5*time.Second)
@@ -166,7 +166,7 @@ func TestPartialReviewAfterTheDeadline(t *testing.T) {
 // With nothing finished there is nothing to post: the review fails and is
 // retried as before, and a failed review is never recorded as a partial one.
 func TestNoPartialReviewWhenNothingFinished(t *testing.T) {
-	e := twoPartEnv(t)
+	e := threeFileEnv(t)
 	e.lm.failOffer = 1 // part 1's first request fails
 	e.b.pollOnce(e.ctx)
 	drain(e.ctx, e.b)
@@ -183,12 +183,14 @@ func TestNoPartialReviewWhenNothingFinished(t *testing.T) {
 	}
 }
 
-// A push that stops the review in part 2 leaves it as it was: nothing is
-// posted, the stop is not a partial review.
+// A push that stops the review leaves it as it was: nothing is posted, and the
+// stop is not a partial review, though part 1's first pass had finished. (The
+// push comes in part 1's second pass: from part 2 on, the review is half done
+// and is let finish.)
 func TestNoPartialReviewWhenSuperseded(t *testing.T) {
-	e := twoPartEnv(t)
+	e := threeFileEnv(t)
 	e.lm.reviews = []string{reviewOf(part1Finding), reviewOf()}
-	pushDuringNthModelCall(e, 3, "bbb222", "2026-01-01T00:10:00Z")
+	pushDuringNthModelCall(e, 2, "bbb222", "2026-01-01T00:10:00Z")
 	e.b.pollOnce(e.ctx)
 	drain(e.ctx, e.b)
 
@@ -207,7 +209,7 @@ func TestNoPartialReviewWhenSuperseded(t *testing.T) {
 // After a partial review, a push is reviewed for what changed since, and
 // for the files the partial review left out.
 func TestFollowUpAfterAPushCoversTheLeftOutFiles(t *testing.T) {
-	e := twoPartEnv(t)
+	e := threeFileEnv(t)
 	e.lm.failOffer = 3
 	e.b.pollOnce(e.ctx)
 	drain(e.ctx, e.b)
@@ -232,5 +234,30 @@ func TestFollowUpAfterAPushCoversTheLeftOutFiles(t *testing.T) {
 	}
 	if pr, _ := e.st.GetPR("acme/web", 7); pr.Status != "reviewed" || pr.ReviewedSHA != "ccc333" {
 		t.Errorf("PR = %+v, want ccc333 reviewed", pr)
+	}
+}
+
+// A usage limit that stops part 2 posts part 1's findings as a partial review,
+// and the follow-up waits for the account's pause to end, not the usual few
+// minutes: a request before then would be refused anyway.
+func TestPartialReviewStoppedByAUsageLimitWaitsForThePause(t *testing.T) {
+	e := threeFileEnv(t)
+	e.lm.reviews = []string{reviewOf(part1Finding), reviewOf()} // part 1, two passes
+	e.lm.quotaOffer, e.lm.retryAfter = 3, "3600"                // part 2's first request hits the limit
+	e.b.pollOnce(e.ctx)
+	drain(e.ctx, e.b)
+
+	if len(e.gh.reviews) != 1 {
+		t.Fatalf("reviews = %+v, want one partial review", e.gh.reviews)
+	}
+	if body := e.gh.reviews[0].Body; !strings.Contains(body, "usage limit") {
+		t.Errorf("the review body doesn't give the usage limit as the reason: %s", body)
+	}
+	pr, _ := e.st.GetPR("acme/web", 7)
+	if pr.Status != "pending" || pr.Attempts != 0 {
+		t.Errorf("PR = %+v, want pending with no failed attempt", pr)
+	}
+	if min := time.Now().Add(50 * time.Minute).Unix(); pr.NotBefore < min {
+		t.Errorf("the follow-up is due in %ds, want it after the hour's pause", pr.NotBefore-time.Now().Unix())
 	}
 }

@@ -328,6 +328,12 @@ func (n reviewNotice) failedBody(retrying bool) string {
 	return n.body("⚠️ **"+n.kind()+" didn't finish**", next)
 }
 
+// pausedBody says the review waits for the model's usage limit to lift.
+func (n reviewNotice) pausedBody(until time.Time) string {
+	return n.body("⏸️ **"+n.kind()+" waiting**", fmt.Sprintf(
+		"The model's usage limit is reached. The %s will run again automatically after %s.", n.lower(), until.UTC().Format("2006-01-02 15:04 UTC")))
+}
+
 // nothingBody says the review found no code to look at.
 func (n reviewNotice) nothingBody() string {
 	return n.body("⏭️ **Nothing to review**", "Every changed file is deleted, binary or ignored, so no review was posted.")
