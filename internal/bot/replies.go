@@ -121,7 +121,7 @@ func (b *Bot) replyThreads(ctx context.Context, st settings.Settings, mc *jobCli
 			return resolveFailed
 		}
 		if t.IsResolved {
-			return resolveDone
+			return resolveAlready
 		}
 		if err := cl.ResolveReviewThread(ctx, t.ID); err != nil {
 			if errors.Is(err, github.ErrThreadAccess) {
@@ -185,16 +185,22 @@ func (b *Bot) replyThreads(ctx context.Context, st settings.Settings, mc *jobCli
 			return err
 		}
 		body := sanitizeModelText(text)
+		outcome := resolveFailed
 		if resolved {
 			// Resolve before replying, so the reply can say what happened
 			// rather than what the model hoped would: GitHub may refuse. The
 			// model is told not to mention resolving (threadSystemPrompt).
-			// Should the reply then fail to post, the messages stay
-			// unhandled and the next check answers them.
-			body += "\n\n" + resolveNote(resolveThread(root))
+			outcome = resolveThread(root)
+			body += "\n\n" + resolveNote(outcome)
 		}
 		posted, err := cl.ReplyToReviewComment(ctx, pr.Repo, pr.Number, rootID, body)
 		if err != nil {
+			// The messages stay unhandled, so the next check answers them,
+			// and maybe differently. A thread resolved just now is opened
+			// again, so it isn't left closed with no reply saying why.
+			if outcome == resolveDone {
+				b.reopenThread(ctx, cl, pr, root, threadStates[root.ID].ID)
+			}
 			return err
 		}
 		for _, c := range pending {
@@ -215,9 +221,10 @@ func (b *Bot) replyThreads(ctx context.Context, st settings.Settings, mc *jobCli
 type resolveOutcome int
 
 const (
-	resolveDone   resolveOutcome = iota // resolved now, or already resolved
-	resolveDenied                       // the App's installation isn't allowed to resolve threads
-	resolveFailed                       // any other failure
+	resolveDone    resolveOutcome = iota // resolved now
+	resolveAlready                       // already resolved, by someone or an earlier try
+	resolveDenied                        // the App's installation isn't allowed to resolve threads
+	resolveFailed                        // any other failure
 )
 
 // resolveNote is the reply's closing line for a thread the model agreed is
@@ -225,7 +232,7 @@ const (
 // never says the thread is resolved while it stays open.
 func resolveNote(o resolveOutcome) string {
 	switch o {
-	case resolveDone:
+	case resolveDone, resolveAlready:
 		return "Marking this thread resolved."
 	case resolveDenied:
 		return "I can't resolve this thread: GitHub doesn't let this App resolve review threads in this repository " +
@@ -233,6 +240,17 @@ func resolveNote(o resolveOutcome) string {
 	default:
 		return "I couldn't resolve this thread just now; please resolve it yourself."
 	}
+}
+
+// reopenThread opens again a thread resolved for a reply that then failed to
+// post. If that fails too, the log says the thread is closed without a reply.
+func (b *Bot) reopenThread(ctx context.Context, cl *github.Client, pr *store.PR, root *github.ReviewComment, threadID string) {
+	if err := cl.UnresolveReviewThread(ctx, threadID); err != nil {
+		b.logf("warn", pr.Repo, pr.Number, "the thread on %s:%d is resolved, but the reply saying why didn't post and it couldn't be opened again: %v",
+			root.Path, root.AnyLine(), err)
+		return
+	}
+	b.logf("info", pr.Repo, pr.Number, "opened the thread on %s:%d again: the reply saying why it was resolved didn't post", root.Path, root.AnyLine())
 }
 
 // releaseReplies queues the reply check for thread replies that waited for a

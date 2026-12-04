@@ -73,6 +73,8 @@ type fakeGitHub struct {
 	extraDocs     map[string]string // more files in the repository's tree, read like the guideline docs
 	denyResolve   bool              // resolving a thread is refused: the App's installation isn't allowed to
 	resolveTries  int               // requests to resolve a thread, refused or not
+	unresolves    []string          // thread IDs opened again through GraphQL
+	failReplies   bool              // posting a thread reply fails with a 502
 }
 
 // projectDocs are the repository's guideline files in the fake.
@@ -180,6 +182,10 @@ func (f *fakeGitHub) handler(t *testing.T) http.Handler {
 			}
 			send(map[string]any{"id": rid})
 		case strings.HasPrefix(p, "/repos/acme/web/pulls/7/comments/") && strings.HasSuffix(p, "/replies"):
+			if f.failReplies {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
 			var body map[string]string
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			var parent int64
@@ -287,6 +293,15 @@ func (f *fakeGitHub) handler(t *testing.T) http.Handler {
 				Variables map[string]any `json:"variables"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&q)
+			if strings.Contains(q.Query, "unresolveReviewThread") {
+				id, _ := q.Variables["id"].(string)
+				f.unresolves = append(f.unresolves, id)
+				var root int64
+				_, _ = fmt.Sscanf(id, "T%d", &root)
+				f.resolved[root] = false
+				send(map[string]any{"data": map[string]any{"unresolveReviewThread": map[string]any{"thread": map[string]any{"isResolved": false}}}})
+				return
+			}
 			if strings.Contains(q.Query, "resolveReviewThread") {
 				f.resolveTries++
 				if f.denyResolve {

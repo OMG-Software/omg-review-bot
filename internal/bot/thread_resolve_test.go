@@ -1,6 +1,7 @@
 package bot
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -84,5 +85,62 @@ func TestThreadReplySaysWhatHappenedToTheThread(t *testing.T) {
 				t.Errorf("thread prompt doesn't keep the model from claiming to resolve:\n%s", sys)
 			}
 		})
+	}
+}
+
+// A thread resolved for a reply that then fails to post is opened again, so
+// it isn't left closed with nothing saying why. The person's message stays
+// unanswered, and the next check answers it: here the model no longer agrees,
+// and the thread stays open.
+func TestThreadReopenedWhenItsReplyFails(t *testing.T) {
+	e := newReviewEnv(t, reviewOf(divFinding), noApproval)
+	e.b.pollOnce(e.ctx)
+	drain(e.ctx, e.b)
+	const findingID = int64(1000)
+	thread := fmt.Sprintf("T%d", findingID)
+
+	e.gh.mu.Lock()
+	e.gh.failReplies = true
+	e.gh.comments = append(e.gh.comments, map[string]any{"id": int64(901), "in_reply_to_id": findingID,
+		"user": map[string]any{"login": "alice", "type": "User"}, "body": "This can't happen: the divisor is a constant.",
+		"path": "main.go", "line": 11, "created_at": time.Now().Add(time.Minute).Format(time.RFC3339)})
+	e.gh.mu.Unlock()
+	e.lm.mu.Lock()
+	e.lm.thread = `{"reply":"Thanks, agreed.","resolved":true}`
+	e.lm.mu.Unlock()
+	pr, _ := e.st.GetPR("acme/web", 7)
+	if err := e.b.CheckReplies("acme/web", 7, pr.AccountID); err != nil {
+		t.Fatal(err)
+	}
+	drain(e.ctx, e.b)
+
+	e.gh.mu.Lock()
+	resolves, unresolves, open := e.gh.resolves, e.gh.unresolves, !e.gh.resolved[findingID]
+	e.gh.mu.Unlock()
+	if len(resolves) != 1 || len(unresolves) != 1 || unresolves[0] != thread || !open {
+		t.Fatalf("resolved %v, opened again %v, open now %v; want %s resolved, then opened again", resolves, unresolves, open, thread)
+	}
+	if e.st.IsHandled(901) {
+		t.Fatal("the message was marked handled although no reply was posted")
+	}
+
+	// The next check answers it. The model doesn't agree this time.
+	e.gh.mu.Lock()
+	e.gh.failReplies = false
+	e.gh.mu.Unlock()
+	e.lm.mu.Lock()
+	e.lm.thread = ""
+	e.lm.mu.Unlock()
+	if err := e.b.CheckReplies("acme/web", 7, pr.AccountID); err != nil {
+		t.Fatal(err)
+	}
+	drain(e.ctx, e.b)
+	e.gh.mu.Lock()
+	defer e.gh.mu.Unlock()
+	if len(e.gh.replies) != 1 || e.gh.resolved[findingID] || len(e.gh.resolves) != 1 {
+		t.Errorf("replies %q, resolved %v (requests %v); want one reply and the thread open", e.gh.replies, e.gh.resolved[findingID], e.gh.resolves)
+	}
+	if !e.st.IsHandled(901) {
+		t.Error("the message wasn't marked handled after the reply posted")
 	}
 }

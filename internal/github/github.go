@@ -799,6 +799,16 @@ func (c *Client) ResolveReviewThread(ctx context.Context, threadID string) error
 	return err
 }
 
+// UnresolveReviewThread marks a resolved inline review thread as open again.
+func (c *Client) UnresolveReviewThread(ctx context.Context, threadID string) error {
+	err := c.graphql(ctx, `mutation($id:ID!){unresolveReviewThread(input:{threadId:$id}){thread{isResolved}}}`,
+		map[string]any{"id": threadID}, nil)
+	if err != nil && strings.Contains(err.Error(), "Resource not accessible by integration") {
+		return fmt.Errorf("%w (%v)", ErrThreadAccess, err)
+	}
+	return err
+}
+
 // FileContent returns a file's raw content at ref.
 func (c *Client) FileContent(ctx context.Context, fullName, filePath, ref string) (string, error) {
 	return c.FileContentUpTo(ctx, fullName, filePath, ref, maxBody)
