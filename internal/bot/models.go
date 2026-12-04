@@ -426,7 +426,7 @@ func (b *Bot) usableModels(st settings.Settings, pr *store.PR, keepPaused bool) 
 		}
 		uses[i].bot = b
 	}
-	if err == nil {
+	if len(uses) > 0 { // err is set only when none could be made; skipped holds the ones that couldn't
 		// Models on a paused account aren't used while others can be.
 		live, held := uses[:0:0], uses[:0:0]
 		var until time.Time

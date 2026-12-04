@@ -708,3 +708,27 @@ func TestCollateGoesAheadWithoutAPausedModel(t *testing.T) {
 		t.Errorf("left-out lines = %d, want 1", n)
 	}
 }
+
+// A model that can't be made doesn't stop a paused one being left out and
+// said so: the client errors are reported apart from the pause.
+func TestCollateLeavesOutAPausedModelBesideABrokenOne(t *testing.T) {
+	second := &fakeLLM{review: `{"summary":"Second view.","comments":[]}`}
+	secondSrv := httptest.NewServer(second.handler(t))
+	t.Cleanup(secondSrv.Close)
+	paused := modelAt("second", secondSrv.URL)
+	broken := modelAt("broken", secondSrv.URL)
+	broken.BaseURL = "ftp://not-a-model-server" // llm.New refuses it
+	e := newReviewEnv(t, `{"summary":"First view.","comments":[]}`, func(cfg *settings.Settings) {
+		cfg.Review.ApprovalLevel, cfg.Review.RequestChangesLevel = settings.LevelOff, settings.LevelOff
+		cfg.Models = settings.Models{Strategy: settings.StrategyCollate, Configs: []settings.LLM{cfg.LLM, broken, paused}}
+	})
+	e.b.pauses.limit(accountKey(paused), time.Now().Add(time.Hour), pausedModel{label: paused.Label()})
+	uses, err := e.b.usableModels(e.cfg, nil, false)
+	if err != nil || len(uses) != 1 || uses[0].Label() != "test-model" {
+		labels := make([]string, len(uses))
+		for i, u := range uses {
+			labels[i] = u.Label()
+		}
+		t.Fatalf("usable = %v (%v), want only test-model", labels, err)
+	}
+}
