@@ -146,6 +146,55 @@ type modelUse struct {
 	set int64 // whose model: 0 = the instance's, else the organization's own (settings.OwnModels)
 	// meter, if set, records each call (see Bot.meterCall).
 	meter func(ctx context.Context, u modelUse, resp *llm.Response, err error, took time.Duration)
+	// clamps remembers the output caps servers have refused, and warn says
+	// so once (see tuned.Chat). Both may be nil.
+	clamps *outputClamps
+	warn   func(label string, configured, limit int)
+	// bot, if set, holds the account's usage-limit pause (see pause.go).
+	bot *Bot
+}
+
+// outputClamps are the output token limits that model servers have refused as
+// above the model's maximum, kept for the life of the process so later
+// requests don't repeat the refusal. The saved settings aren't changed.
+type outputClamps struct {
+	mu sync.Mutex
+	m  map[string]int
+}
+
+// clampKey names one model configuration of one set of models, on the server
+// that stated the maximum: a configuration pointed at another server starts
+// without it.
+func clampKey(u modelUse) string {
+	return fmt.Sprintf("%d/%s/%s/%s/%s", u.set, strings.ToLower(u.cfg.Provider), normBaseURL(u.cfg.BaseURL), u.cfg.ID, u.cfg.Model)
+}
+
+func (c *outputClamps) get(u modelUse) (int, bool) {
+	if c == nil {
+		return 0, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n, ok := c.m[clampKey(u)]
+	return n, ok
+}
+
+// set remembers limit for u, and reports whether it lowered what was known.
+func (c *outputClamps) set(u modelUse, limit int) bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.m == nil {
+		c.m = map[string]int{}
+	}
+	k := clampKey(u)
+	if old, ok := c.m[k]; ok && old <= limit {
+		return false
+	}
+	c.m[k] = limit
+	return true
 }
 
 // modelClient is an llm.Client that can say which model answered.
@@ -182,6 +231,10 @@ func (b *Bot) newClient(cfg settings.LLM, set int64) (llm.Client, error) {
 // tuned calls one model with its own temperature and output cap: callers
 // size prompts by st.LLM, which may be another model. A request with no
 // MaxTokens gets the model's own cap; one with more is lowered to it.
+//
+// A server may refuse that cap as above the model's maximum and say what the
+// maximum is. The request is then asked again once with it, and the maximum is
+// kept for later requests. That isn't a model failure, so it doesn't fail over.
 type tuned struct{ modelUse }
 
 func (t tuned) Chat(ctx context.Context, req llm.Request) (*llm.Response, error) {
@@ -189,10 +242,35 @@ func (t tuned) Chat(ctx context.Context, req llm.Request) (*llm.Response, error)
 	if req.MaxTokens <= 0 || req.MaxTokens > t.cfg.MaxOutputTokens {
 		req.MaxTokens = t.cfg.MaxOutputTokens
 	}
+	if n, ok := t.clamps.get(t.modelUse); ok && n < req.MaxTokens {
+		req.MaxTokens = n
+	}
+	resp, err := t.call(ctx, req)
+	if limit, ok := llm.OutputLimit(err); ok && limit < req.MaxTokens && ctx.Err() == nil {
+		if t.clamps.set(t.modelUse, limit) && t.warn != nil {
+			t.warn(t.cfg.Label(), t.cfg.MaxOutputTokens, limit)
+		}
+		req.MaxTokens = limit
+		resp, err = t.call(ctx, req)
+	}
+	return resp, err
+}
+
+// call is one request to the model, metered.
+func (t tuned) call(ctx context.Context, req llm.Request) (*llm.Response, error) {
+	if t.bot != nil {
+		// No request goes out on a paused account.
+		if until, paused := t.bot.accountPausedUntil(t.cfg, t.set); paused {
+			return nil, &pauseError{until: until, label: t.cfg.Label(), blocked: true}
+		}
+	}
 	start := time.Now()
 	resp, err := t.lc.Chat(ctx, req)
 	if t.meter != nil {
 		t.meter(ctx, t.modelUse, resp, err, time.Since(start))
+	}
+	if t.bot != nil {
+		err = t.bot.noteResult(t.modelUse, err)
 	}
 	return resp, err
 }
@@ -239,7 +317,11 @@ func (f *failover) Chat(ctx context.Context, req llm.Request) (*llm.Response, er
 			return nil, err
 		}
 		errs = append(errs, fmt.Errorf("%s: %w", f.uses[i].Label(), err))
-		if i+1 < len(f.uses) && f.onSwitch != nil {
+		// A model skipped because its account is paused is no news: the
+		// pause was logged when it began.
+		var pe *pauseError
+		skipped := errors.As(err, &pe) && pe.blocked
+		if i+1 < len(f.uses) && f.onSwitch != nil && !skipped {
 			f.onSwitch(f.uses[i].Label(), f.uses[i+1].Label(), err)
 		}
 	}
@@ -325,11 +407,58 @@ func (b *Bot) modelUses(st settings.Settings) (uses []tuned, skipped, err error)
 	return uses, errors.Join(errs...), nil
 }
 
-// usableModels is modelUses, logging the models left out.
-func (b *Bot) usableModels(st settings.Settings, pr *store.PR) ([]tuned, error) {
+// usableModels is modelUses, logging the models left out. Models on a paused
+// account come after the others when keepPaused is set (a failover, which
+// reaches them only once the others fail, by when their pause may be over:
+// each call checks), and are left out otherwise.
+func (b *Bot) usableModels(st settings.Settings, pr *store.PR, keepPaused bool) ([]tuned, error) {
 	uses, skipped, err := b.modelUses(st)
 	for i := range uses {
 		uses[i].meter = b.meterCall
+		uses[i].clamps = &b.outClamps
+		uses[i].warn = func(label string, configured, limit int) {
+			const format = "model %s: its Max output tokens (%d) is above the model's maximum (%d). Requests now use %d; lower the setting on the Models page"
+			if pr != nil {
+				b.logf("warn", pr.Repo, pr.Number, format, label, configured, limit, limit)
+			} else {
+				b.log.Warn("model's max output tokens is above its maximum", "model", label, "configured", configured, "maximum", limit)
+			}
+		}
+		uses[i].bot = b
+	}
+	if len(uses) > 0 { // err is set only when none could be made; skipped holds the ones that couldn't
+		// Models on a paused account aren't used while others can be.
+		live, held := uses[:0:0], uses[:0:0]
+		var until time.Time
+		for _, u := range uses {
+			at, paused := b.accountPausedUntil(u.cfg, u.set)
+			if !paused {
+				live = append(live, u)
+				continue
+			}
+			held = append(held, u)
+			if until.IsZero() || at.Before(until) {
+				until = at
+			}
+		}
+		if len(live) == 0 {
+			return nil, &pauseError{until: until, label: uses[0].cfg.Label(), blocked: true}
+		}
+		uses = live
+		if keepPaused {
+			uses = append(live, held...)
+		} else {
+			// Left out as a model that fails is (with collate, the review
+			// goes ahead with the others): said, so it isn't silent.
+			for _, u := range held {
+				at, _ := b.accountPausedUntil(u.cfg, u.set)
+				if pr != nil {
+					b.logf("info", pr.Repo, pr.Number, "model %s left out: its account is paused until %s", u.cfg.Label(), at.UTC().Format(pauseTimeFormat))
+				} else {
+					b.log.Info("model left out: its account is paused", "model", u.cfg.Label(), "until", at)
+				}
+			}
+		}
 	}
 	if skipped != nil {
 		if pr != nil {
@@ -356,7 +485,8 @@ func (b *Bot) nextRoundRobin(st settings.Settings, n int) int {
 // order as the one before fails (failover and collate). pr, if not nil, is
 // the PR the job is for, which a failover is logged against.
 func (b *Bot) chatClient(st settings.Settings, pr *store.PR) (modelClient, error) {
-	uses, err := b.usableModels(st, pr)
+	inTurn := st.Models.Strategy == settings.StrategyFailover || st.Models.Strategy == settings.StrategyCollate
+	uses, err := b.usableModels(st, pr, inTurn)
 	if err != nil {
 		return nil, err
 	}
@@ -401,7 +531,7 @@ func (j *jobClient) get() (modelClient, error) {
 // model for StrategyCollate, otherwise the one chatClient gives.
 func (b *Bot) reviewClients(st settings.Settings, pr *store.PR) ([]modelClient, error) {
 	if st.Models.Strategy == settings.StrategyCollate && len(st.Models.InUse()) > 1 {
-		uses, err := b.usableModels(st, pr)
+		uses, err := b.usableModels(st, pr, false)
 		if err != nil {
 			return nil, err
 		}
@@ -468,13 +598,16 @@ func abs(n int) int {
 
 // TestModel sends a tiny prompt to one model configuration of set (0: the
 // instance's, else an organization's own, reached only at public https
-// addresses).
+// addresses). It goes as a review's requests do: an output cap the server
+// refuses as above the model's maximum is lowered to it, and the result says
+// so. It is sent even while the account is paused.
 func (b *Bot) TestModel(ctx context.Context, cfg settings.LLM, set int64) (string, error) {
 	lc, err := b.newClient(cfg, set)
 	if err != nil {
 		return "", err
 	}
-	resp, err := lc.Chat(ctx, llm.Request{
+	u := modelUse{cfg: cfg, lc: lc, set: set, clamps: &b.outClamps}
+	resp, err := tuned{u}.Chat(ctx, llm.Request{
 		Messages: []llm.Message{
 			{Role: "system", Content: "You are a connectivity check. Follow instructions exactly."},
 			{Role: "user", Content: "Reply with exactly the word: OK"},
@@ -488,8 +621,12 @@ func (b *Bot) TestModel(ctx context.Context, cfg settings.LLM, set int64) (strin
 	if len(reply) > 80 {
 		reply = reply[:80] + "…"
 	}
-	return fmt.Sprintf("%s replied %q in %s (%d prompt / %d completion tokens).",
-		cfg.Model, reply, resp.Duration.Round(time.Millisecond), resp.PromptTokens, resp.CompletionTokens), nil
+	msg := fmt.Sprintf("%s replied %q in %s (%d prompt / %d completion tokens).",
+		cfg.Model, reply, resp.Duration.Round(time.Millisecond), resp.PromptTokens, resp.CompletionTokens)
+	if n, ok := b.outClamps.get(u); ok && n < cfg.MaxOutputTokens {
+		msg += fmt.Sprintf(" Its Max output tokens (%d) is above the model's maximum (%d), so requests use %d: lower the setting.", cfg.MaxOutputTokens, n, n)
+	}
+	return msg, nil
 }
 
 // ListModels lists the models one configuration's server offers.

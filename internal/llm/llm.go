@@ -128,6 +128,26 @@ type httpError struct {
 	method, url string
 	status      int
 	body        string
+	// reset is when a 429's limit lifts, if the answer said (see RateLimit).
+	reset time.Time
+	// outputMax is the model's maximum output tokens, when a 400 refused the
+	// request's cap and named it (see OutputLimit). It is read from the whole
+	// body, before body is shortened for the message.
+	outputMax int
+}
+
+// newHTTPError is a refused answer: its message bounded, its output maximum
+// and reset read from the whole of it first. h may be nil.
+func newHTTPError(method, u string, status int, body string, h http.Header) *httpError {
+	body = strings.TrimSpace(body)
+	he := &httpError{method: method, url: u, status: status, body: textutil.Truncate(body, 500)}
+	if status == http.StatusBadRequest {
+		he.outputMax, _ = outputLimitIn(body)
+	}
+	if h != nil {
+		he.reset = resetFrom(h, time.Now())
+	}
+	return he
 }
 
 func (e *httpError) Error() string {
@@ -292,7 +312,7 @@ func doJSONHeaders(ctx context.Context, hc *http.Client, method, u string, h htt
 		return err
 	}
 	if resp.StatusCode >= 300 {
-		return &httpError{method: method, url: u, status: resp.StatusCode, body: textutil.Truncate(strings.TrimSpace(string(data)), 500)}
+		return newHTTPError(method, u, resp.StatusCode, string(data), resp.Header)
 	}
 	if out != nil {
 		if err := json.Unmarshal(data, out); err != nil {

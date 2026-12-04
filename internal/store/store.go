@@ -206,6 +206,10 @@ var addedColumns = []struct{ table, column, alter string }{
 	// own_model: the review ran on the organization's own models, so it
 	// doesn't count against the daily review limit.
 	{"reviews", "own_model", `ALTER TABLE reviews ADD COLUMN own_model INTEGER NOT NULL DEFAULT 0`},
+	// unreviewed: the files a partial review did not reach, as a JSON array
+	// (a path may hold any character, a newline included). '' for a review
+	// that covered everything it set out to.
+	{"reviews", "unreviewed", `ALTER TABLE reviews ADD COLUMN unreviewed TEXT NOT NULL DEFAULT ''`},
 }
 
 // postMigrate indexes the added columns, so it runs after they exist.
@@ -239,7 +243,7 @@ CREATE VIEW pulls_v AS SELECT repo, number, installation_id, title, author, url,
 DROP VIEW IF EXISTS reviews_v;
 CREATE VIEW reviews_v AS SELECT id, repo, number, head_sha, gh_review_id, url, summary, comments, notes, model, skill,
   status, error, raw, batches, prompt_tokens, completion_tokens, started_at, finished_at,
-  account_id, event, fixed, sev_p1, sev_p2, sev_p3, sev_p4, sev_p5, detailed, own_model FROM reviews;
+  account_id, event, fixed, sev_p1, sev_p2, sev_p3, sev_p4, sev_p5, detailed, own_model, unreviewed FROM reviews;
 DROP VIEW IF EXISTS users_v;
 CREATE VIEW users_v AS SELECT id, login, name, avatar_url, is_admin, disabled, session_epoch, created_at, last_login FROM users;
 DROP VIEW IF EXISTS orgs_v;
@@ -860,14 +864,24 @@ type Review struct {
 	Sev              [5]int // findings posted (inline and notes) at P1..P5
 	Detailed         bool   // Sev and Fixed were recorded; false for reviews from before they were
 	OwnModel         bool   // run on the organization's own models, so not counted against its daily limit
+	// Unreviewed lists the files a partial review did not reach: it was
+	// posted (Status "posted", Error says why it stopped) with what the
+	// finished parts found. Empty for a complete review.
+	Unreviewed []string
 }
 
 func scanReview(sc scanner) (*Review, error) {
 	var r Review
+	var unreviewed string
 	err := sc.Scan(&r.ID, &r.Repo, &r.Number, &r.HeadSHA, &r.GHReviewID, &r.URL, &r.Summary, &r.Comments,
 		&r.Notes, &r.Model, &r.Skill, &r.Status, &r.Error, &r.Raw, &r.Batches, &r.PromptTokens,
 		&r.CompletionTokens, &r.StartedAt, &r.FinishedAt,
-		&r.AccountID, &r.Event, &r.Fixed, &r.Sev[0], &r.Sev[1], &r.Sev[2], &r.Sev[3], &r.Sev[4], &r.Detailed, &r.OwnModel)
+		&r.AccountID, &r.Event, &r.Fixed, &r.Sev[0], &r.Sev[1], &r.Sev[2], &r.Sev[3], &r.Sev[4], &r.Detailed, &r.OwnModel, &unreviewed)
+	if err == nil && unreviewed != "" {
+		if jerr := json.Unmarshal([]byte(unreviewed), &r.Unreviewed); jerr != nil {
+			return nil, fmt.Errorf("review %d: unreviewed files: %w", r.ID, jerr)
+		}
+	}
 	return &r, err
 }
 
@@ -884,11 +898,21 @@ VALUES(?,?,?,?,?,?,?,?,1,?)`,
 func (s *Store) UpdateReview(r *Review) error {
 	_, err := s.db.Exec(`UPDATE reviews SET head_sha=?, gh_review_id=?, url=?, summary=?, comments=?, notes=?, model=?,
 skill=?, status=?, error=?, raw=?, batches=?, prompt_tokens=?, completion_tokens=?, finished_at=?,
-event=?, fixed=?, sev_p1=?, sev_p2=?, sev_p3=?, sev_p4=?, sev_p5=? WHERE id=?`,
+event=?, fixed=?, sev_p1=?, sev_p2=?, sev_p3=?, sev_p4=?, sev_p5=?, unreviewed=? WHERE id=?`,
 		r.HeadSHA, r.GHReviewID, r.URL, r.Summary, r.Comments, r.Notes, r.Model, r.Skill, r.Status, r.Error,
 		r.Raw, r.Batches, r.PromptTokens, r.CompletionTokens, r.FinishedAt,
-		r.Event, r.Fixed, r.Sev[0], r.Sev[1], r.Sev[2], r.Sev[3], r.Sev[4], r.ID)
+		r.Event, r.Fixed, r.Sev[0], r.Sev[1], r.Sev[2], r.Sev[3], r.Sev[4], unreviewedColumn(r.Unreviewed), r.ID)
 	return err
+}
+
+// unreviewedColumn is the unreviewed column's text for paths: a JSON array,
+// or ” for none.
+func unreviewedColumn(paths []string) string {
+	if len(paths) == 0 {
+		return ""
+	}
+	b, _ := json.Marshal(paths) // a []string always encodes
+	return string(b)
 }
 
 func (s *Store) GetReview(id int64) (*Review, error) {

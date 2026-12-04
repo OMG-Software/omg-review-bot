@@ -683,3 +683,52 @@ func TestSlotLimitFollowsSettings(t *testing.T) {
 		t.Error("a second job of the organization was admitted under the old share")
 	}
 }
+
+// With collate, a model whose account is paused is left out of the review, as
+// one that fails is: the others review, and the activity says who was left out.
+func TestCollateGoesAheadWithoutAPausedModel(t *testing.T) {
+	second := &fakeLLM{review: `{"summary":"Second view.","comments":[]}`}
+	secondSrv := httptest.NewServer(second.handler(t))
+	t.Cleanup(secondSrv.Close)
+	paused := modelAt("second", secondSrv.URL)
+	e := newReviewEnv(t, `{"summary":"First view.","comments":[]}`, func(cfg *settings.Settings) {
+		cfg.Review.ApprovalLevel, cfg.Review.RequestChangesLevel = settings.LevelOff, settings.LevelOff
+		cfg.Models = settings.Models{Strategy: settings.StrategyCollate, Configs: []settings.LLM{cfg.LLM, paused}}
+	})
+	e.b.pauses.limit(accountKey(paused), time.Now().Add(time.Hour), pausedModel{label: paused.Label()})
+	e.b.pollOnce(e.ctx)
+	drain(e.ctx, e.b)
+	if len(e.gh.reviews) != 1 || second.count() != 0 {
+		t.Fatalf("reviews = %d, paused model sent %d requests; want one review by the other model", len(e.gh.reviews), second.count())
+	}
+	if r := lastReview(t, e.st); r.Model != "test-model" {
+		t.Errorf("review recorded model %q", r.Model)
+	}
+	if n := activity(t, e.st, "info", "model second left out: its account is paused"); n != 1 {
+		t.Errorf("left-out lines = %d, want 1", n)
+	}
+}
+
+// A model that can't be made doesn't stop a paused one being left out and
+// said so: the client errors are reported apart from the pause.
+func TestCollateLeavesOutAPausedModelBesideABrokenOne(t *testing.T) {
+	second := &fakeLLM{review: `{"summary":"Second view.","comments":[]}`}
+	secondSrv := httptest.NewServer(second.handler(t))
+	t.Cleanup(secondSrv.Close)
+	paused := modelAt("second", secondSrv.URL)
+	broken := modelAt("broken", secondSrv.URL)
+	broken.BaseURL = "ftp://not-a-model-server" // llm.New refuses it
+	e := newReviewEnv(t, `{"summary":"First view.","comments":[]}`, func(cfg *settings.Settings) {
+		cfg.Review.ApprovalLevel, cfg.Review.RequestChangesLevel = settings.LevelOff, settings.LevelOff
+		cfg.Models = settings.Models{Strategy: settings.StrategyCollate, Configs: []settings.LLM{cfg.LLM, broken, paused}}
+	})
+	e.b.pauses.limit(accountKey(paused), time.Now().Add(time.Hour), pausedModel{label: paused.Label()})
+	uses, err := e.b.usableModels(e.cfg, nil, false)
+	if err != nil || len(uses) != 1 || uses[0].Label() != "test-model" {
+		labels := make([]string, len(uses))
+		for i, u := range uses {
+			labels[i] = u.Label()
+		}
+		t.Fatalf("usable = %v (%v), want only test-model", labels, err)
+	}
+}

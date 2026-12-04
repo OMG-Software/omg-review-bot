@@ -153,6 +153,16 @@ func (b *Bot) handleReview(ctx context.Context, j job) {
 		b.announceDailyLimit(ctx, st, pr, q)
 		return
 	}
+	if until, paused := b.reviewPaused(st, pr.AccountID); paused {
+		// Every model is on an account at its usage limit: no request is sent,
+		// and this isn't an attempt. It runs again once the pause ends.
+		b.deferForPause(pr, force, until)
+		_ = b.store.SavePR(pr)
+		b.prMu.Unlock()
+		b.closeQueued(qn, "The model's usage limit is reached. The review will run automatically once it lifts.")
+		b.kickDue()
+		return
+	}
 	pr.Status = "reviewing"
 	pr.LastError = ""
 	pr.HeldAt = 0 // any place the daily limit kept for it is taken now
@@ -161,7 +171,10 @@ func (b *Bot) handleReview(ctx context.Context, j job) {
 
 	b.setStep(ctx, pr, Progress{Phase: "Getting the diff ready"}, "Reviewing %s#%d", pr.Repo, pr.Number)
 	fetchedPull, err := b.reviewPR(ctx, st, pr, qn, force)
-	if err != nil && superseded(ctx) {
+	var partial *partialReview
+	if errors.As(err, &partial) {
+		// Posted, with files left out: scheduled below, not a failure.
+	} else if err != nil && superseded(ctx) {
 		err = errSuperseded // whatever the cancelled calls failed with
 	}
 	if qn != nil && !qn.claimed {
@@ -204,6 +217,37 @@ func (b *Bot) handleReview(ctx context.Context, j job) {
 		cur.ForceRetry = force && cur.Open
 		b.recompute(cur, st)
 		b.logf("info", cur.Repo, cur.Number, "review stopped: a newer commit (%s) was pushed", short(cur.HeadSHA))
+	case partial != nil:
+		// Posted, but not all of it reviewed. Not a failure, so no attempt is
+		// counted and the PR is not in error. ReviewedSHA stays where it is (it
+		// is cleared if it is this head, as for a review asked for by hand), so
+		// the head is still due: the next review covers what this one left out.
+		b.syncHead(cur, pr, fetchedPull)
+		if cur.ReviewedSHA == fetchedPull.Head.SHA {
+			cur.ReviewedSHA = ""
+		}
+		cur.Attempts, cur.LastError = 0, ""
+		// A review asked for by hand stays one until it has covered every
+		// file, even with automatic reviews off; its follow-up still covers
+		// only what it left out (see reviewPR).
+		cur.ForceRetry = force && cur.Open
+		b.recompute(cur, st)
+		// A part stopped by a usage limit: the follow-up waits for the pause.
+		due := time.Now().Add(partialRetryWait)
+		if until, ok := pauseUntil(partial.cause); ok && until.After(due) {
+			due = until.Add(time.Second)
+		}
+		// A push during the review set its own quiet period: the later wins.
+		if cur.Status == "pending" && due.Unix() > cur.NotBefore {
+			cur.NotBefore = due.Unix()
+		}
+		b.logf("warn", cur.Repo, cur.Number, "partial review posted, the follow-up is due in %s: %v", time.Until(due).Round(time.Second), partial)
+	case isPause(err):
+		// A usage limit, not a failure of this review: no attempt is counted,
+		// and the review is due again when the account's pause ends.
+		until, _ := pauseUntil(err)
+		cur.ForceRetry = force && cur.Open
+		b.deferForPause(cur, force, until)
 	case err != nil && !errors.Is(err, errAlreadyReviewed):
 		cur.LastError = err.Error()
 		if cur.AttemptSHA != cur.HeadSHA {
@@ -221,12 +265,7 @@ func (b *Bot) handleReview(ctx context.Context, j job) {
 		}
 	default:
 		head := fetchedPull.Head.SHA
-		if cur.HeadSHA != head && cur.HeadSHA == pr.HeadSHA &&
-			(cur.GHUpdatedAt == pr.GHUpdatedAt || newerOnGitHub(fetchedPull.UpdatedAt, cur.GHUpdatedAt)) {
-			// A poll or webhook may have updated PR metadata for the old head.
-			// Only replace that head if the worker has a newer snapshot.
-			cur.HeadSHA, cur.GHUpdatedAt = head, fetchedPull.UpdatedAt
-		}
+		b.syncHead(cur, pr, fetchedPull)
 		cur.ReviewedSHA = head
 		cur.Attempts = 0
 		cur.LastError = ""
@@ -237,6 +276,19 @@ func (b *Bot) handleReview(ctx context.Context, j job) {
 	// The run loop may be asleep until a deadline worked out before this
 	// one (a retry, say) existed.
 	b.kickDue()
+}
+
+// syncHead moves the stored PR cur to the head the review fetched, when the
+// fetch is newer than what a poll or webhook stored meanwhile (pr is the PR as
+// the review started).
+func (b *Bot) syncHead(cur, pr *store.PR, fetched *github.PullRequest) {
+	head := fetched.Head.SHA
+	if cur.HeadSHA != head && cur.HeadSHA == pr.HeadSHA &&
+		(cur.GHUpdatedAt == pr.GHUpdatedAt || newerOnGitHub(fetched.UpdatedAt, cur.GHUpdatedAt)) {
+		// A poll or webhook may have updated PR metadata for the old head.
+		// Only replace that head if the worker has a newer snapshot.
+		cur.HeadSHA, cur.GHUpdatedAt = head, fetched.UpdatedAt
+	}
 }
 
 // notReviewedReason says why a queued review didn't run, for its comment.
@@ -602,9 +654,13 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 	// It isn't pr.ReviewedSHA: that also moves on for a run with nothing to
 	// review, which posts nothing, so after review A, a push B with nothing
 	// reviewable and a push C, C is compared with A, not B.
+	//
+	// lastUnreviewed is what that review did not reach, if it was a partial
+	// one (see partialReview): this review covers those files too.
 	var lastPosted string
+	var lastUnreviewed []string
 	if rv, err := b.store.LatestPostedReview(pr.AccountID, pr.Repo, pr.Number); err == nil && rv != nil {
-		notice.rereview, lastPosted = true, rv.HeadSHA
+		notice.rereview, lastPosted, lastUnreviewed = true, rv.HeadSHA, rv.Unreviewed
 	}
 	var noticeID int64
 	if qn != nil {
@@ -615,16 +671,27 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 		// The job's context says whether a push stopped it. ctx, the model
 		// work's, may have reached its own deadline (see leaveReserve) before
 		// the push cancelled the job, and then its cause is the deadline's.
-		if err != nil && superseded(postCtx) {
+		var part *partialReview
+		if errors.As(err, &part) {
+			// Posted, with files left out: not a failure.
+		} else if err != nil && superseded(postCtx) {
 			err = errSuperseded // not what the cancelled calls failed with
 		}
 		switch {
 		case noticeID == 0:
+		case part != nil:
+			b.updateNotice(cl, pr, noticeID, notice.partialBody(rec.URL, part))
 		case err == nil && rec.Status == "nothing to review":
 			b.updateNotice(cl, pr, noticeID, notice.nothingBody())
 		case err == nil:
-			// So the notice doesn't go on saying a review is under way.
-			b.updateNotice(cl, pr, noticeID, notice.postedBody(rec.URL))
+			// So the notice doesn't go on saying a review is under way. A push
+			// that came while it ran didn't stop it (see supersede); say so.
+			// The PR as stored now names the commit that follows.
+			newHead := ""
+			if cur, _ := b.store.GetPR(pr.Repo, pr.Number); cur != nil && cur.AccountID == pr.AccountID && cur.HeadSHA != head {
+				newHead = cur.HeadSHA
+			}
+			b.updateNotice(cl, pr, noticeID, notice.postedBody(rec.URL, newHead))
 		case errors.Is(err, errSkip):
 			// Not returned once the notice is up today, but if it ever is,
 			// the notice shouldn't stay "under way" either.
@@ -637,6 +704,9 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 				newHead = cur.HeadSHA
 			}
 			b.updateNotice(cl, pr, noticeID, notice.supersededBody(newHead))
+		case isPause(err):
+			until, _ := pauseUntil(err)
+			b.updateNotice(cl, pr, noticeID, notice.pausedBody(until))
 		default:
 			// Same count handleReview uses to decide on a retry, from the PR
 			// as stored now: pr is from before the fetch, and a push since
@@ -650,10 +720,17 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 		rec.FinishedAt = time.Now().Unix()
 		rec.Raw = textutil.Truncate(raw.String(), 500_000)
 		switch {
+		case part != nil:
+			// rec is the posted review, its error and files set above.
 		case errors.Is(err, errSkip):
 			rec.Status = "skipped"
 		case errors.Is(err, errSuperseded):
 			rec.Status, rec.Error = "skipped", "Stopped: a newer commit was pushed."
+		case isPause(err):
+			// Not a failure: the review waits for the limit to lift and is
+			// tried again, so it isn't counted as an error.
+			until, _ := pauseUntil(err)
+			rec.Status, rec.Error = "skipped", pausedLine(until)
 		case err != nil:
 			rec.Status, rec.Error = "error", err.Error()
 		}
@@ -742,10 +819,29 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 	//
 	// It's worked out before the notice goes up, so the notice says what the
 	// review covers only if the comparison worked (see changedSince).
+	// A review of the commit a partial review left unfinished covers what it
+	// left out, though it was asked for by hand: the partial review's
+	// findings stand.
+	resuming := lastPosted == head && len(lastUnreviewed) > 0
 	var scope *reviewScope
-	if len(p.batches) > 0 && !force && lastPosted != "" && lastPosted != head {
-		if scope = b.changedSince(ctx, cl, pr, lastPosted, head); scope != nil {
-			notice.since = lastPosted
+	if len(p.batches) > 0 && (!force || resuming) && lastPosted != "" {
+		switch {
+		case lastPosted != head:
+			if scope = b.changedSince(ctx, cl, pr, lastPosted, head); scope != nil {
+				notice.since = lastPosted
+			}
+		case len(lastUnreviewed) > 0:
+			// The same commit, after a partial review: only what it left out.
+			scope = &reviewScope{since: head, files: map[string]*changedLines{}, resumes: true}
+		}
+		// What a partial review left out counts whole, whatever changed since.
+		if scope != nil {
+			for _, path := range lastUnreviewed {
+				if _, ok := p.files[path]; ok {
+					scope.files[path] = &changedLines{whole: true}
+					scope.carried++
+				}
+			}
 		}
 	}
 	if len(p.batches) > 0 {
@@ -810,6 +906,7 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 	// Each model reviews the whole diff; with several (collate), side by side.
 	passes := make([]reviewPass, len(lcs))
 	var wg sync.WaitGroup
+	b.planParts(pr, touchedParts(p, scope)*len(lcs))
 	for k, lc := range lcs {
 		wg.Add(1)
 		go func() {
@@ -822,6 +919,7 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 	var lists [][]finding
 	var summaries, answered []string
 	var failed error
+	var usable []reviewPass // failed after a part came back with something to say
 	for _, ps := range passes {
 		raw.WriteString(ps.raw)
 		rec.PromptTokens += ps.usage.PromptTokens
@@ -832,6 +930,9 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 			}
 			if failed == nil {
 				failed = ps.err
+			}
+			if ps.usable() {
+				usable = append(usable, ps)
 			}
 			continue
 		}
@@ -846,8 +947,33 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 	if superseded(postCtx) {
 		return nil, errSuperseded
 	}
+	// With no model's review whole, those that failed after a part came back
+	// are posted as a partial review: it has what they found, and says which
+	// files none of them reached. If between them they reached every file, it
+	// is a whole review.
+	var partial *partialReview
 	if len(answered) == 0 {
-		return nil, failed // every model failed
+		if len(usable) == 0 {
+			return nil, failed // every model failed
+		}
+		for _, ps := range usable {
+			answered = append(answered, ps.label)
+			lists = append(lists, ps.findings)
+			summaries = append(summaries, ps.summaries...)
+		}
+		if left := commonUnreviewed(usable); len(left) > 0 {
+			// What stopped the passes that are posted, not a model that
+			// finished nothing: it decides when the follow-up can run.
+			causes := make([]error, len(usable))
+			for i, ps := range usable {
+				causes[i] = ps.err
+			}
+			cause := causes[0]
+			if len(causes) > 1 {
+				cause = errors.Join(causes...)
+			}
+			partial = &partialReview{reason: failureReason(cause), cause: cause, unreviewed: left}
+		}
 	}
 	rec.Model = strings.Join(answered, " + ")
 
@@ -856,6 +982,9 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 		b.logf("warn", pr.Repo, pr.Number, "could not count the bot's reviews of this PR, so this one posts every finding: %v", err)
 	}
 	round, limit := commentLimit(st, posted, err)
+	if partial != nil {
+		partial.followUp = followUpLine(force, round, st.Review.MaxRounds)
+	}
 	inline, notes, held, dropped := prepareFindings(st, p, append(carried, collateFindings(p, lists)...), mine, limit)
 	var summary string
 	switch {
@@ -886,15 +1015,21 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 	}
 	blocking, requesting := open(st.Review.ApprovalLevel), open(st.Review.RequestChangesLevel)
 	event := reviewEvent(st, blocking, requesting)
+	if partial != nil && event == "APPROVE" {
+		event = "COMMENT" // files were not reviewed: never an approval
+	}
 	// The review is called what the notice that links to it calls it: a
 	// re-review once the bot has posted one. pr.ReviewedSHA can't say so: it's
 	// set for a PR first seen as a baseline, with no review posted, and equals
 	// the head when a review of the same commit is asked for by hand.
 	ri := reviewInfo{summary: summary, head: head, inline: inline, notes: notes, held: held, plan: p, dropped: dropped,
 		model: rec.Model, skill: sk.Name, rereview: notice.rereview, fixed: fixed,
-		round: round, maxRounds: st.Review.MaxRounds, maxComments: limit}
+		round: round, maxRounds: st.Review.MaxRounds, maxComments: limit, partial: partial}
 	if scope != nil {
-		ri.since = scope.since
+		if !scope.resumes {
+			ri.since = scope.since
+		}
+		ri.carried = scope.carried
 	}
 	post := func(ri reviewInfo, event string) (*github.Review, []github.DraftComment, error) {
 		ri.verdict = verdictLine(st, event, blocking, requesting)
@@ -955,11 +1090,19 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 	// so a first review skips listing the reviews just to find none.
 	b.dismissStanding(postCtx, st, cl, pr, login, standing{
 		withdrawApproval: st.Review.ApprovalOn() && blocking > 0, blocking: blocking,
-		liftRequest: requesting == 0 && event != "APPROVE" && pr.ReviewedSHA != "",
+		// A partial review hasn't looked at everything, so it doesn't lift a request.
+		liftRequest: requesting == 0 && event != "APPROVE" && pr.ReviewedSHA != "" && partial == nil,
 	}, nil)
 	rec.GHReviewID, rec.URL = rv.ID, rv.HTMLURL
 	rec.Summary, rec.Comments, rec.Notes, rec.Status = summary, len(drafts), len(ri.notes), "posted"
 	rec.Event = event
+	if partial != nil {
+		// Still "posted": it is a review on the PR, counted as a round, and the
+		// next review counts from it. Error says why it stopped, and Unreviewed
+		// is what the next review covers.
+		rec.Error = "Partial review: " + partial.reason + ": " + partial.cause.Error()
+		rec.Unreviewed = partial.unreviewed
+	}
 	for _, f := range append(append([]finding{}, ri.inline...), ri.notes...) {
 		if r := settings.SeverityRank(f.Severity); r > 0 {
 			rec.Sev[r-1]++
@@ -967,6 +1110,10 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 	}
 	b.logf("info", pr.Repo, pr.Number, "posted review of %s (%s): %d inline comments, %d notes, %d held for the next review, %d earlier findings resolved as fixed (%d parts, %d+%d tokens)",
 		short(head), strings.ToLower(event), len(drafts), len(ri.notes), len(held), fixed, len(p.batches), rec.PromptTokens, rec.CompletionTokens)
+	if partial != nil {
+		b.logf("warn", pr.Repo, pr.Number, "the review of %s is partial, %d file(s) not reviewed (%s): %v", short(head), len(partial.unreviewed), partial.reason, partial.cause)
+		return gp, partial
+	}
 	return gp, nil
 }
 
@@ -1018,7 +1165,18 @@ type reviewPass struct {
 	usage     llm.Response
 	raw       string
 	err       error
+	// When err is set after parts were reviewed: how many came back (their
+	// findings are in findings), whether any of them said anything, and the
+	// files of the parts that were not reviewed. A review of that is posted
+	// as a partial one (see partialReview).
+	finished   int
+	said       bool
+	unreviewed []string
 }
+
+// usable reports whether a failed pass still has a review worth posting: a
+// part came back with something to say.
+func (ps reviewPass) usable() bool { return ps.err != nil && ps.finished > 0 && ps.said }
 
 // reviewPass runs the plan's batches through lc. Each part is reviewed again
 // and again, told what's been found so far, until a pass finds nothing new
@@ -1094,6 +1252,8 @@ func (b *Bot) reviewPass(ctx context.Context, st settings.Settings, pr *store.PR
 			inPart[path] = true
 		}
 		summarized := false // a part's summary is the first a pass gives
+		counted := false    // the part is counted as done (see reviewRun.pastHalf)
+		whole := touchedParts(p, in.scope) == 1
 		for pass := 1; pass <= maxFindPasses; pass++ {
 			label := fmt.Sprintf("part %d/%d, pass %d", i+1, len(p.batches), pass)
 			if many {
@@ -1118,6 +1278,7 @@ func (b *Bot) reviewPass(ctx context.Context, st settings.Settings, pr *store.PR
 			if err != nil {
 				if pass == 1 {
 					ps.err = fmt.Errorf("model (part %d/%d): %w", i+1, len(p.batches), err)
+					ps.said, ps.unreviewed = said, unreviewedFrom(p, i, in.scope)
 					return ps
 				}
 				// What earlier passes found still stands.
@@ -1130,9 +1291,21 @@ func (b *Bot) reviewPass(ctx context.Context, st settings.Settings, pr *store.PR
 					ps.summaries, summarized = append(ps.summaries, s), true
 				}
 			}
+			if pass == 1 {
+				ps.finished++
+			}
+			if whole && !counted {
+				// The only part has no later one to count: its first pass is
+				// the review, and the rest look again.
+				counted = true
+				b.partDone(pr)
+			}
 			if fresh := take(out); fresh == 0 && pass >= minPasses(bt, in.scope) {
 				break
 			}
+		}
+		if !counted {
+			b.partDone(pr)
 		}
 	}
 	// Each part had its own review, by a model that saw only that part. What
@@ -1141,6 +1314,18 @@ func (b *Bot) reviewPass(ctx context.Context, st settings.Settings, pr *store.PR
 		b.integrationPass(ctx, st, pr, lc, many, p, in, all, &ps, &raw, take)
 	}
 	return ps
+}
+
+// touchedParts is how many of the plan's parts the review looks at: all, or
+// for a re-review those with code changed since the last one.
+func touchedParts(p plan, scope *reviewScope) int {
+	n := 0
+	for _, bt := range p.batches {
+		if scope.touches(bt) {
+			n++
+		}
+	}
+	return n
 }
 
 // secondLookChars is how much diff a part must hold to get the deep look: a

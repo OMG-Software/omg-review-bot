@@ -44,13 +44,20 @@ func (b *Bot) handleReplies(ctx context.Context, j job) {
 	}
 	ctx = withCallTag(ctx, callTag{kind: store.CallReply, accountID: pr.AccountID})
 	mc := &jobClient{b: b, st: st, pr: pr}
-	if st.Replies.Enabled && err == nil {
-		if err := b.replyThreads(ctx, st, mc, cl, pr, login); err != nil {
+	// While the models' usage limit holds, no reply is attempted: the threads
+	// and mentions are still unanswered, so a later job (the next sweep, push
+	// or poll) answers them. Nothing is logged for each job that waits. A
+	// request for a review needs no model, so it is acted on meanwhile; the
+	// review it queues waits for the pause like any other.
+	_, paused := b.modelsPaused(st)
+	answer := err == nil && !paused
+	if answer && st.Replies.Enabled {
+		if err := b.replyThreads(ctx, st, mc, cl, pr, login); err != nil && !isPause(err) {
 			b.logf("error", pr.Repo, pr.Number, "replying to review threads: %v", err)
 		}
 	}
-	if st.Replies.Mentions && err == nil {
-		if err := b.replyMentions(ctx, st, mc, cl, pr, login); err != nil {
+	if st.Replies.Mentions {
+		if err := b.replyMentions(ctx, st, mc, cl, pr, login, answer); err != nil && !isPause(err) {
 			b.logf("error", pr.Repo, pr.Number, "replying to mentions: %v", err)
 		}
 	}
@@ -357,10 +364,14 @@ func (b *Bot) threadReply(ctx context.Context, st settings.Settings, mc *jobClie
 		Reply    string `json:"reply"`
 		Resolved bool   `json:"resolved"`
 	}
-	if _, _, err := b.chatJSON(ctx, lc, st, threadSchema, "thread_reply", system, sb.String(), &out); err == nil {
+	_, _, jerr := b.chatJSON(ctx, lc, st, threadSchema, "thread_reply", system, sb.String(), &out)
+	if jerr == nil {
 		if r := strings.TrimSpace(out.Reply); r != "" {
 			return r, out.Resolved, nil
 		}
+	}
+	if isPause(jerr) {
+		return "", false, jerr // the account's usage limit: the reply waits
 	}
 	// The model couldn't produce the JSON: still answer, but don't resolve.
 	b.logf("warn", pr.Repo, pr.Number, "model gave no structured thread reply; answering in plain text")
@@ -373,8 +384,10 @@ func mentionRE(slug string) *regexp.Regexp {
 }
 
 // replyMentions answers PR conversation comments that @mention the bot, and
-// acts on the ones that ask it for a review ("@<app-name> review").
-func (b *Bot) replyMentions(ctx context.Context, st settings.Settings, mc *jobClient, cl *github.Client, pr *store.PR, login string) error {
+// acts on the ones that ask it for a review ("@<app-name> review"). Without
+// answer (the models are paused, say), and once a model call fails, it only
+// acts on review requests: the rest stay unanswered for a later job.
+func (b *Bot) replyMentions(ctx context.Context, st settings.Settings, mc *jobClient, cl *github.Client, pr *store.PR, login string, answer bool) error {
 	slug := b.botSlug()
 	if slug == "" {
 		return nil
@@ -384,6 +397,7 @@ func (b *Bot) replyMentions(ctx context.Context, st settings.Settings, mc *jobCl
 		return err
 	}
 	re, cmd := mentionRE(slug), reviewCommandRE(slug)
+	var modelErr error
 	for i, c := range ics {
 		if c.User.Login == login || isBotUser(c.User) || !re.MatchString(c.Body) || b.store.IsHandled(c.ID) {
 			continue
@@ -403,10 +417,14 @@ func (b *Bot) replyMentions(ctx context.Context, st settings.Settings, mc *jobCl
 			}
 			continue
 		}
+		if !answer || modelErr != nil {
+			continue
+		}
 		b.setCurrent(ctx, pr, "Answering @%s on %s#%d", c.User.Login, pr.Repo, pr.Number)
 		text, err := b.mentionReply(ctx, st, mc, cl, pr, ics[:i+1], login)
 		if err != nil {
-			return err
+			modelErr = err // the review requests after it are still acted on
+			continue
 		}
 		posted, err := cl.CreateIssueComment(ctx, pr.Repo, pr.Number, afterPrefix("@"+c.User.Login, sanitizeModelText(text)))
 		if err != nil {
@@ -415,7 +433,7 @@ func (b *Bot) replyMentions(ctx context.Context, st settings.Settings, mc *jobCl
 		_ = b.store.MarkHandled(c.ID, "mention", pr.Repo, pr.Number, posted.ID)
 		b.logf("info", pr.Repo, pr.Number, "answered mention from @%s", c.User.Login)
 	}
-	return nil
+	return modelErr
 }
 
 // mentionPaths lists the PR files a mention reply's skill references are
