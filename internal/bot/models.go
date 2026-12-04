@@ -447,6 +447,17 @@ func (b *Bot) usableModels(st settings.Settings, pr *store.PR, keepPaused bool) 
 		uses = live
 		if keepPaused {
 			uses = append(live, held...)
+		} else {
+			// Left out as a model that fails is (with collate, the review
+			// goes ahead with the others): said, so it isn't silent.
+			for _, u := range held {
+				at, _ := b.accountPausedUntil(u.cfg, u.set)
+				if pr != nil {
+					b.logf("info", pr.Repo, pr.Number, "model %s left out: its account is paused until %s", u.cfg.Label(), at.UTC().Format(pauseTimeFormat))
+				} else {
+					b.log.Info("model left out: its account is paused", "model", u.cfg.Label(), "until", at)
+				}
+			}
 		}
 	}
 	if skipped != nil {

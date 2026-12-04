@@ -142,7 +142,7 @@ You can add more models (up to 8) and choose how they're used:
 | One model | Every review and reply uses the selected model; the others are kept, ready to switch to. |
 | Failover | The first model in the list; if it fails or times out, the next one takes over. |
 | Round-robin | Each review or reply uses the next model in turn. |
-| Collate | Every model reviews each PR; their findings are merged, duplicates removed, keeping the more severe level. |
+| Collate | Every model reviews each PR; their findings are merged, duplicates removed, keeping the more severe level. A model that fails, or whose account is paused for its usage limit, is left out of that review, which goes ahead with the others: its footer names the models that answered, and the PR's activity says which was left out and why. |
 
 With several models, prompts are sized to fit the one with the smallest context.
 
