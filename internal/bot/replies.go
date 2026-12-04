@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -192,9 +193,10 @@ func (b *Bot) replyThreads(ctx context.Context, st settings.Settings, mc *jobCli
 		}
 		// A thread resolved for a reply that never posted is opened first;
 		// until it is, it isn't answered, so no reply sits in it resolved.
-		b.mu.Lock()
-		owed, isOwed := b.reopenOwed[rootID]
-		b.mu.Unlock()
+		owed, isOwed, err := b.store.Get(reopenOwedKey(rootID))
+		if err != nil {
+			return err // unreadable: answering now might leave a reply in a resolved thread
+		}
 		if isOwed && !b.reopenThread(ctx, cl, pr, root, owed) {
 			continue
 		}
@@ -265,21 +267,23 @@ func resolveNote(o resolveOutcome) string {
 
 // reopenThread opens again a thread resolved for a reply that then failed to
 // post, and reports whether it did. If it couldn't, the thread is owed a
-// reopen (reopenOwed), which comes before the thread is answered again, so a
-// later reply that disagrees isn't posted in a thread left resolved.
+// reopen, recorded in the store so a restart keeps it (reopenOwedKey). The
+// reopen comes before the thread is answered again, so a later reply that
+// disagrees isn't posted in a thread left resolved.
 // The reply may have failed because the job's context ended, so this request
 // gets its own short deadline rather than the job's.
 func (b *Bot) reopenThread(ctx context.Context, cl *github.Client, pr *store.PR, root *github.ReviewComment, threadID string) bool {
 	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
 	err := cl.UnresolveReviewThread(rctx, threadID)
-	b.mu.Lock()
+	key := reopenOwedKey(root.ID)
 	if err != nil {
-		b.reopenOwed[root.ID] = threadID
-	} else {
-		delete(b.reopenOwed, root.ID)
+		if serr := b.store.Set(key, threadID); serr != nil {
+			b.logf("warn", pr.Repo, pr.Number, "could not record that the thread on %s:%d is owed a reopen: %v", root.Path, root.AnyLine(), serr)
+		}
+	} else if derr := b.store.Delete(key); derr != nil {
+		b.logf("warn", pr.Repo, pr.Number, "could not clear the reopen owed to the thread on %s:%d: %v", root.Path, root.AnyLine(), derr)
 	}
-	b.mu.Unlock()
 	if err != nil {
 		b.logf("warn", pr.Repo, pr.Number, "the thread on %s:%d is resolved, but the reply saying why didn't post and it couldn't be opened again (tried again before the thread is next answered): %v",
 			root.Path, root.AnyLine(), err)
@@ -287,6 +291,13 @@ func (b *Bot) reopenThread(ctx context.Context, cl *github.Client, pr *store.PR,
 	}
 	b.logf("info", pr.Repo, pr.Number, "opened the thread on %s:%d again: the reply saying why it was resolved didn't post", root.Path, root.AnyLine())
 	return true
+}
+
+// reopenOwedKey is the store key that records a reopen owed to the thread
+// whose first comment is rootID, holding the thread's ID. Comment IDs are
+// unique across GitHub, so the key needs no repository.
+func reopenOwedKey(rootID int64) string {
+	return "thread:reopen-owed:" + strconv.FormatInt(rootID, 10)
 }
 
 // releaseReplies queues the reply check for thread replies that waited for a

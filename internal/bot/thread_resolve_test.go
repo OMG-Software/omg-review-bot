@@ -3,6 +3,8 @@ package bot
 import (
 	"context"
 	"fmt"
+	"io"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
@@ -278,7 +280,7 @@ func TestThreadStateIsReadWhenResolving(t *testing.T) {
 }
 
 // When the reply fails and opening the thread again fails too, the thread is
-// owed a reopen. It isn't answered until that reopen works, so a later reply
+// owed a reopen, which a restart keeps. It isn't answered until that reopen works, so a later reply
 // that disagrees never sits in a thread left resolved.
 func TestOwedReopenComesBeforeTheNextReply(t *testing.T) {
 	e := newReviewEnv(t, reviewOf(divFinding), noApproval)
@@ -308,6 +310,9 @@ func TestOwedReopenComesBeforeTheNextReply(t *testing.T) {
 		t.Fatal("the thread isn't resolved: the case under test didn't happen")
 	}
 
+	// The bot restarts: what it owes the thread is kept in the store.
+	e.b = New(e.st, t.TempDir(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+
 	// Replies post again, and the model no longer agrees, but the reopen
 	// still fails: the thread isn't answered.
 	e.gh.mu.Lock()
@@ -332,10 +337,7 @@ func TestOwedReopenComesBeforeTheNextReply(t *testing.T) {
 	if resolved, replies, _ := state(); resolved || replies != 1 {
 		t.Errorf("resolved %v, replies %d; want the thread opened and answered once", resolved, replies)
 	}
-	e.b.mu.Lock()
-	owed := len(e.b.reopenOwed)
-	e.b.mu.Unlock()
-	if owed != 0 {
-		t.Errorf("%d reopens still owed after the thread was opened", owed)
+	if _, owed, _ := e.st.Get(reopenOwedKey(findingID)); owed {
+		t.Error("the reopen is still owed after the thread was opened")
 	}
 }

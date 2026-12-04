@@ -173,12 +173,6 @@ type Bot struct {
 	// repliesWaiting holds the PRs (prKey) whose thread replies wait for the
 	// review of a new push (see replyThreads), so that review's end answers them.
 	repliesWaiting map[string]bool
-	// reopenOwed holds the threads (root comment ID -> thread ID) the bot
-	// resolved for a reply that then didn't post, and couldn't open again
-	// then. Each is opened before its thread is answered again (see
-	// replyThreads). It is kept in memory: a restart forgets it, and the log
-	// has said which thread was left resolved.
-	reopenOwed map[int64]string
 	// commandsTaken holds the review-request comments (by ID) whose review
 	// was queued but that couldn't be recorded as handled: a later scan
 	// records them instead of queuing the review again (see markCommand).
@@ -257,7 +251,6 @@ func New(st *store.Store, dataDir string, log *slog.Logger) *Bot {
 		after:           map[string]job{},
 		runs:            map[string]*reviewRun{},
 		repliesWaiting:  map[string]bool{},
-		reopenOwed:      map[int64]string{},
 		commandsTaken:   map[int64]bool{},
 		active:          map[string][]job{},
 		roundRobin:      map[int64]int{},
