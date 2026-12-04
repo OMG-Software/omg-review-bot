@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/OMG-Software/omg-review-bot/internal/github"
 	"github.com/OMG-Software/omg-review-bot/internal/llm"
@@ -106,36 +108,44 @@ func (b *Bot) replyThreads(ctx context.Context, st settings.Settings, mc *jobCli
 	waitForReview := reviewComing(st, pr)
 	waiting := 0
 
-	var threadStates map[int64]github.ReviewThread // fetched on first need
-	denied := false                                // GitHub refused to resolve a thread: the others aren't tried
-	resolveThread := func(root *github.ReviewComment) {
+	denied := false // GitHub refused to resolve a thread: the others aren't tried
+	// resolveThread resolves root's thread and says how that went, with the
+	// thread's ID. Thread states are read afresh each time, not once per job:
+	// someone may resolve or reopen a thread while the model writes a reply.
+	resolveThread := func(root *github.ReviewComment) (resolveOutcome, string) {
+		ts, err := cl.ReviewThreads(ctx, pr.Repo, pr.Number)
+		if err != nil {
+			b.logf("warn", pr.Repo, pr.Number, "could not read review thread states: %v", err)
+			return resolveFailed, ""
+		}
+		var t *github.ReviewThread
+		for i := range ts {
+			if ts[i].RootCommentID == root.ID {
+				t = &ts[i]
+				break
+			}
+		}
+		if t == nil {
+			b.logf("warn", pr.Repo, pr.Number, "could not resolve the thread on %s:%d: GitHub didn't list it", root.Path, root.AnyLine())
+			return resolveFailed, ""
+		}
+		if t.IsResolved {
+			return resolveAlready, t.ID // before the refusal: no request is needed
+		}
 		if denied {
-			return
-		}
-		if threadStates == nil {
-			threadStates = map[int64]github.ReviewThread{}
-			ts, err := cl.ReviewThreads(ctx, pr.Repo, pr.Number)
-			if err != nil {
-				b.logf("warn", pr.Repo, pr.Number, "could not read review thread states: %v", err)
-			}
-			for _, t := range ts {
-				threadStates[t.RootCommentID] = t
-			}
-		}
-		t, ok := threadStates[root.ID]
-		if !ok || t.IsResolved {
-			return
+			return resolveDenied, t.ID
 		}
 		if err := cl.ResolveReviewThread(ctx, t.ID); err != nil {
 			if errors.Is(err, github.ErrThreadAccess) {
 				denied = true
 				b.logResolveDenied(pr, root, err)
-				return
+				return resolveDenied, t.ID
 			}
 			b.logf("warn", pr.Repo, pr.Number, "could not resolve the thread on %s:%d: %v", root.Path, root.AnyLine(), err)
-			return
+			return resolveFailed, t.ID
 		}
 		b.logf("info", pr.Repo, pr.Number, "resolved the thread on %s:%d after discussion", root.Path, root.AnyLine())
+		return resolveDone, t.ID
 	}
 
 	for _, rootID := range roots {
@@ -181,22 +191,43 @@ func (b *Bot) replyThreads(ctx context.Context, st settings.Settings, mc *jobCli
 			waiting++
 			continue
 		}
+		// A thread resolved for a reply that never posted is opened first;
+		// until it is, it isn't answered, so no reply sits in it resolved.
+		owed, isOwed, err := b.store.Get(reopenOwedKey(rootID))
+		if err != nil {
+			return err // unreadable: answering now might leave a reply in a resolved thread
+		}
+		if isOwed && !b.reopenThread(ctx, cl, pr, root, owed) {
+			continue
+		}
 		b.setCurrent(ctx, pr, "Replying to @%s on %s#%d", last.User.Login, pr.Repo, pr.Number)
 		text, resolved, err := b.threadReply(ctx, st, mc, cl, pr, root, list, login, last)
 		if err != nil {
 			return err
 		}
-		posted, err := cl.ReplyToReviewComment(ctx, pr.Repo, pr.Number, rootID, sanitizeModelText(text))
+		body := sanitizeModelText(text)
+		outcome, threadID := resolveFailed, ""
+		if resolved {
+			// Resolve before replying, so the reply can say what happened
+			// rather than what the model hoped would: GitHub may refuse. The
+			// model is told not to mention resolving (threadSystemPrompt).
+			outcome, threadID = resolveThread(root)
+			body += "\n\n" + resolveNote(outcome)
+		}
+		posted, err := cl.ReplyToReviewComment(ctx, pr.Repo, pr.Number, rootID, body)
 		if err != nil {
+			// The messages stay unhandled, so the next check answers them,
+			// and maybe differently. A thread resolved just now is opened
+			// again, so it isn't left closed with no reply saying why.
+			if outcome == resolveDone {
+				b.reopenThread(ctx, cl, pr, root, threadID)
+			}
 			return err
 		}
 		for _, c := range pending {
 			_ = b.store.MarkHandled(c.ID, "thread", pr.Repo, pr.Number, posted.ID)
 		}
 		b.logf("info", pr.Repo, pr.Number, "replied to @%s on %s:%d", last.User.Login, root.Path, root.AnyLine())
-		if resolved {
-			resolveThread(root) // only after the reply, so the thread says why
-		}
 	}
 	if waiting > 0 {
 		b.mu.Lock()
@@ -205,6 +236,68 @@ func (b *Bot) replyThreads(ctx context.Context, st settings.Settings, mc *jobCli
 		b.logf("info", pr.Repo, pr.Number, "%d thread repl(ies) wait for the review of %s, whose fix check may resolve them", waiting, short(pr.HeadSHA))
 	}
 	return nil
+}
+
+// resolveOutcome is what came of resolving a thread after discussion.
+type resolveOutcome int
+
+const (
+	resolveDone    resolveOutcome = iota // resolved now
+	resolveAlready                       // already resolved, by someone or an earlier try
+	resolveDenied                        // the App's installation isn't allowed to resolve threads
+	resolveFailed                        // any other failure
+)
+
+// resolveNote is the reply's closing line for a thread the model agreed is
+// settled. It comes from what GitHub did, not from the model, so a reply
+// never says the thread is resolved while it stays open.
+func resolveNote(o resolveOutcome) string {
+	switch o {
+	case resolveDone:
+		return "Marking this thread resolved."
+	case resolveAlready:
+		return "This thread is already resolved."
+	case resolveDenied:
+		return "I can't resolve this thread: GitHub doesn't let this App resolve review threads in this repository " +
+			"(its installation needs **Contents: Read and write**). Please resolve it yourself."
+	default:
+		return "I couldn't resolve this thread just now; please resolve it yourself."
+	}
+}
+
+// reopenThread opens again a thread resolved for a reply that then failed to
+// post, and reports whether it did. If it couldn't, the thread is owed a
+// reopen, recorded in the store so a restart keeps it (reopenOwedKey). The
+// reopen comes before the thread is answered again, so a later reply that
+// disagrees isn't posted in a thread left resolved.
+// The reply may have failed because the job's context ended, so this request
+// gets its own short deadline rather than the job's.
+func (b *Bot) reopenThread(ctx context.Context, cl *github.Client, pr *store.PR, root *github.ReviewComment, threadID string) bool {
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	err := cl.UnresolveReviewThread(rctx, threadID)
+	key := reopenOwedKey(root.ID)
+	if err != nil {
+		if serr := b.store.Set(key, threadID); serr != nil {
+			b.logf("warn", pr.Repo, pr.Number, "could not record that the thread on %s:%d is owed a reopen: %v", root.Path, root.AnyLine(), serr)
+		}
+	} else if derr := b.store.Delete(key); derr != nil {
+		b.logf("warn", pr.Repo, pr.Number, "could not clear the reopen owed to the thread on %s:%d: %v", root.Path, root.AnyLine(), derr)
+	}
+	if err != nil {
+		b.logf("warn", pr.Repo, pr.Number, "the thread on %s:%d is resolved, but the reply saying why didn't post and it couldn't be opened again (tried again before the thread is next answered): %v",
+			root.Path, root.AnyLine(), err)
+		return false
+	}
+	b.logf("info", pr.Repo, pr.Number, "opened the thread on %s:%d again: the reply saying why it was resolved didn't post", root.Path, root.AnyLine())
+	return true
+}
+
+// reopenOwedKey is the store key that records a reopen owed to the thread
+// whose first comment is rootID, holding the thread's ID. Comment IDs are
+// unique across GitHub, so the key needs no repository.
+func reopenOwedKey(rootID int64) string {
+	return "thread:reopen-owed:" + strconv.FormatInt(rootID, 10)
 }
 
 // releaseReplies queues the reply check for thread replies that waited for a

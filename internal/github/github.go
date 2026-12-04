@@ -783,13 +783,25 @@ func (c *Client) ReviewThreads(ctx context.Context, fullName string, number int)
 
 // ErrThreadAccess means GitHub refused to resolve a review thread because the
 // App's installation isn't allowed to ("Resource not accessible by
-// integration"). Asking again for another thread gets the same answer, until
-// someone changes the installation's permissions.
+// integration"). GitHub asks for the Contents: Read and write permission to
+// resolve a thread; Pull requests: Read and write isn't enough. Asking again
+// for another thread gets the same answer, until someone changes the
+// installation's permissions.
 var ErrThreadAccess = errors.New("the GitHub App isn't allowed to resolve review threads here")
 
 // ResolveReviewThread marks an inline review thread as resolved.
 func (c *Client) ResolveReviewThread(ctx context.Context, threadID string) error {
 	err := c.graphql(ctx, `mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{isResolved}}}`,
+		map[string]any{"id": threadID}, nil)
+	if err != nil && strings.Contains(err.Error(), "Resource not accessible by integration") {
+		return fmt.Errorf("%w (%v)", ErrThreadAccess, err)
+	}
+	return err
+}
+
+// UnresolveReviewThread marks a resolved inline review thread as open again.
+func (c *Client) UnresolveReviewThread(ctx context.Context, threadID string) error {
+	err := c.graphql(ctx, `mutation($id:ID!){unresolveReviewThread(input:{threadId:$id}){thread{isResolved}}}`,
 		map[string]any{"id": threadID}, nil)
 	if err != nil && strings.Contains(err.Error(), "Resource not accessible by integration") {
 		return fmt.Errorf("%w (%v)", ErrThreadAccess, err)
