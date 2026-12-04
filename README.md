@@ -636,8 +636,24 @@ event checks it for replies, so polling only catches anything missed.
    approval, and the next review requests changes again. A reply in the PR triggers the
    check within a poll; a thread resolved by hand with no new comment isn't visible in the PR list,
    so it's picked up by the 15-minute re-check instead.
-8. A failed review is retried twice, after 2 and 8 minutes. After that the PR shows `error`
-   until the next push or **Review now**. Clicking **Review now** while an automatic review of the
+8. A review that fails with nothing to show is retried twice, after 2 and 8 minutes. After that
+   the PR shows `error` until the next push or **Review now**. A review that fails after at
+   least one part finished is not thrown away. The job's time can run out, the model can
+   refuse a request (a rate limit, say), or its reply can be invalid. The bot then posts a
+   **partial review**: the findings of the parts that finished, never an approval (it is a
+   comment, or a change request if the findings call for one). Its body says it is partial,
+   why it stopped, and lists the files it did not review, and the notice comment says the
+   same. A part that finished its first pass counts as finished, as it does when a later pass
+   of that part fails. A failure in the cross-part pass doesn't make a review partial, because
+   no file is left out. A push that stops a review still posts nothing. A partial review is
+   not a failed attempt and doesn't put the PR in `error`: the PR stays `pending`, and
+   a follow-up review starts after 5 minutes. The follow-up covers the files the partial
+   review did not reach, whole, on the same commit or on a later one (on a later one it also
+   covers the code changed since the partial review). Its findings are checked against the
+   comments the bot already posted, so the partial review's findings aren't posted again. If
+   the follow-up is partial too, the next one covers what is still left. A partial review
+   counts as a round, so *Most reviews per PR* and the daily limit bound the follow-ups. On
+   the review's page it shows as `posted`, with the reason in its error text. Clicking **Review now** while an automatic review of the
    PR is already queued turns that queued review into the manual one, so the request isn't lost,
    and a manual review that has to wait (for example, when its org's settings can't be read) keeps
    its place even if the queue is full when it's retried. A PR never has two reviews running: a
@@ -662,7 +678,7 @@ event checks it for replies, so polling only catches anything missed.
    reviewed either, and the comment isn't repeated. Raising the limit gets the latest push reviewed
    as soon as the new limit is saved. **Review now** goes past the limit, and that review counts
    as a round too. Failed reviews, reviews with nothing to review and approvals between pushes
-   don't count.
+   don't count; a partial review does.
 9. Each org also has a **daily review limit**: at most that many posted reviews in any 24 hours
    (100 by default). A review counts from when it started, and reviews under way count too, so
    no two workers can take the last place. A review past the limit isn't run: the PR shows
