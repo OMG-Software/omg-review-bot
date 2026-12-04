@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -32,6 +33,19 @@ func TestOutputLimit(t *testing.T) {
 		if got != tt.want || ok != (tt.want > 0) {
 			t.Errorf("%s: OutputLimit = %d, %v; want %d", tt.name, got, ok, tt.want)
 		}
+	}
+}
+
+// The maximum is read from the whole refusal, though the error's message keeps
+// only its start.
+func TestOutputLimitPastTheMessageLimit(t *testing.T) {
+	body := `{"error":"` + strings.Repeat("diagnostic ", 80) + `max_tokens must be less than or equal to 4096"}`
+	err := newHTTPError("POST", "https://x/v1/chat/completions", http.StatusBadRequest, body, nil)
+	if strings.Contains(err.Error(), "4096") {
+		t.Fatalf("the test needs the maximum past the message's limit: %v", err)
+	}
+	if got, ok := OutputLimit(fmt.Errorf("model: %w", err)); !ok || got != 4096 {
+		t.Errorf("OutputLimit = %d, %v; want 4096", got, ok)
 	}
 }
 

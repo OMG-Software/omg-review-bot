@@ -86,15 +86,24 @@ func TestOutputCapRefusalIsRetriedOnceAndRemembered(t *testing.T) {
 		t.Errorf("warnings = %q, want one for beam", warns)
 	}
 	// Another client of the same configuration keeps the clamp, and says nothing.
-	o2 := &ollamaCap{max: 131072}
-	srv2 := httptest.NewServer(o2.handler(t))
-	t.Cleanup(srv2.Close)
-	u2 := clampUse(t, srv2, &clamps, &warns, 131073)
-	if _, err := u2.Chat(context.Background(), llm.Request{}); err != nil {
+	again := clampUse(t, srv, &clamps, &warns, 131073)
+	if _, err := again.Chat(context.Background(), llm.Request{}); err != nil {
 		t.Fatal(err)
 	}
-	if got := o2.caps(); got != "[131072]" || len(warns) != 1 {
-		t.Errorf("later client sent %s with %d warnings, want [131072] and 1", got, len(warns))
+	if got := o.caps(); got != "[131073 131072 131072 131072]" || len(warns) != 1 {
+		t.Errorf("a later client sent %s with %d warnings, want the clamp at once and 1", got, len(warns))
+	}
+	// The configuration pointed at another server starts without it: that
+	// server's maximum may be higher.
+	o2 := &ollamaCap{max: 200000}
+	srv2 := httptest.NewServer(o2.handler(t))
+	t.Cleanup(srv2.Close)
+	moved := clampUse(t, srv2, &clamps, &warns, 131073)
+	if _, err := moved.Chat(context.Background(), llm.Request{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := o2.caps(); got != "[131073]" {
+		t.Errorf("on another server it sent %s, want the configured [131073]", got)
 	}
 }
 
@@ -123,5 +132,27 @@ func TestOutputCapNeedsNoRetryWhenLowEnough(t *testing.T) {
 	}
 	if got := o.caps(); got != "[4096]" || len(warns) != 0 {
 		t.Errorf("caps sent %s, warnings %q; want [4096] and none", got, warns)
+	}
+}
+
+// Test model goes as reviews do: a refused cap is retried at the model's
+// maximum, and the result says the setting is too high.
+func TestTestModelLowersARefusedCap(t *testing.T) {
+	o := &ollamaCap{max: 131072}
+	srv := httptest.NewServer(o.handler(t))
+	t.Cleanup(srv.Close)
+	e := newReviewEnv(t, `{"summary":"Looks fine.","comments":[]}`, noApproval)
+	cfg := clampUse(t, srv, nil, new([]string), 131073).cfg
+	for i := 0; i < 2; i++ {
+		msg, err := e.b.TestModel(context.Background(), cfg, 0)
+		if err != nil {
+			t.Fatalf("test %d: %v", i+1, err)
+		}
+		if !strings.Contains(msg, "above the model's maximum (131072)") {
+			t.Errorf("test %d said %q, want the setting called too high", i+1, msg)
+		}
+	}
+	if got := o.caps(); got != "[131073 131072 131072]" {
+		t.Errorf("caps sent = %s, want one refusal, then the maximum", got)
 	}
 }

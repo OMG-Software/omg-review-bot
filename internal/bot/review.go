@@ -227,13 +227,18 @@ func (b *Bot) handleReview(ctx context.Context, j job) {
 			cur.ReviewedSHA = ""
 		}
 		cur.Attempts, cur.LastError = 0, ""
+		// A review asked for by hand stays one until it has covered every
+		// file, even with automatic reviews off; its follow-up still covers
+		// only what it left out (see reviewPR).
+		cur.ForceRetry = force && cur.Open
 		b.recompute(cur, st)
 		// A part stopped by a usage limit: the follow-up waits for the pause.
 		due := time.Now().Add(partialRetryWait)
 		if until, ok := pauseUntil(partial.cause); ok && until.After(due) {
 			due = until.Add(time.Second)
 		}
-		if cur.Status == "pending" {
+		// A push during the review set its own quiet period: the later wins.
+		if cur.Status == "pending" && due.Unix() > cur.NotBefore {
 			cur.NotBefore = due.Unix()
 		}
 		b.logf("warn", cur.Repo, cur.Number, "partial review posted, the follow-up is due in %s: %v", time.Until(due).Round(time.Second), partial)
@@ -814,8 +819,12 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 	//
 	// It's worked out before the notice goes up, so the notice says what the
 	// review covers only if the comparison worked (see changedSince).
+	// A review of the commit a partial review left unfinished covers what it
+	// left out, though it was asked for by hand: the partial review's
+	// findings stand.
+	resuming := lastPosted == head && len(lastUnreviewed) > 0
 	var scope *reviewScope
-	if len(p.batches) > 0 && !force && lastPosted != "" {
+	if len(p.batches) > 0 && (!force || resuming) && lastPosted != "" {
 		switch {
 		case lastPosted != head:
 			if scope = b.changedSince(ctx, cl, pr, lastPosted, head); scope != nil {
@@ -953,7 +962,17 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 			summaries = append(summaries, ps.summaries...)
 		}
 		if left := commonUnreviewed(usable); len(left) > 0 {
-			partial = &partialReview{reason: failureReason(failed), cause: failed, unreviewed: left}
+			// What stopped the passes that are posted, not a model that
+			// finished nothing: it decides when the follow-up can run.
+			causes := make([]error, len(usable))
+			for i, ps := range usable {
+				causes[i] = ps.err
+			}
+			cause := causes[0]
+			if len(causes) > 1 {
+				cause = errors.Join(causes...)
+			}
+			partial = &partialReview{reason: failureReason(cause), cause: cause, unreviewed: left}
 		}
 	}
 	rec.Model = strings.Join(answered, " + ")
@@ -963,6 +982,9 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 		b.logf("warn", pr.Repo, pr.Number, "could not count the bot's reviews of this PR, so this one posts every finding: %v", err)
 	}
 	round, limit := commentLimit(st, posted, err)
+	if partial != nil {
+		partial.followUp = followUpLine(force, round, st.Review.MaxRounds)
+	}
 	inline, notes, held, dropped := prepareFindings(st, p, append(carried, collateFindings(p, lists)...), mine, limit)
 	var summary string
 	switch {

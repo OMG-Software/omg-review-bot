@@ -244,20 +244,22 @@ func anthropicError(err error) error {
 	if !errors.As(err, &ae) {
 		return err
 	}
-	he := &httpError{status: ae.StatusCode, body: strings.TrimSpace(ae.Message)}
-	if ae.Request != nil {
-		he.method, he.url = ae.Request.Method, ae.Request.URL.String()
-	}
-	if ae.Response != nil {
-		he.reset = resetFrom(ae.Response.Header, time.Now())
-	}
+	body := strings.TrimSpace(ae.Message)
 	if t := string(ae.Type()); t != "" {
-		he.body = strings.TrimSpace(t + ": " + he.body)
+		body = strings.TrimSpace(t + ": " + body)
 	}
 	if ae.RequestID != "" {
-		he.body += " (request " + ae.RequestID + ")"
+		body += " (request " + ae.RequestID + ")"
 	}
-	he.body = textutil.Truncate(he.body, 500)
+	var method, u string
+	if ae.Request != nil {
+		method, u = ae.Request.Method, ae.Request.URL.String()
+	}
+	var h http.Header
+	if ae.Response != nil {
+		h = ae.Response.Header
+	}
+	he := newHTTPError(method, u, ae.StatusCode, body, h)
 	return he
 }
 

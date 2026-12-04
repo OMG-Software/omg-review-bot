@@ -29,8 +29,16 @@ func OutputLimit(err error) (int, bool) {
 	if !errors.As(err, &he) || he.status != http.StatusBadRequest {
 		return 0, false
 	}
+	if he.outputMax > 0 {
+		return he.outputMax, true
+	}
+	return outputLimitIn(he.body)
+}
+
+// outputLimitIn finds the model's maximum in a refusal's body.
+func outputLimitIn(body string) (int, bool) {
 	for _, re := range outputLimitPatterns {
-		if m := re.FindStringSubmatch(he.body); m != nil {
+		if m := re.FindStringSubmatch(body); m != nil {
 			if n, err := strconv.Atoi(m[1]); err == nil && n > 0 {
 				return n, true
 			}

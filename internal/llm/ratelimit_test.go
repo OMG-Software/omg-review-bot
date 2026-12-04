@@ -5,7 +5,6 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -45,7 +44,7 @@ func TestRateLimitClassifiedForEveryClient(t *testing.T) {
 			func(got time.Time) bool { return near(got, time.Now().Add(2*time.Minute)) }, "Rate limit reached"},
 		{"ollama, http date", "ollama-cloud", map[string]string{"Retry-After": reset.UTC().Format(http.TimeFormat)}, ollamaMsg,
 			func(got time.Time) bool { return got.Equal(reset) }, "session usage limit"},
-		{"anthropic, reset header", "anthropic", map[string]string{"x-ratelimit-reset-requests": strconv.FormatInt(reset.Unix(), 10)}, claudeMsg,
+		{"anthropic, reset header", "anthropic", map[string]string{"anthropic-ratelimit-requests-reset": reset.UTC().Format(time.RFC3339), "anthropic-ratelimit-requests-remaining": "0"}, claudeMsg,
 			func(got time.Time) bool { return got.Equal(reset) }, "rate_limit_error"},
 		{"chatgpt plan, no reset given", "chatgpt", nil, planMsg,
 			func(got time.Time) bool { return got.IsZero() }, "usage limit for this app is used up"},
@@ -122,6 +121,16 @@ func TestResetFrom(t *testing.T) {
 		{"reset seconds", http.Header{"X-Ratelimit-Reset-Tokens": {"45"}}, now.Add(45 * time.Second)},
 		{"reset duration", http.Header{"X-Ratelimit-Reset-Requests": {"6m0s"}}, now.Add(6 * time.Minute)},
 		{"retry-after wins", http.Header{"Retry-After": {"10"}, "X-Ratelimit-Reset": {"1796119200"}}, now.Add(10 * time.Second)},
+		{"anthropic reset", http.Header{"Anthropic-Ratelimit-Tokens-Reset": {"2026-12-01T10:05:00Z"}}, now.Add(5 * time.Minute)},
+		{"the spent limit's reset", http.Header{
+			"X-Ratelimit-Reset-Requests": {"1s"}, "X-Ratelimit-Remaining-Requests": {"40"},
+			"X-Ratelimit-Reset-Tokens": {"6m0s"}, "X-Ratelimit-Remaining-Tokens": {"0"},
+		}, now.Add(6 * time.Minute)},
+		{"the spent limit's reset, though sooner", http.Header{
+			"Anthropic-Ratelimit-Requests-Reset": {"2026-12-01T10:00:30Z"}, "Anthropic-Ratelimit-Requests-Remaining": {"0"},
+			"Anthropic-Ratelimit-Tokens-Reset": {"2026-12-01T10:05:00Z"}, "Anthropic-Ratelimit-Tokens-Remaining": {"9000"},
+		}, now.Add(30 * time.Second)},
+		{"none spent: the latest", http.Header{"X-Ratelimit-Reset-Requests": {"1s"}, "X-Ratelimit-Reset-Tokens": {"6m0s"}}, now.Add(6 * time.Minute)},
 	}
 	for _, c := range cases {
 		if got := resetFrom(c.h, now); !got.Equal(c.want) {

@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -30,7 +31,16 @@ const (
 	// pauseLongest caps a pause the provider asks for. After it the account is
 	// tried again, which costs one request.
 	pauseLongest = 24 * time.Hour
+	// pauseShortest is the least pause, for a reset the provider gives that
+	// is now or past (Retry-After: 0, or a clock a little behind the
+	// server's): the limit is about to lift, but requests aren't sent again
+	// at once, which a server that keeps saying 0 would turn into a loop.
+	pauseShortest = 30 * time.Second
 )
+
+// pauseTimeFormat shows when a pause ends, to the second: a pause can be
+// shorter than a minute.
+const pauseTimeFormat = "2006-01-02 15:04:05 UTC"
 
 // accountKey names a provider account without holding its credential: the
 // provider, the server's address and a digest of the key (or, for a ChatGPT
@@ -41,7 +51,20 @@ func accountKey(cfg settings.LLM) string {
 		cred = "signin:" + cfg.Account
 	}
 	sum := sha256.Sum256([]byte(cred))
-	return strings.ToLower(cfg.Provider) + "|" + strings.ToLower(strings.TrimRight(cfg.BaseURL, "/")) + "|" + hex.EncodeToString(sum[:8])
+	return strings.ToLower(cfg.Provider) + "|" + normBaseURL(cfg.BaseURL) + "|" + hex.EncodeToString(sum[:8])
+}
+
+// normBaseURL is a server address as a key: its scheme and host in lower case,
+// with no trailing slash. The path keeps its case, as two paths that differ
+// only in case can be different endpoints.
+func normBaseURL(s string) string {
+	s = strings.TrimRight(strings.TrimSpace(s), "/")
+	u, err := url.Parse(s)
+	if err != nil || u.Host == "" {
+		return s
+	}
+	u.Scheme, u.Host = strings.ToLower(u.Scheme), strings.ToLower(u.Host)
+	return u.String()
 }
 
 // pauseSet holds the paused accounts. It is safe for concurrent use.
@@ -57,6 +80,14 @@ type pauseSet struct {
 type pause struct {
 	until  time.Time // zero: not paused
 	streak int
+	who    pausedModel // the model whose request was refused, for the log
+}
+
+// pausedModel is the model a pause began with: the end of the pause is
+// logged against it, whichever set of models it belongs to.
+type pausedModel struct {
+	label, provider string
+	set             int64
 }
 
 func newPauseSet() *pauseSet { return &pauseSet{now: time.Now, m: map[string]*pause{}} }
@@ -81,7 +112,7 @@ func (p *pauseSet) until(key string) (until time.Time, paused, resumed bool) {
 // provider says the limit lifts (zero if it doesn't). fresh is false when
 // the account was paused already (several calls in flight fail together), in
 // which case the pause stands and the streak doesn't grow.
-func (p *pauseSet) limit(key string, reset time.Time) (until time.Time, fresh bool) {
+func (p *pauseSet) limit(key string, reset time.Time, who pausedModel) (until time.Time, fresh bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := p.now()
@@ -99,14 +130,17 @@ func (p *pauseSet) limit(key string, reset time.Time) (until time.Time, fresh bo
 		wait *= 2
 	}
 	wait = min(wait, pauseMax)
-	if reset.After(now) {
-		wait = min(reset.Sub(now), pauseLongest)
+	if !reset.IsZero() {
+		wait = min(max(reset.Sub(now), pauseShortest), pauseLongest)
 	}
-	s.until = now.Add(wait)
+	s.until, s.who = now.Add(wait), who
 	return s.until, true
 }
 
-// ok records that a request on key worked, which ends its streak.
+// ok records that a request on key worked, which ends its streak. A success
+// while the account is paused changes nothing: no request starts during a
+// pause, so it was sent before the quota error that began it, and says
+// nothing about the limit since.
 func (p *pauseSet) ok(key string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -115,15 +149,16 @@ func (p *pauseSet) ok(key string) {
 	}
 }
 
-// expired returns the keys whose pause has ended since they were last looked at.
-func (p *pauseSet) expired() []string {
+// expired returns the models whose account's pause has ended since it was
+// last looked at, one per account.
+func (p *pauseSet) expired() []pausedModel {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	var out []string
-	for k, s := range p.m {
+	var out []pausedModel
+	for _, s := range p.m {
 		if !s.until.IsZero() && !p.now().Before(s.until) {
 			s.until = time.Time{}
-			out = append(out, k)
+			out = append(out, s.who)
 		}
 	}
 	return out
@@ -139,7 +174,7 @@ type pauseError struct {
 }
 
 func (e *pauseError) Error() string {
-	msg := fmt.Sprintf("%s: usage limit reached; account paused until %s", e.label, e.until.UTC().Format("2006-01-02 15:04 UTC"))
+	msg := fmt.Sprintf("%s: usage limit reached; account paused until %s", e.label, e.until.UTC().Format(pauseTimeFormat))
 	if e.cause != nil {
 		msg += ": " + e.cause.Error()
 	}
@@ -189,30 +224,22 @@ func isPause(err error) bool {
 func (b *Bot) accountPausedUntil(cfg settings.LLM, set int64) (time.Time, bool) {
 	until, paused, resumed := b.pauses.until(accountKey(cfg))
 	if resumed {
-		b.logResumed(cfg, set)
+		b.logResumed(pausedModel{label: cfg.Label(), provider: cfg.Provider, set: set})
 	}
 	return until, paused
 }
 
-func (b *Bot) logResumed(cfg settings.LLM, set int64) {
-	msg := fmt.Sprintf("model %s (%s) resumed: its account's usage limit pause has ended", cfg.Label(), cfg.Provider)
-	b.store.LogAs(set, "info", "", 0, msg)
+func (b *Bot) logResumed(m pausedModel) {
+	msg := fmt.Sprintf("model %s (%s) resumed: its account's usage limit pause has ended", m.label, m.provider)
+	b.store.LogAs(m.set, "info", "", 0, msg)
 	b.log.Info(msg)
 }
 
-// expirePauses logs the pauses that have ended, though nothing asked about them.
-func (b *Bot) expirePauses(st settings.Settings) {
-	ended := b.pauses.expired()
-	if len(ended) == 0 {
-		return
-	}
-	for _, c := range st.Models.Configs {
-		for _, k := range ended {
-			if accountKey(c) == k {
-				b.logResumed(c, 0)
-				return // one line per account is enough; models on it share it
-			}
-		}
+// expirePauses logs each pause that has ended though nothing asked about it,
+// once per account, against the model it began with.
+func (b *Bot) expirePauses() {
+	for _, m := range b.pauses.expired() {
+		b.logResumed(m)
 	}
 }
 
@@ -228,10 +255,10 @@ func (b *Bot) noteResult(u modelUse, err error) error {
 	if !limited {
 		return err
 	}
-	until, fresh := b.pauses.limit(key, reset)
+	until, fresh := b.pauses.limit(key, reset, pausedModel{label: u.cfg.Label(), provider: u.cfg.Provider, set: u.set})
 	if fresh {
 		line := fmt.Sprintf("model %s (%s) hit its usage limit; its account is paused until %s, with no requests sent on it meanwhile: %s",
-			u.cfg.Label(), u.cfg.Provider, until.UTC().Format("2006-01-02 15:04 UTC"), textutil.Truncate(msg, 200))
+			u.cfg.Label(), u.cfg.Provider, until.UTC().Format(pauseTimeFormat), textutil.Truncate(msg, 200))
 		b.store.LogAs(u.set, "warn", "", 0, line)
 		b.log.Warn(line)
 	}
@@ -275,7 +302,7 @@ func (b *Bot) PausedModels(set int64, cfgs []settings.LLM) []Pause {
 
 // pausedLine says why a review waits, for its PR's last error.
 func pausedLine(until time.Time) string {
-	return "Waiting for the model's usage limit to lift (until " + until.UTC().Format("2006-01-02 15:04 UTC") + "); this isn't counted as a failed attempt."
+	return "Waiting for the model's usage limit to lift (until " + until.UTC().Format(pauseTimeFormat) + "); this isn't counted as a failed attempt."
 }
 
 // deferForPause puts pr back to wait for until, without counting an attempt.

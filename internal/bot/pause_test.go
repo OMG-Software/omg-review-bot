@@ -3,7 +3,10 @@ package bot
 import (
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -67,7 +70,7 @@ func TestPauseBackoff(t *testing.T) {
 	// No reset time: 15 minutes, doubling each time the limit is hit again
 	// once a pause ends, up to 2 hours.
 	for i, want := range []time.Duration{15 * time.Minute, 30 * time.Minute, time.Hour, 2 * time.Hour, 2 * time.Hour} {
-		until, fresh := p.limit(key, time.Time{})
+		until, fresh := p.limit(key, time.Time{}, pausedModel{})
 		if !fresh || until.Sub(clk.now()) != want {
 			t.Fatalf("limit %d: paused for %v (fresh %v), want %v", i+1, until.Sub(clk.now()), fresh, want)
 		}
@@ -89,34 +92,71 @@ func TestPauseBackoff(t *testing.T) {
 
 	// A success starts the backoff over.
 	p.ok(key)
-	if until, _ := p.limit(key, time.Time{}); until.Sub(clk.now()) != 15*time.Minute {
+	if until, _ := p.limit(key, time.Time{}, pausedModel{}); until.Sub(clk.now()) != 15*time.Minute {
 		t.Errorf("after a success: paused for %v, want 15m", until.Sub(clk.now()))
 	}
 
 	// Calls already in flight fail together: the pause stands, and the
 	// backoff doesn't grow for them.
-	first, _ := p.limit(key, time.Time{})
-	if until, fresh := p.limit(key, time.Time{}); fresh || !until.Equal(first) {
+	first, _ := p.limit(key, time.Time{}, pausedModel{})
+	if until, fresh := p.limit(key, time.Time{}, pausedModel{}); fresh || !until.Equal(first) {
 		t.Errorf("second limit while paused = %v (fresh %v), want the same pause", until, fresh)
 	}
 	clk.advance(16 * time.Minute)
-	if until, _ := p.limit(key, time.Time{}); until.Sub(clk.now()) != 30*time.Minute {
+	if until, _ := p.limit(key, time.Time{}, pausedModel{}); until.Sub(clk.now()) != 30*time.Minute {
 		t.Errorf("after the pause: paused for %v, want 30m", until.Sub(clk.now()))
 	}
 
 	// A reset time from the provider is used, up to a day.
 	clk.advance(time.Hour)
-	if until, _ := p.limit(key, clk.now().Add(5*time.Hour)); until.Sub(clk.now()) != 5*time.Hour {
+	if until, _ := p.limit(key, clk.now().Add(5*time.Hour), pausedModel{}); until.Sub(clk.now()) != 5*time.Hour {
 		t.Errorf("given a reset in 5h: paused for %v", until.Sub(clk.now()))
 	}
 	clk.advance(6 * time.Hour)
-	if until, _ := p.limit(key, clk.now().Add(100*time.Hour)); until.Sub(clk.now()) != pauseLongest {
+	if until, _ := p.limit(key, clk.now().Add(100*time.Hour), pausedModel{}); until.Sub(clk.now()) != pauseLongest {
 		t.Errorf("given a reset in 100h: paused for %v, want the %v cap", until.Sub(clk.now()), pauseLongest)
 	}
-	// A reset in the past is no information.
-	clk.advance(25 * time.Hour)
-	if until, _ := p.limit(key, clk.now().Add(-time.Minute)); until.Sub(clk.now()) <= 0 {
-		t.Errorf("given a reset in the past: paused for %v", until.Sub(clk.now()))
+	// A reset that is now or past (Retry-After: 0, a clock behind the
+	// server's) lifts soon, not after the backoff, but not at once.
+	for _, ago := range []time.Duration{0, time.Minute} {
+		clk.advance(25 * time.Hour)
+		if until, _ := p.limit(key, clk.now().Add(-ago), pausedModel{}); until.Sub(clk.now()) != pauseShortest {
+			t.Errorf("given a reset %v ago: paused for %v, want %v", ago, until.Sub(clk.now()), pauseShortest)
+		}
+	}
+}
+
+// Each account's pause that ends is reported once, with the model it began
+// with, whichever set of models that is.
+func TestExpiredReportsEveryAccount(t *testing.T) {
+	clk := newFakeClock()
+	p := newPauseSet()
+	p.now = clk.now
+	a := pausedModel{label: "glm", provider: "ollama-cloud", set: 0}
+	b := pausedModel{label: "theirs", provider: "openai", set: 42}
+	p.limit("a", time.Time{}, a)
+	p.limit("b", time.Time{}, b)
+	clk.advance(time.Hour)
+	got := p.expired()
+	if len(got) != 2 || !slices.Contains(got, a) || !slices.Contains(got, b) {
+		t.Fatalf("expired = %+v, want both accounts", got)
+	}
+	if again := p.expired(); len(again) != 0 {
+		t.Errorf("expired reported %+v twice", again)
+	}
+}
+
+// Servers whose paths differ in case are different accounts; scheme and host
+// case, and a trailing slash, are not.
+func TestAccountKeyKeepsThePathsCase(t *testing.T) {
+	key := func(base string) string {
+		return accountKey(settings.LLM{Provider: "openai", BaseURL: base, APIKey: "k"})
+	}
+	if key("https://gateway.example/TeamA/v1") == key("https://gateway.example/teama/v1") {
+		t.Error("paths that differ in case share an account")
+	}
+	if key("HTTPS://Gateway.Example/TeamA/v1/") != key("https://gateway.example/TeamA/v1") {
+		t.Error("the scheme's or host's case, or a trailing slash, made another account")
 	}
 }
 
@@ -129,7 +169,7 @@ func TestPauseSetIsSafeForConcurrentUse(t *testing.T) {
 			defer wg.Done()
 			key := fmt.Sprintf("k%d", i%2)
 			for range 500 {
-				p.limit(key, time.Time{})
+				p.limit(key, time.Time{}, pausedModel{})
 				p.until(key)
 				p.expired()
 				p.ok(key)
@@ -386,5 +426,78 @@ func TestThreadRepliesRespectThePause(t *testing.T) {
 	e.b.runJob(e.ctx, replies)
 	if posted() != 1 || !e.st.IsHandled(901) {
 		t.Errorf("posted %d, handled %v after the pause; want the reply answered", posted(), e.st.IsHandled(901))
+	}
+}
+
+// A model whose account was paused when the review began is still tried, last,
+// by a failover: by the time the others fail, its pause may be over.
+func TestFailoverReachesAnAccountWhosePauseEnded(t *testing.T) {
+	clk := newFakeClock()
+	limited := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		clk.advance(time.Hour) // the other account's pause ends meanwhile
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = io.WriteString(w, `{"error":"you have reached your session usage limit"}`)
+	}))
+	t.Cleanup(limited.Close)
+	var good settings.LLM
+	e := newReviewEnv(t, `{"summary":"Looks fine.","comments":[]}`, func(cfg *settings.Settings) {
+		cfg.Review.ApprovalLevel, cfg.Review.RequestChangesLevel = settings.LevelOff, settings.LevelOff
+		good = cfg.LLM
+		cfg.Models = settings.Models{Strategy: settings.StrategyFailover,
+			Configs: []settings.LLM{good, modelAt("glm", limited.URL)}}
+	})
+	e.b.pauses.now = clk.now
+	e.b.pauses.limit(accountKey(good), clk.now().Add(30*time.Minute), pausedModel{label: good.Label()})
+	e.b.pollOnce(e.ctx)
+	drain(e.ctx, e.b)
+	if len(e.gh.reviews) != 1 {
+		pr, _ := e.st.GetPR("acme/web", 7)
+		t.Fatalf("reviews = %d, PR = %+v; want the review by the model whose pause ended", len(e.gh.reviews), pr)
+	}
+	if r := lastReview(t, e.st); r.Model != "test-model" {
+		t.Errorf("review recorded model %q", r.Model)
+	}
+}
+
+// A request for a review needs no model, so a pause doesn't hold it up; a
+// question to the bot waits. The review it asks for waits for the pause.
+func TestReviewRequestActedOnDuringAPause(t *testing.T) {
+	e := newReviewEnv(t, `{"summary":"Looks fine.","comments":[]}`, noApproval)
+	e.gh.perms = map[string]string{"alice": "write"}
+	e.b.pollOnce(e.ctx)
+	drain(e.ctx, e.b)
+	if len(e.gh.reviews) != 1 {
+		t.Fatalf("first review = %d", len(e.gh.reviews))
+	}
+	pr, _ := e.st.GetPR("acme/web", 7)
+	mst, err := e.b.modelSettings(e.b.Settings(), pr.AccountID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range mst.Models.InUse() {
+		e.b.pauses.limit(accountKey(c), time.Now().Add(time.Hour), pausedModel{label: c.Label()})
+	}
+	if _, paused := e.b.modelsPaused(mst); !paused {
+		t.Fatal("the models aren't paused")
+	}
+	e.say("bob", "@testbot why is main.go flagged?") // 8001
+	e.say("alice", "@testbot review")                // 8002
+	before := e.lm.count()
+	if err := e.b.CheckReplies(pr.Repo, pr.Number, pr.AccountID); err != nil {
+		t.Fatal(err)
+	}
+	drain(e.ctx, e.b)
+	if e.lm.count() != before {
+		t.Errorf("%d model requests during the pause", e.lm.count()-before)
+	}
+	if e.st.IsHandled(8001) {
+		t.Error("the question was marked answered with no model to answer it")
+	}
+	pr, _ = e.st.GetPR("acme/web", 7)
+	if !e.st.IsHandled(8002) && !pr.ForceRetry {
+		t.Errorf("alice's request wasn't acted on: PR %+v", pr)
+	}
+	if len(e.gh.reviews) != 1 || pr.Status != "pending" || pr.NotBefore < time.Now().Add(50*time.Minute).Unix() {
+		t.Errorf("reviews = %d, PR = %+v; want the review waiting for the pause", len(e.gh.reviews), pr)
 	}
 }

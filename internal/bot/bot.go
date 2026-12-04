@@ -283,7 +283,7 @@ func (b *Bot) Run(ctx context.Context) {
 	for {
 		st := b.Settings()
 		b.refreshSlotLimit()
-		b.expirePauses(st)
+		b.expirePauses()
 		interval := b.pollInterval(st)
 		if pollNow || time.Since(b.lastPollTime()) >= interval {
 			b.pollOnce(ctx)

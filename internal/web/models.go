@@ -131,7 +131,7 @@ func (s *Server) modelsPage(w http.ResponseWriter, r *http.Request, sc modelScop
 		key := c.APIKey != ""
 		paused := ""
 		if ps := s.bot.PausedModels(sc.set(), []settings.LLM{c}); len(ps) > 0 {
-			paused = ps[0].Until.UTC().Format("2006-01-02 15:04 UTC")
+			paused = ps[0].Until.UTC().Format("2006-01-02 15:04:05 UTC")
 		}
 		c.APIKey = ""
 		shown.Configs[i] = c

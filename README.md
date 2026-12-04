@@ -130,8 +130,9 @@ In **Settings → Models → Manage models**:
    `num_ctx`, which also sets how much memory the model takes, so lower it if your machine can't
    hold it. If you type a **Max output tokens** above the model's maximum, the server refuses the
    request and says what the maximum is. The bot then asks again once with that maximum, uses it for
-   that model until the bot restarts, and logs a warning. It doesn't change your saved setting, so
-   lower it on the Models page.
+   that model on that server until the bot restarts, and logs a warning. **Test model** does the
+   same and says the setting is too high. It doesn't change your saved setting, so lower it on the
+   Models page.
 4. Click **Test model**, then **Save**.
 
 You can add more models (up to 8) and choose how they're used:
@@ -658,7 +659,8 @@ event checks it for replies, so polling only catches anything missed.
 8. A review that fails with nothing to show is retried twice, after 2 and 8 minutes. After that
    the PR shows `error` until the next push or **Review now**. A model's usage limit (HTTP 429)
    isn't a failure: the account is paused, the PR stays `pending` with no attempt counted, and the
-   review runs when the pause ends. A review that fails after at
+   review runs when the pause ends. Replies and answers to mentions wait for it too, but a
+   request for a review in the PR is acted on at once (the review it queues waits). A review that fails after at
    least one part finished is not thrown away. The job's time can run out, the model can
    refuse a request (a rate limit, say), or its reply can be invalid. The bot then posts a
    **partial review**: the findings of the parts that finished, never an approval (it is a
@@ -674,7 +676,9 @@ event checks it for replies, so polling only catches anything missed.
    covers the code changed since the partial review). Its findings are checked against the
    comments the bot already posted, so the partial review's findings aren't posted again. If
    the follow-up is partial too, the next one covers what is still left. A partial review
-   counts as a round, so *Most reviews per PR* and the daily limit bound the follow-ups. On
+   counts as a round, so *Most reviews per PR* and the daily limit bound the follow-ups: a
+   partial review that is the last automatic one says the rest needs a request. A partial review
+   asked for by hand keeps its follow-up, even with automatic reviews off. On
    the review's page it shows as `posted`, with the reason in its error text. Clicking **Review now** while an automatic review of the
    PR is already queued turns that queued review into the manual one, so the request isn't lost,
    and a manual review that has to wait (for example, when its org's settings can't be read) keeps

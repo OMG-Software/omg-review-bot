@@ -2,6 +2,7 @@ package store
 
 import (
 	"path/filepath"
+	"slices"
 	"testing"
 )
 
@@ -20,12 +21,14 @@ func TestReviewUnreviewedFiles(t *testing.T) {
 	if len(rv.Unreviewed) != 0 {
 		t.Fatalf("a new review has unreviewed files %v", rv.Unreviewed)
 	}
-	rv.Error, rv.Unreviewed = "Partial review: the time limit was reached", []string{"a/b.go", "c.go"}
+	// A path may hold a newline: it comes back as one path.
+	want := []string{"a/b.go", "odd\nname.go", "c.go"}
+	rv.Error, rv.Unreviewed = "Partial review: the time limit was reached", want
 	if err := st.UpdateReview(rv); err != nil {
 		t.Fatal(err)
 	}
 	got, err := st.LatestPostedReview(500, "acme/web", 7)
-	if err != nil || got == nil || len(got.Unreviewed) != 2 || got.Unreviewed[0] != "a/b.go" || got.Unreviewed[1] != "c.go" {
-		t.Errorf("latest posted review = %+v (%v), want its two unreviewed files back", got, err)
+	if err != nil || got == nil || !slices.Equal(got.Unreviewed, want) {
+		t.Errorf("latest posted review = %+v (%v), want its unreviewed files %q back", got, err, want)
 	}
 }

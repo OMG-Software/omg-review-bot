@@ -206,8 +206,9 @@ var addedColumns = []struct{ table, column, alter string }{
 	// own_model: the review ran on the organization's own models, so it
 	// doesn't count against the daily review limit.
 	{"reviews", "own_model", `ALTER TABLE reviews ADD COLUMN own_model INTEGER NOT NULL DEFAULT 0`},
-	// unreviewed: the files a partial review did not reach, one path per
-	// line. '' for a review that covered everything it set out to.
+	// unreviewed: the files a partial review did not reach, as a JSON array
+	// (a path may hold any character, a newline included). '' for a review
+	// that covered everything it set out to.
 	{"reviews", "unreviewed", `ALTER TABLE reviews ADD COLUMN unreviewed TEXT NOT NULL DEFAULT ''`},
 }
 
@@ -876,8 +877,10 @@ func scanReview(sc scanner) (*Review, error) {
 		&r.Notes, &r.Model, &r.Skill, &r.Status, &r.Error, &r.Raw, &r.Batches, &r.PromptTokens,
 		&r.CompletionTokens, &r.StartedAt, &r.FinishedAt,
 		&r.AccountID, &r.Event, &r.Fixed, &r.Sev[0], &r.Sev[1], &r.Sev[2], &r.Sev[3], &r.Sev[4], &r.Detailed, &r.OwnModel, &unreviewed)
-	if unreviewed != "" {
-		r.Unreviewed = strings.Split(unreviewed, "\n")
+	if err == nil && unreviewed != "" {
+		if jerr := json.Unmarshal([]byte(unreviewed), &r.Unreviewed); jerr != nil {
+			return nil, fmt.Errorf("review %d: unreviewed files: %w", r.ID, jerr)
+		}
 	}
 	return &r, err
 }
@@ -898,8 +901,18 @@ skill=?, status=?, error=?, raw=?, batches=?, prompt_tokens=?, completion_tokens
 event=?, fixed=?, sev_p1=?, sev_p2=?, sev_p3=?, sev_p4=?, sev_p5=?, unreviewed=? WHERE id=?`,
 		r.HeadSHA, r.GHReviewID, r.URL, r.Summary, r.Comments, r.Notes, r.Model, r.Skill, r.Status, r.Error,
 		r.Raw, r.Batches, r.PromptTokens, r.CompletionTokens, r.FinishedAt,
-		r.Event, r.Fixed, r.Sev[0], r.Sev[1], r.Sev[2], r.Sev[3], r.Sev[4], strings.Join(r.Unreviewed, "\n"), r.ID)
+		r.Event, r.Fixed, r.Sev[0], r.Sev[1], r.Sev[2], r.Sev[3], r.Sev[4], unreviewedColumn(r.Unreviewed), r.ID)
 	return err
+}
+
+// unreviewedColumn is the unreviewed column's text for paths: a JSON array,
+// or ” for none.
+func unreviewedColumn(paths []string) string {
+	if len(paths) == 0 {
+		return ""
+	}
+	b, _ := json.Marshal(paths) // a []string always encodes
+	return string(b)
 }
 
 func (s *Store) GetReview(id int64) (*Review, error) {

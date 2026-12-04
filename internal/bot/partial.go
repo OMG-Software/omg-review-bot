@@ -29,6 +29,29 @@ type partialReview struct {
 	reason     string   // why it stopped, in a short phrase
 	cause      error    // what the model's request failed with
 	unreviewed []string // the files that were not reviewed
+	followUp   string   // what happens to them, for the review and its notice (see followUpLine)
+}
+
+// followUpLine says whether a follow-up review covers the files a partial
+// review left out. One asked for by hand runs past the round limit; an
+// automatic one doesn't, and waits, as any review does, for the daily limit.
+// round is the partial review's number on the PR (0: not counted).
+func followUpLine(force bool, round, maxRounds int) string {
+	switch {
+	case force:
+		return "The bot reviews the rest in a follow-up review."
+	case round > 0 && round >= maxRounds:
+		return "This was the last review the bot posts automatically on this pull request, so the rest is reviewed only if someone asks for a review."
+	}
+	return "The bot reviews the rest in a follow-up review, within its round and daily limits."
+}
+
+// followUpText is p's follow-up line, or the general one.
+func (p *partialReview) followUpText() string {
+	if p.followUp != "" {
+		return p.followUp
+	}
+	return "The bot reviews the rest in a follow-up review, within its round and daily limits."
 }
 
 func (e *partialReview) Error() string {

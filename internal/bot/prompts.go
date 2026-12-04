@@ -294,8 +294,8 @@ func (n reviewNotice) partialBody(url string, pr *partialReview) string {
 		link = fmt.Sprintf("The partial %s is posted [here](%s).", n.lower(), url)
 	}
 	return n.body("⚠️ **"+n.kind()+" partly done**", fmt.Sprintf(
-		"The %s stopped early because %s, so %d file(s) were not reviewed. %s The rest will be reviewed automatically in a follow-up review.",
-		n.lower(), pr.reason, len(pr.unreviewed), link))
+		"The %s stopped early because %s, so %d file(s) were not reviewed. %s %s",
+		n.lower(), pr.reason, len(pr.unreviewed), link, pr.followUpText()))
 }
 
 // skippedBody says no review was posted after all (the PR closed, say).
@@ -331,7 +331,7 @@ func (n reviewNotice) failedBody(retrying bool) string {
 // pausedBody says the review waits for the model's usage limit to lift.
 func (n reviewNotice) pausedBody(until time.Time) string {
 	return n.body("⏸️ **"+n.kind()+" waiting**", fmt.Sprintf(
-		"The model's usage limit is reached. The %s will run again automatically after %s.", n.lower(), until.UTC().Format("2006-01-02 15:04 UTC")))
+		"The model's usage limit is reached. The %s will run again automatically after %s.", n.lower(), until.UTC().Format(pauseTimeFormat)))
 }
 
 // nothingBody says the review found no code to look at.
@@ -553,7 +553,7 @@ func reviewBody(ri reviewInfo) string {
 		fmt.Fprintf(&sb, "_This review also covers the %d file(s) an earlier partial review did not reach._\n\n", ri.carried)
 	}
 	if pr := ri.partial; pr != nil {
-		fmt.Fprintf(&sb, "> ⚠️ **Partial review.** The review stopped early because %s, so %d file(s) were **not reviewed**. This review has what the earlier parts found, and it does not approve the pull request. The bot reviews the rest in a follow-up review.\n>\n", pr.reason, len(pr.unreviewed))
+		fmt.Fprintf(&sb, "> ⚠️ **Partial review.** The review stopped early because %s, so %d file(s) were **not reviewed**. This review has what the earlier parts found, and it does not approve the pull request. %s\n>\n", pr.reason, len(pr.unreviewed), pr.followUpText())
 		for i, path := range pr.unreviewed {
 			if i == 50 {
 				fmt.Fprintf(&sb, "> - …and %d more\n", len(pr.unreviewed)-50)

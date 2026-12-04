@@ -261,3 +261,55 @@ func TestPartialReviewStoppedByAUsageLimitWaitsForThePause(t *testing.T) {
 		t.Errorf("the follow-up is due in %ds, want it after the hour's pause", pr.NotBefore-time.Now().Unix())
 	}
 }
+
+// A partial review asked for by hand keeps its follow-up with automatic
+// reviews off, and the follow-up covers only what it left out.
+func TestManualPartialReviewKeepsItsFollowUp(t *testing.T) {
+	e := threeFileEnv(t)
+	e.cfg.Review.Enabled = false
+	if err := settings.Save(e.st, e.cfg); err != nil {
+		t.Fatal(err)
+	}
+	e.b.pollOnce(e.ctx)
+	drain(e.ctx, e.b)
+	e.lm.reviews = []string{reviewOf(part1Finding), reviewOf()}
+	e.lm.failOffer = 3
+	if err := e.b.ReviewNow("acme/web", 7, 500); err != nil {
+		t.Fatal(err)
+	}
+	drain(e.ctx, e.b)
+	pr, _ := e.st.GetPR("acme/web", 7)
+	if len(e.gh.reviews) != 1 || pr.Status != "pending" || !pr.ForceRetry {
+		t.Fatalf("reviews = %d, PR = %+v; want a partial review and its follow-up still asked for", len(e.gh.reviews), pr)
+	}
+	if body := e.gh.reviews[0].Body; strings.Contains(body, "only if someone asks") {
+		t.Errorf("a review asked for by hand says its follow-up needs another request: %s", body)
+	}
+
+	before := len(e.lm.prompts["code_review"])
+	e.lm.reviews = []string{reviewOf(), reviewOf()}
+	pr.NotBefore = time.Now().Add(-time.Second).Unix()
+	if err := e.st.SavePR(pr); err != nil {
+		t.Fatal(err)
+	}
+	e.b.enqueueDue(e.cfg)
+	drain(e.ctx, e.b)
+	prompts := e.lm.prompts["code_review"][before:]
+	if len(e.gh.reviews) != 2 || len(prompts) == 0 || strings.Contains(prompts[0], "### File: big1.go") {
+		t.Fatalf("reviews = %d, follow-up prompts %d; want a follow-up of only what was left out", len(e.gh.reviews), len(prompts))
+	}
+}
+
+// The last automatic review, when partial, doesn't promise a follow-up that
+// the round limit won't let run.
+func TestFollowUpLine(t *testing.T) {
+	if l := followUpLine(false, 3, 3); !strings.Contains(l, "only if someone asks") {
+		t.Errorf("at the round limit: %q", l)
+	}
+	if l := followUpLine(true, 5, 3); strings.Contains(l, "only if someone asks") {
+		t.Errorf("asked for by hand: %q", l)
+	}
+	if l := followUpLine(false, 1, 3); !strings.Contains(l, "follow-up review") {
+		t.Errorf("under the limit: %q", l)
+	}
+}

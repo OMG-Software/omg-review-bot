@@ -30,24 +30,52 @@ func RateLimit(err error) (reset time.Time, msg string, ok bool) {
 }
 
 // resetFrom reads when a limit lifts from a refused answer's headers:
-// Retry-After (seconds or an HTTP date), else the x-ratelimit-reset family
-// (seconds from now, an epoch time, a date, or a duration like "6m0s"). now
-// is the time the answer arrived. Zero means unknown.
+// Retry-After (seconds or an HTTP date), else the reset headers of each limit
+// (x-ratelimit-reset-requests, anthropic-ratelimit-tokens-reset and the like:
+// seconds from now, an epoch time, a date, or a duration like "6m0s"). An
+// answer can carry several limits' resets. The latest of those whose
+// remaining count is 0 is the one that refused the request; with none at 0,
+// the latest of all, so the next request doesn't hit a limit still in force.
+// now is the time the answer arrived. Zero means unknown.
 func resetFrom(h http.Header, now time.Time) time.Time {
 	if v := strings.TrimSpace(h.Get("Retry-After")); v != "" {
 		if t := parseWait(v, now, false); !t.IsZero() {
 			return t
 		}
 	}
+	var spent, any time.Time
 	for k, vs := range h {
-		if !strings.HasPrefix(strings.ToLower(k), "x-ratelimit-reset") || len(vs) == 0 {
+		remaining, ok := remainingHeader(strings.ToLower(k))
+		if !ok || len(vs) == 0 {
 			continue
 		}
-		if t := parseWait(strings.TrimSpace(vs[0]), now, true); !t.IsZero() {
-			return t
+		t := parseWait(strings.TrimSpace(vs[0]), now, true)
+		if t.IsZero() {
+			continue
+		}
+		if t.After(any) {
+			any = t
+		}
+		if strings.TrimSpace(h.Get(remaining)) == "0" && t.After(spent) {
+			spent = t
 		}
 	}
-	return time.Time{}
+	if !spent.IsZero() {
+		return spent
+	}
+	return any
+}
+
+// remainingHeader is, for a limit's reset header (lower case), the header
+// that counts what is left of that limit.
+func remainingHeader(k string) (string, bool) {
+	switch {
+	case strings.HasPrefix(k, "x-ratelimit-reset"): // OpenAI and most others
+		return "x-ratelimit-remaining" + strings.TrimPrefix(k, "x-ratelimit-reset"), true
+	case strings.HasPrefix(k, "anthropic-ratelimit-") && strings.HasSuffix(k, "-reset"):
+		return strings.TrimSuffix(k, "-reset") + "-remaining", true
+	}
+	return "", false
 }
 
 func parseWait(v string, now time.Time, loose bool) time.Time {
