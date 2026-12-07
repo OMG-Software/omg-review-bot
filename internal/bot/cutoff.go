@@ -108,6 +108,9 @@ type cutoffCache struct {
 	next      time.Time // when to read again
 	loading   bool
 	announced map[string]string // the log line last written for each model
+	// peak is the highest cut-off learned for each model while the bot
+	// runs, kept even while too few calls qualify it for one (see refresh).
+	peak map[string]modelCutoff
 }
 
 func (c *cutoffCache) clock() time.Time {
@@ -161,11 +164,16 @@ func (c *cutoffCache) refresh() {
 		if v, ok := learnCutoff(st); ok {
 			k := statsKey(st.ModelSet, st.ConfigID, st.Provider, st.Server, st.Model)
 			// Never lower: the answers a cap stopped are missing from what
-			// it is learned from (see modelCutoff).
-			if old, ok := c.m[k]; ok {
+			// it is learned from (see modelCutoff). The peak outlives a spell
+			// with too few calls, in which the model has no cut-off at all.
+			if old, ok := c.peak[k]; ok {
 				v.outputTokens = max(v.outputTokens, old.outputTokens)
 				v.duration = max(v.duration, old.duration)
 			}
+			if c.peak == nil {
+				c.peak = map[string]modelCutoff{}
+			}
+			c.peak[k] = v
 			m[k] = v
 		}
 	}

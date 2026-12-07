@@ -79,6 +79,33 @@ func TestCutoffDoesNotFallWhenCappedAnswersDropOut(t *testing.T) {
 	}
 }
 
+// A spell with too few calls leaves the model with no cut-off, but the peak
+// is kept: the next qualifying reading can't come back lower.
+func TestCutoffPeakOutlivesTooFewCalls(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	readings := []store.ModelCallStats{
+		{ConfigID: "m1", Provider: "openai", Model: "x", Calls: 2000, CompletionP999: 20000, DurationMSP999: (10 * time.Minute).Milliseconds()},
+		{ConfigID: "m1", Provider: "openai", Model: "x", Calls: cutoffMinCalls - 1, CompletionP999: 1000, DurationMSP999: time.Minute.Milliseconds()},
+		{ConfigID: "m1", Provider: "openai", Model: "x", Calls: 2000, CompletionP999: 1000, DurationMSP999: time.Minute.Milliseconds()},
+	}
+	i := 0
+	c := &cutoffCache{now: func() time.Time { return now }, load: func(int64) ([]store.ModelCallStats, error) {
+		r := readings[i]
+		i++
+		return []store.ModelCallStats{r}, nil
+	}}
+	u := modelUse{cfg: settings.LLM{ID: "m1", Provider: "openai", Model: "x"}, cutoffs: c}
+	first, _ := u.learned()
+	now = now.Add(cutoffRefresh)
+	if _, ok := u.learned(); ok {
+		t.Error("too few calls should leave the model without a cut-off")
+	}
+	now = now.Add(cutoffRefresh)
+	if got, ok := u.learned(); !ok || got != first {
+		t.Errorf("after a spell with too few calls: %+v (%v), want %+v", got, ok, first)
+	}
+}
+
 func TestCutoffCacheRefreshesHourlyAndKeepsOldOnFailure(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	var calls int
