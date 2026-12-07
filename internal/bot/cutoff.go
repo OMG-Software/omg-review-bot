@@ -46,12 +46,14 @@ const (
 
 // modelCutoff is what a model's successful calls say a call may need.
 //
-// Once calls are capped, successful answers can't exceed the cap, so later
-// readings leave out the runaway calls that the cap itself stopped. That
-// can't ratchet the cap down: the cap is 1.5 times the 99.9th percentile,
-// so under 0.1% of answers ever reach it, and the percentile of answers
-// that stay below it is the same as before. Feeding back calls at the cap
-// gives a cap at least as high (see TestCutoffDoesNotShrinkFeedingItsOwnCap).
+// Once calls are capped, an answer that would have needed more than the cap
+// is stopped and recorded as a failed call, so later readings leave it out
+// along with the runaway calls. The two can't be told apart. Leaving out
+// the top of the successful answers can lower the 99.9th percentile, and
+// so the next cap, which stops more answers, and so on down. So the cache
+// never lowers a model's learned cut-off while the bot runs (see
+// cutoffCache.refresh). A restart learns afresh from the window, which
+// lowers it by one step at most.
 type modelCutoff struct {
 	outputTokens int
 	duration     time.Duration
@@ -105,7 +107,7 @@ type cutoffCache struct {
 	m         map[string]modelCutoff
 	next      time.Time // when to read again
 	loading   bool
-	announced map[string]modelCutoff
+	announced map[string]string // the log line last written for each model
 }
 
 func (c *cutoffCache) clock() time.Time {
@@ -157,29 +159,38 @@ func (c *cutoffCache) refresh() {
 	m := make(map[string]modelCutoff, len(stats))
 	for _, st := range stats {
 		if v, ok := learnCutoff(st); ok {
-			m[statsKey(st.ModelSet, st.ConfigID, st.Provider, st.Server, st.Model)] = v
+			k := statsKey(st.ModelSet, st.ConfigID, st.Provider, st.Server, st.Model)
+			// Never lower: the answers a cap stopped are missing from what
+			// it is learned from (see modelCutoff).
+			if old, ok := c.m[k]; ok {
+				v.outputTokens = max(v.outputTokens, old.outputTokens)
+				v.duration = max(v.duration, old.duration)
+			}
+			m[k] = v
 		}
 	}
 	c.m = m
 	c.mu.Unlock()
 }
 
-// announce reports whether v is new or changed since it was last announced
-// for u, and remembers it: the activity log says so once, not on every call.
-func (c *cutoffCache) announce(u modelUse, v modelCutoff) bool {
+// announce reports whether msg, the log line for the limits that apply to u,
+// differs from the one last written for u, and remembers it: the log says
+// so once, not on every call. The line holds the configured limits too, so
+// a setting changed so that another learned limit applies is logged.
+func (c *cutoffCache) announce(u modelUse, msg string) bool {
 	if c == nil {
 		return false
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	k := cutoffKey(u)
-	if old, ok := c.announced[k]; ok && old == v {
+	if old, ok := c.announced[k]; ok && old == msg {
 		return false
 	}
 	if c.announced == nil {
-		c.announced = map[string]modelCutoff{}
+		c.announced = map[string]string{}
 	}
-	c.announced[k] = v
+	c.announced[k] = msg
 	return true
 }
 

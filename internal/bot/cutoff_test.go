@@ -47,19 +47,35 @@ func TestLearnCutoff(t *testing.T) {
 // TestCutoffDoesNotShrinkFeedingItsOwnCap: once calls are capped, the most a
 // successful answer can use is the cap. Learning from answers that reach it
 // gives a cap at least as high, so it can't ratchet down.
-func TestCutoffDoesNotShrinkFeedingItsOwnCap(t *testing.T) {
-	first, _ := learnCutoff(store.ModelCallStats{Calls: 1000, CompletionP999: 32373, DurationMSP999: 455000})
-	cur := first
-	for i := 0; i < 5; i++ {
-		next, ok := learnCutoff(store.ModelCallStats{
-			Calls:          1000,
-			CompletionP999: cur.outputTokens,
-			DurationMSP999: cur.duration.Milliseconds(),
-		})
-		if !ok || next.outputTokens < cur.outputTokens || next.duration < cur.duration {
-			t.Fatalf("round %d: cap fell from %+v to %+v", i, cur, next)
-		}
-		cur = next
+// The answers a cap stops leave the successful calls it's learned from, which
+// can lower the next reading: 2000 answers, 1997 at 1000 tokens, one at 20000
+// and two at 40000 give a cap of 30720; the two stopped at it fail, and the
+// rest give 16384. The cache keeps the higher cap while the bot runs.
+func TestCutoffDoesNotFallWhenCappedAnswersDropOut(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	readings := []store.ModelCallStats{
+		{ConfigID: "m1", Provider: "openai", Model: "x", Calls: 2000, CompletionP999: 20000, DurationMSP999: (10 * time.Minute).Milliseconds()},
+		{ConfigID: "m1", Provider: "openai", Model: "x", Calls: 1998, CompletionP999: 1000, DurationMSP999: (time.Minute).Milliseconds()},
+		{ConfigID: "m1", Provider: "openai", Model: "x", Calls: 1998, CompletionP999: 40000, DurationMSP999: (time.Minute).Milliseconds()},
+	}
+	i := 0
+	c := &cutoffCache{now: func() time.Time { return now }, load: func(int64) ([]store.ModelCallStats, error) {
+		r := readings[i]
+		i++
+		return []store.ModelCallStats{r}, nil
+	}}
+	u := modelUse{cfg: settings.LLM{ID: "m1", Provider: "openai", Model: "x"}, cutoffs: c}
+	first, _ := u.learned()
+	if first.outputTokens != 30720 || first.duration != 20*time.Minute {
+		t.Fatalf("first = %+v", first)
+	}
+	now = now.Add(cutoffRefresh)
+	if got, _ := u.learned(); got != first {
+		t.Errorf("after capped answers dropped out: %+v, want %+v kept", got, first)
+	}
+	now = now.Add(cutoffRefresh)
+	if got, _ := u.learned(); got.outputTokens != 60416 || got.duration != 20*time.Minute {
+		t.Errorf("a higher reading should raise the cap: %+v", got)
 	}
 }
 
@@ -255,6 +271,17 @@ func TestCutoffIsLoggedOnceWhenItChanges(t *testing.T) {
 	}
 	if len(notes) != 2 {
 		t.Errorf("a changed cut-off wasn't logged: %q", notes)
+	}
+	// The learned values stay, but a raised Timeout lets the learned
+	// 15 minutes apply: that is logged too, once.
+	u.cfg.TimeoutSeconds = 1800
+	for i := 0; i < 2; i++ {
+		if _, err := (tuned{u}).Chat(context.Background(), llm.Request{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(notes) != 3 || !strings.Contains(notes[2], "15m0s (set: 1800s)") {
+		t.Errorf("the newly applying time limit wasn't logged once: %q", notes)
 	}
 }
 
