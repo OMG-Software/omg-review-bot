@@ -51,8 +51,9 @@ const (
 // along with the runaway calls. The two can't be told apart. Leaving out
 // the top of the successful answers can lower the 99.9th percentile, and
 // so the next cap, which stops more answers, and so on down. So the cache
-// never lowers a model's learned cut-off while the bot runs (see
-// cutoffCache.refresh). A restart learns afresh from the window, which
+// never lowers or drops a model's learned cut-off while the bot runs (see
+// cutoffCache.refresh), even when too few of its calls are left in the
+// window to learn from. A restart learns afresh from the window, which
 // lowers it by one step at most.
 type modelCutoff struct {
 	outputTokens int
@@ -108,9 +109,6 @@ type cutoffCache struct {
 	next      time.Time // when to read again
 	loading   bool
 	announced map[string]string // the log line last written for each model
-	// peak is the highest cut-off learned for each model while the bot
-	// runs, kept even while too few calls qualify it for one (see refresh).
-	peak map[string]modelCutoff
 }
 
 func (c *cutoffCache) clock() time.Time {
@@ -159,21 +157,20 @@ func (c *cutoffCache) refresh() {
 		return
 	}
 	c.next = now.Add(cutoffRefresh)
-	m := make(map[string]modelCutoff, len(stats))
+	// Start from what is known, so a model with too few calls left in the
+	// window keeps its cut-off, and only raise: the answers a cap stopped
+	// are missing from what it is learned from (see modelCutoff).
+	m := make(map[string]modelCutoff, len(c.m)+len(stats))
+	for k, v := range c.m {
+		m[k] = v
+	}
 	for _, st := range stats {
 		if v, ok := learnCutoff(st); ok {
 			k := statsKey(st.ModelSet, st.ConfigID, st.Provider, st.Server, st.Model)
-			// Never lower: the answers a cap stopped are missing from what
-			// it is learned from (see modelCutoff). The peak outlives a spell
-			// with too few calls, in which the model has no cut-off at all.
-			if old, ok := c.peak[k]; ok {
+			if old, ok := m[k]; ok {
 				v.outputTokens = max(v.outputTokens, old.outputTokens)
 				v.duration = max(v.duration, old.duration)
 			}
-			if c.peak == nil {
-				c.peak = map[string]modelCutoff{}
-			}
-			c.peak[k] = v
 			m[k] = v
 		}
 	}
@@ -200,6 +197,18 @@ func (c *cutoffCache) announce(u modelUse, msg string) bool {
 	}
 	c.announced[k] = msg
 	return true
+}
+
+// unannounce forgets the line last logged for u, when none of its learned
+// limits apply (a configured limit is lower): if they apply again, even
+// unchanged, that is logged.
+func (c *cutoffCache) unannounce(u modelUse) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.announced, cutoffKey(u))
 }
 
 // learned returns u's cut-off, or false if it has none (or u doesn't use

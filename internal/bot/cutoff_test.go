@@ -79,30 +79,59 @@ func TestCutoffDoesNotFallWhenCappedAnswersDropOut(t *testing.T) {
 	}
 }
 
-// A spell with too few calls leaves the model with no cut-off, but the peak
-// is kept: the next qualifying reading can't come back lower.
-func TestCutoffPeakOutlivesTooFewCalls(t *testing.T) {
+// A spell with too few calls (or none) left in the window keeps the model's
+// cut-off, and the next qualifying reading can't come back lower.
+func TestCutoffOutlivesTooFewCalls(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
 	readings := []store.ModelCallStats{
 		{ConfigID: "m1", Provider: "openai", Model: "x", Calls: 2000, CompletionP999: 20000, DurationMSP999: (10 * time.Minute).Milliseconds()},
 		{ConfigID: "m1", Provider: "openai", Model: "x", Calls: cutoffMinCalls - 1, CompletionP999: 1000, DurationMSP999: time.Minute.Milliseconds()},
+		{}, // no calls at all in the window
 		{ConfigID: "m1", Provider: "openai", Model: "x", Calls: 2000, CompletionP999: 1000, DurationMSP999: time.Minute.Milliseconds()},
 	}
 	i := 0
 	c := &cutoffCache{now: func() time.Time { return now }, load: func(int64) ([]store.ModelCallStats, error) {
 		r := readings[i]
 		i++
+		if r.ConfigID == "" {
+			return nil, nil
+		}
 		return []store.ModelCallStats{r}, nil
 	}}
 	u := modelUse{cfg: settings.LLM{ID: "m1", Provider: "openai", Model: "x"}, cutoffs: c}
 	first, _ := u.learned()
-	now = now.Add(cutoffRefresh)
-	if _, ok := u.learned(); ok {
-		t.Error("too few calls should leave the model without a cut-off")
+	for _, when := range []string{"too few calls", "no calls", "a lower qualifying reading"} {
+		now = now.Add(cutoffRefresh)
+		if got, ok := u.learned(); !ok || got != first {
+			t.Errorf("after %s: %+v (%v), want %+v kept", when, got, ok, first)
+		}
 	}
-	now = now.Add(cutoffRefresh)
-	if got, ok := u.learned(); !ok || got != first {
-		t.Errorf("after a spell with too few calls: %+v (%v), want %+v", got, ok, first)
+}
+
+// A learned limit that stops applying (a configured one is set lower) and
+// applies again, unchanged, is logged again.
+func TestCutoffLoggedAgainWhenItAppliesAgain(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}`)
+	}))
+	t.Cleanup(srv.Close)
+	u := openaiUse(t, srv, 16384, 1800) // the learned 49152 tokens don't apply; 15 minutes does
+	var notes []string
+	u.cutoffNote = func(m string) { notes = append(notes, m) }
+	u.cutoffs = seeded(u, modelCutoff{outputTokens: 49152, duration: 15 * time.Minute})
+	chat := func() {
+		t.Helper()
+		if _, err := (tuned{u}).Chat(context.Background(), llm.Request{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	chat()
+	u.cfg.TimeoutSeconds = 600 // below the learned 15 minutes: nothing applies
+	chat()
+	u.cfg.TimeoutSeconds = 1800 // it applies again
+	chat()
+	if len(notes) != 2 || notes[0] != notes[1] {
+		t.Errorf("notes = %q, want the same line twice", notes)
 	}
 }
 

@@ -280,8 +280,10 @@ func (t tuned) cutoff() (modelCutoff, bool) {
 	if !ok {
 		return v, false
 	}
-	lowers := t.lowersOutput(v) || t.cutoffTimeout(v) > 0
-	if lowers && t.cutoffNote != nil {
+	switch lowers := t.lowersOutput(v) || t.cutoffTimeout(v) > 0; {
+	case !lowers:
+		t.cutoffs.unannounce(t.modelUse)
+	case t.cutoffNote != nil:
 		if msg := describeCutoff(t.modelUse, v); t.cutoffs.announce(t.modelUse, msg) {
 			t.cutoffNote(msg)
 		}
