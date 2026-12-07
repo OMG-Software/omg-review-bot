@@ -293,3 +293,40 @@ func TestPercentile(t *testing.T) {
 		}
 	}
 }
+
+func TestModelCallStatsSince(t *testing.T) {
+	st := openMetricsStore(t)
+	now := time.Now().Unix()
+	add := func(c ModelCall) {
+		t.Helper()
+		if err := st.RecordModelCall(c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// beam: 1000 answered calls using 1..1000 tokens and 1..1000 ms, plus
+	// failures, an old call and another configuration that mustn't count.
+	for i := 1; i <= 1000; i++ {
+		add(ModelCall{TS: now, ConfigID: "m1", Provider: "ollama", Model: "beam", OK: true, CompletionTokens: i, DurationMS: int64(i)})
+	}
+	add(ModelCall{TS: now, ConfigID: "m1", Provider: "ollama", Model: "beam", OK: false, CompletionTokens: 999999, DurationMS: 999999})
+	add(ModelCall{TS: now - 100000, ConfigID: "m1", Provider: "ollama", Model: "beam", OK: true, CompletionTokens: 888888, DurationMS: 888888})
+	add(ModelCall{TS: now, ModelSet: 2, ConfigID: "m1", Provider: "ollama", Model: "beam", OK: true, CompletionTokens: 7, DurationMS: 70})
+	got, err := st.ModelCallStatsSince(now - 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	by := map[int64]ModelCallStats{}
+	for _, g := range got {
+		by[g.ModelSet] = g
+	}
+	if len(got) != 2 {
+		t.Fatalf("got %d models, want 2: %+v", len(got), got)
+	}
+	// Nearest rank: ceil(0.999 * 1000) = 999th value.
+	if g := by[0]; g.Calls != 1000 || g.CompletionP999 != 999 || g.DurationMSP999 != 999 || g.ConfigID != "m1" || g.Model != "beam" || g.Provider != "ollama" {
+		t.Errorf("instance model stats = %+v", g)
+	}
+	if g := by[2]; g.Calls != 1 || g.CompletionP999 != 7 || g.DurationMSP999 != 70 {
+		t.Errorf("org model stats = %+v", g)
+	}
+}

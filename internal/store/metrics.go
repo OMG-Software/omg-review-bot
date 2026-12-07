@@ -57,6 +57,79 @@ func (s *Store) RecordModelCall(c ModelCall) error {
 	return err
 }
 
+// ModelCallStats sums up one configured model's successful calls over a
+// period: how many there were, and the most output and time they needed, as
+// the 99.9th percentile of each (nearest rank).
+type ModelCallStats struct {
+	ModelSet       int64
+	ConfigID       string
+	Provider       string
+	Model          string
+	Calls          int
+	CompletionP999 int   // completion tokens
+	DurationMSP999 int64 // milliseconds
+}
+
+// ModelCallStatsSince returns, for each model (its set, configuration,
+// provider and model name), the figures of its successful calls at or after
+// since. Failed calls are left out: the figures are the yardstick a call that
+// ran away is measured by. The percentiles are worked out here, as SQLite
+// has none.
+func (s *Store) ModelCallStatsSince(since int64) ([]ModelCallStats, error) {
+	rows, err := s.db.Query(`SELECT model_set, config_id, provider, model, completion_tokens, duration_ms
+FROM model_calls WHERE ok=1 AND ts>=?`, since)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	type key struct {
+		set                     int64
+		config, provider, model string
+	}
+	type series struct{ tokens, millis []int }
+	groups := map[key]*series{}
+	var order []key
+	for rows.Next() {
+		var k key
+		var tokens int
+		var ms int64
+		if err := rows.Scan(&k.set, &k.config, &k.provider, &k.model, &tokens, &ms); err != nil {
+			return nil, err
+		}
+		g := groups[k]
+		if g == nil {
+			g = &series{}
+			groups[k] = g
+			order = append(order, k)
+		}
+		g.tokens = append(g.tokens, tokens)
+		g.millis = append(g.millis, int(ms))
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	out := make([]ModelCallStats, 0, len(order))
+	for _, k := range order {
+		g := groups[k]
+		sort.Ints(g.tokens)
+		sort.Ints(g.millis)
+		out = append(out, ModelCallStats{
+			ModelSet: k.set, ConfigID: k.config, Provider: k.provider, Model: k.model,
+			Calls:          len(g.tokens),
+			CompletionP999: percentileTenths(g.tokens, 999),
+			DurationMSP999: int64(percentileTenths(g.millis, 999)),
+		})
+	}
+	return out, nil
+}
+
+// percentileTenths is percentile for a rank in tenths of a percent (999 is
+// the 99.9th percentile).
+func percentileTenths(sorted []int, tenths int) int {
+	i := (tenths*len(sorted) + 999) / 1000 // ceil(tenths/1000 * n)
+	return sorted[max(0, min(len(sorted), i)-1)]
+}
+
 // ModelUsage is how much one configured model was used over a period.
 type ModelUsage struct {
 	ModelSet int64  // 0 = the instance's model, else the organization whose own it is

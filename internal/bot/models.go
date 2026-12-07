@@ -152,6 +152,12 @@ type modelUse struct {
 	warn   func(label string, configured, limit int)
 	// bot, if set, holds the account's usage-limit pause (see pause.go).
 	bot *Bot
+	// cutoffs, if set, holds the cut-offs learned from the model's successful
+	// calls, and cutoffNote says so when they first apply or change (see
+	// cutoff.go). Only the models a job runs have them: a bare modelUse, as
+	// Test model builds, is held to the configured limits alone.
+	cutoffs    *cutoffCache
+	cutoffNote func(msg string)
 }
 
 // outputClamps are the output token limits that model servers have refused as
@@ -245,15 +251,40 @@ func (t tuned) Chat(ctx context.Context, req llm.Request) (*llm.Response, error)
 	if n, ok := t.clamps.get(t.modelUse); ok && n < req.MaxTokens {
 		req.MaxTokens = n
 	}
+	// The learned cap comes last: it only ever lowers what the settings and
+	// the server allow.
+	learnedCap := false
+	if v, ok := t.cutoff(); ok && v.outputTokens < req.MaxTokens {
+		req.MaxTokens, learnedCap = v.outputTokens, true
+	}
 	resp, err := t.call(ctx, req)
 	if limit, ok := llm.OutputLimit(err); ok && limit < req.MaxTokens && ctx.Err() == nil {
 		if t.clamps.set(t.modelUse, limit) && t.warn != nil {
 			t.warn(t.cfg.Label(), t.cfg.MaxOutputTokens, limit)
 		}
-		req.MaxTokens = limit
+		req.MaxTokens, learnedCap = limit, false
 		resp, err = t.call(ctx, req)
 	}
+	if learnedCap && errors.Is(err, llm.ErrReasoningExhausted) {
+		// Raising 'Max output tokens' wouldn't help: the learned cap is what
+		// stopped the call.
+		err = &outputCutoffError{cause: err, limit: req.MaxTokens}
+	}
 	return resp, err
+}
+
+// cutoff returns the learned cut-off for the model, if it has one. It says so
+// in the log when it first applies or changes, if it lowers a configured limit.
+func (t tuned) cutoff() (modelCutoff, bool) {
+	v, ok := t.learned()
+	if !ok {
+		return v, false
+	}
+	lowers := v.outputTokens < t.cfg.MaxOutputTokens || t.cutoffTimeout(v) > 0
+	if lowers && t.cutoffNote != nil && t.cutoffs.announce(t.modelUse, v) {
+		t.cutoffNote(describeCutoff(t.modelUse, v))
+	}
+	return v, true
 }
 
 // call is one request to the model, metered.
@@ -264,8 +295,22 @@ func (t tuned) call(ctx context.Context, req llm.Request) (*llm.Response, error)
 			return nil, &pauseError{until: until, label: t.cfg.Label(), blocked: true}
 		}
 	}
+	callCtx := ctx
+	var stopAfter time.Duration
+	if v, ok := t.cutoff(); ok {
+		if stopAfter = t.cutoffTimeout(v); stopAfter > 0 {
+			var cancel context.CancelFunc
+			callCtx, cancel = context.WithTimeout(ctx, stopAfter)
+			defer cancel()
+		}
+	}
 	start := time.Now()
-	resp, err := t.lc.Chat(ctx, req)
+	resp, err := t.lc.Chat(callCtx, req)
+	if err != nil && stopAfter > 0 && ctx.Err() == nil && callCtx.Err() != nil {
+		// Only this call's own deadline ran out: the job goes on, so the
+		// failover moves to the next model. It is recorded as a failed call.
+		err = &cutoffError{label: t.cfg.Label(), after: stopAfter, cause: err}
+	}
 	if t.meter != nil {
 		t.meter(ctx, t.modelUse, resp, err, time.Since(start))
 	}
@@ -425,6 +470,14 @@ func (b *Bot) usableModels(st settings.Settings, pr *store.PR, keepPaused bool) 
 			}
 		}
 		uses[i].bot = b
+		uses[i].cutoffs = b.cutoffs
+		uses[i].cutoffNote = func(msg string) {
+			if pr != nil {
+				b.logf("warn", pr.Repo, pr.Number, "%s", msg)
+			} else {
+				b.log.Warn(msg)
+			}
+		}
 	}
 	if len(uses) > 0 { // err is set only when none could be made; skipped holds the ones that couldn't
 		// Models on a paused account aren't used while others can be.

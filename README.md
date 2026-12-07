@@ -133,6 +133,14 @@ In **Settings → Models → Manage models**:
    that model on that server until the bot restarts, and logs a warning. **Test model** does the
    same and says the setting is too high. It doesn't change your saved setting, so lower it on the
    Models page.
+
+   The bot also learns how much each model needs. Once a model has at least 200 successful calls in
+   the last 14 days, a call is stopped when it goes past what those calls needed: more than 1.5
+   times the 99.9th percentile of their output tokens (at least 16384), or longer than twice the
+   99.9th percentile of their time (at least 5 minutes). The stopped call counts as a failed call
+   and, with **Failover**, the next model takes over. The limits are read again every hour, and a
+   limit is applied only if it is lower than your **Max output tokens** or **Timeout**. The activity
+   log says when a model's limits first apply or change. **Test model** ignores them.
 4. Click **Test model**, then **Save**.
 
 You can add more models (up to 8) and choose how they're used:
