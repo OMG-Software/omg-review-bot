@@ -311,16 +311,26 @@ func TestModelCallStatsSince(t *testing.T) {
 	add(ModelCall{TS: now, ConfigID: "m1", Provider: "ollama", Model: "beam", OK: false, CompletionTokens: 999999, DurationMS: 999999})
 	add(ModelCall{TS: now - 100000, ConfigID: "m1", Provider: "ollama", Model: "beam", OK: true, CompletionTokens: 888888, DurationMS: 888888})
 	add(ModelCall{TS: now, ModelSet: 2, ConfigID: "m1", Provider: "ollama", Model: "beam", OK: true, CompletionTokens: 7, DurationMS: 70})
+	// The same configuration on another server is a model of its own.
+	add(ModelCall{TS: now, ConfigID: "m1", Provider: "ollama", Server: "https://other.example.com", Model: "beam", OK: true, CompletionTokens: 5, DurationMS: 50})
 	got, err := st.ModelCallStatsSince(now - 1000)
 	if err != nil {
 		t.Fatal(err)
 	}
 	by := map[int64]ModelCallStats{}
+	var other ModelCallStats
 	for _, g := range got {
+		if g.Server != "" {
+			other = g
+			continue
+		}
 		by[g.ModelSet] = g
 	}
-	if len(got) != 2 {
-		t.Fatalf("got %d models, want 2: %+v", len(got), got)
+	if len(got) != 3 {
+		t.Fatalf("got %d models, want 3: %+v", len(got), got)
+	}
+	if other.Calls != 1 || other.CompletionP999 != 5 || other.Server != "https://other.example.com" {
+		t.Errorf("other server's stats = %+v", other)
 	}
 	// Nearest rank: ceil(0.999 * 1000) = 999th value.
 	if g := by[0]; g.Calls != 1000 || g.CompletionP999 != 999 || g.DurationMSP999 != 999 || g.ConfigID != "m1" || g.Model != "beam" || g.Provider != "ollama" {

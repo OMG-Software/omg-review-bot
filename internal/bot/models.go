@@ -254,7 +254,7 @@ func (t tuned) Chat(ctx context.Context, req llm.Request) (*llm.Response, error)
 	// The learned cap comes last: it only ever lowers what the settings and
 	// the server allow.
 	learnedCap := false
-	if v, ok := t.cutoff(); ok && v.outputTokens < req.MaxTokens {
+	if v, ok := t.cutoff(); ok && t.capsOutput() && v.outputTokens < req.MaxTokens {
 		req.MaxTokens, learnedCap = v.outputTokens, true
 	}
 	resp, err := t.call(ctx, req)
@@ -280,7 +280,7 @@ func (t tuned) cutoff() (modelCutoff, bool) {
 	if !ok {
 		return v, false
 	}
-	lowers := v.outputTokens < t.cfg.MaxOutputTokens || t.cutoffTimeout(v) > 0
+	lowers := t.lowersOutput(v) || t.cutoffTimeout(v) > 0
 	if lowers && t.cutoffNote != nil && t.cutoffs.announce(t.modelUse, v) {
 		t.cutoffNote(describeCutoff(t.modelUse, v))
 	}

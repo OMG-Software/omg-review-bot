@@ -2,9 +2,11 @@ package bot
 
 import (
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/OMG-Software/omg-review-bot/internal/settings"
 	"github.com/OMG-Software/omg-review-bot/internal/store"
 )
 
@@ -68,10 +70,27 @@ func learnCutoff(st store.ModelCallStats) (modelCutoff, bool) {
 	return modelCutoff{outputTokens: tokens, duration: max(d, cutoffMinTime)}, true
 }
 
-// cutoffKey names one model configuration of one set of models, as the
-// model_calls table does.
+// cutoffKey names one model configuration of one set of models on one
+// server, as the model_calls table does: a configuration pointed at another
+// server learns afresh, as that server may be slower or set up otherwise.
 func cutoffKey(u modelUse) string {
-	return fmt.Sprintf("%d/%s/%s/%s", u.set, u.cfg.ID, u.cfg.Provider, u.cfg.Model)
+	return statsKey(u.set, u.cfg.ID, u.cfg.Provider, normBaseURL(u.cfg.BaseURL), u.cfg.Model)
+}
+
+func statsKey(set int64, config, provider, server, model string) string {
+	return fmt.Sprintf("%d/%s/%s/%s/%s", set, config, provider, server, model)
+}
+
+// capsOutput reports whether a request's MaxTokens limits what u's model
+// writes. A ChatGPT plan's requests carry no output cap (the preview takes
+// none; see llm/responses.go), so only the learned time cut-off stops its
+// calls.
+func (u modelUse) capsOutput() bool { return u.cfg.Provider != settings.ProviderChatGPT }
+
+// lowersOutput reports whether v's output cap applies to u: its model is
+// capped at all, and v is below the configured cap.
+func (u modelUse) lowersOutput(v modelCutoff) bool {
+	return u.capsOutput() && v.outputTokens < u.cfg.MaxOutputTokens
 }
 
 // cutoffCache holds the learned cut-offs, read from the database lazily and
@@ -138,7 +157,7 @@ func (c *cutoffCache) refresh() {
 	m := make(map[string]modelCutoff, len(stats))
 	for _, st := range stats {
 		if v, ok := learnCutoff(st); ok {
-			m[fmt.Sprintf("%d/%s/%s/%s", st.ModelSet, st.ConfigID, st.Provider, st.Model)] = v
+			m[statsKey(st.ModelSet, st.ConfigID, st.Provider, st.Server, st.Model)] = v
 		}
 	}
 	c.m = m
@@ -183,9 +202,18 @@ func (u modelUse) cutoffTimeout(v modelCutoff) time.Duration {
 }
 
 // describeCutoff is the activity log line for a model whose cut-off applies.
+// It names only the limits that apply: those below the configured ones (and
+// no output limit for a model whose requests aren't capped).
 func describeCutoff(u modelUse, v modelCutoff) string {
-	return fmt.Sprintf("model %s: calls are now stopped after %d output tokens (set: %d) or %s (set: %ds), worked out from what its successful answers over the last %d days needed; the next model takes over",
-		u.cfg.Label(), v.outputTokens, u.cfg.MaxOutputTokens, showDuration(v.duration), u.cfg.TimeoutSeconds, int(cutoffWindow/(24*time.Hour)))
+	var limits []string
+	if u.lowersOutput(v) {
+		limits = append(limits, fmt.Sprintf("%d output tokens (set: %d)", v.outputTokens, u.cfg.MaxOutputTokens))
+	}
+	if d := u.cutoffTimeout(v); d > 0 {
+		limits = append(limits, fmt.Sprintf("%s (set: %ds)", showDuration(d), u.cfg.TimeoutSeconds))
+	}
+	return fmt.Sprintf("model %s: calls are now stopped after %s, worked out from what its successful answers over the last %d days needed; the next model takes over",
+		u.cfg.Label(), strings.Join(limits, " or "), int(cutoffWindow/(24*time.Hour)))
 }
 
 // cutoffError is a call stopped because it ran past the model's learned

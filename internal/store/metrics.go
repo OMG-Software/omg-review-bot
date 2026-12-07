@@ -23,11 +23,13 @@ type ModelCall struct {
 	// ModelSet is whose model answered: 0 for the instance's, else the
 	// organization (account) whose own model it is. Configuration IDs are
 	// only unique within a set.
-	ModelSet         int64
-	ConfigID         string
-	Label            string
-	Provider         string
-	Model            string
+	ModelSet int64
+	ConfigID string
+	Label    string
+	Provider string
+	Model    string
+	// Server is the model server the call went to (its normalized base URL).
+	Server           string
 	OK               bool
 	PromptTokens     int
 	CompletionTokens int
@@ -48,9 +50,9 @@ func (s *Store) RecordModelCall(c ModelCall) error {
 		c.Kind = CallOther
 	}
 	_, err := s.db.Exec(`INSERT INTO model_calls(ts, account_id, review_id, kind, model_set, config_id, label, provider, model,
-  ok, prompt_tokens, completion_tokens, duration_ms) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+  server, ok, prompt_tokens, completion_tokens, duration_ms) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		c.TS, c.AccountID, c.ReviewID, c.Kind, c.ModelSet, c.ConfigID, c.Label, c.Provider, c.Model,
-		b2i(c.OK), c.PromptTokens, c.CompletionTokens, c.DurationMS)
+		c.Server, b2i(c.OK), c.PromptTokens, c.CompletionTokens, c.DurationMS)
 	if err == nil && s.calls.Add(1)%500 == 0 {
 		_, _ = s.db.Exec(`DELETE FROM model_calls WHERE ts<?`, time.Now().Add(-modelCallRetention).Unix())
 	}
@@ -65,26 +67,27 @@ type ModelCallStats struct {
 	ConfigID       string
 	Provider       string
 	Model          string
+	Server         string // the model server, as ModelCall.Server
 	Calls          int
 	CompletionP999 int   // completion tokens
 	DurationMSP999 int64 // milliseconds
 }
 
 // ModelCallStatsSince returns, for each model (its set, configuration,
-// provider and model name), the figures of its successful calls at or after
+// provider, server and model name), the figures of its successful calls at or after
 // since. Failed calls are left out: the figures are the yardstick a call that
 // ran away is measured by. The percentiles are worked out here, as SQLite
 // has none.
 func (s *Store) ModelCallStatsSince(since int64) ([]ModelCallStats, error) {
-	rows, err := s.db.Query(`SELECT model_set, config_id, provider, model, completion_tokens, duration_ms
+	rows, err := s.db.Query(`SELECT model_set, config_id, provider, server, model, completion_tokens, duration_ms
 FROM model_calls WHERE ok=1 AND ts>=?`, since)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	type key struct {
-		set                     int64
-		config, provider, model string
+		set                             int64
+		config, provider, server, model string
 	}
 	type series struct{ tokens, millis []int }
 	groups := map[key]*series{}
@@ -93,7 +96,7 @@ FROM model_calls WHERE ok=1 AND ts>=?`, since)
 		var k key
 		var tokens int
 		var ms int64
-		if err := rows.Scan(&k.set, &k.config, &k.provider, &k.model, &tokens, &ms); err != nil {
+		if err := rows.Scan(&k.set, &k.config, &k.provider, &k.server, &k.model, &tokens, &ms); err != nil {
 			return nil, err
 		}
 		g := groups[k]
@@ -114,7 +117,7 @@ FROM model_calls WHERE ok=1 AND ts>=?`, since)
 		sort.Ints(g.tokens)
 		sort.Ints(g.millis)
 		out = append(out, ModelCallStats{
-			ModelSet: k.set, ConfigID: k.config, Provider: k.provider, Model: k.model,
+			ModelSet: k.set, ConfigID: k.config, Provider: k.provider, Server: k.server, Model: k.model,
 			Calls:          len(g.tokens),
 			CompletionP999: percentileTenths(g.tokens, 999),
 			DurationMSP999: int64(percentileTenths(g.millis, 999)),

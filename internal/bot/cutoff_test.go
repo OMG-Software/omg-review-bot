@@ -243,7 +243,8 @@ func TestCutoffIsLoggedOnceWhenItChanges(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if len(notes) != 1 || !strings.Contains(notes[0], "beam") || !strings.Contains(notes[0], "49152") || !strings.Contains(notes[0], "131072") || !strings.Contains(notes[0], "15m0s") || !strings.Contains(notes[0], "600s") {
+	if len(notes) != 1 || !strings.Contains(notes[0], "beam") || !strings.Contains(notes[0], "49152") || !strings.Contains(notes[0], "131072") ||
+		strings.Contains(notes[0], "15m0s") { // above the configured 600 s timeout, so it doesn't apply and isn't named
 		t.Fatalf("notes = %q", notes)
 	}
 	u.cutoffs.mu.Lock()
@@ -340,5 +341,61 @@ func TestTimeCutoffOnlyWhenLowerThanConfiguredTimeout(t *testing.T) {
 	}
 	if d := u.cutoffTimeout(modelCutoff{duration: 9 * time.Minute}); d != 9*time.Minute {
 		t.Errorf("cutoffTimeout = %s", d)
+	}
+}
+
+func TestDescribeCutoffNamesOnlyLimitsThatApply(t *testing.T) {
+	v := modelCutoff{outputTokens: 49152, duration: 15 * time.Minute}
+	for _, c := range []struct {
+		name            string
+		provider        string
+		output, timeout int
+		want, notWant   []string
+	}{
+		{"both", "openai", 131072, 1800, []string{"49152 output tokens (set: 131072)", "15m0s (set: 1800s)"}, nil},
+		{"time only", "openai", 16384, 1800, []string{"15m0s (set: 1800s)"}, []string{"output tokens"}},
+		{"output only", "openai", 131072, 600, []string{"49152 output tokens (set: 131072)"}, []string{"600s"}},
+		{"ChatGPT plan: no output cap", settings.ProviderChatGPT, 131072, 1800, []string{"15m0s (set: 1800s)"}, []string{"output tokens"}},
+	} {
+		u := modelUse{cfg: settings.LLM{Name: "beam", Provider: c.provider, MaxOutputTokens: c.output, TimeoutSeconds: c.timeout}}
+		msg := describeCutoff(u, v)
+		for _, w := range c.want {
+			if !strings.Contains(msg, w) {
+				t.Errorf("%s: %q lacks %q", c.name, msg, w)
+			}
+		}
+		for _, w := range c.notWant {
+			if strings.Contains(msg, w) {
+				t.Errorf("%s: %q has %q", c.name, msg, w)
+			}
+		}
+	}
+}
+
+func TestChatGPTPlanGetsNoLearnedOutputCap(t *testing.T) {
+	v := modelCutoff{outputTokens: 16384, duration: time.Hour}
+	plan := modelUse{cfg: settings.LLM{Provider: settings.ProviderChatGPT, MaxOutputTokens: 131072}}
+	if plan.capsOutput() || plan.lowersOutput(v) {
+		t.Error("a ChatGPT plan model's requests carry no output cap, so none is learned for it")
+	}
+	other := modelUse{cfg: settings.LLM{Provider: "openai", MaxOutputTokens: 131072}}
+	if !other.lowersOutput(v) {
+		t.Error("an OpenAI-compatible model should get the learned output cap")
+	}
+}
+
+func TestCutoffIsKeptApartPerServer(t *testing.T) {
+	c := &cutoffCache{load: func(int64) ([]store.ModelCallStats, error) {
+		return []store.ModelCallStats{{ConfigID: "m1", Provider: "openai", Server: "https://fast.example.com/v1", Model: "x",
+			Calls: 500, CompletionP999: 40000, DurationMSP999: 1000}}, nil
+	}}
+	at := func(base string) modelUse {
+		return modelUse{cfg: settings.LLM{ID: "m1", Provider: "openai", BaseURL: base, Model: "x"}, cutoffs: c}
+	}
+	if _, ok := at("https://FAST.example.com/v1/").learned(); !ok {
+		t.Error("the same server, written differently, should share its cut-off")
+	}
+	if _, ok := at("https://slow.example.com/v1").learned(); ok {
+		t.Error("a configuration pointed at another server reused the old server's cut-off")
 	}
 }
