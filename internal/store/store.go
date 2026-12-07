@@ -210,6 +210,10 @@ var addedColumns = []struct{ table, column, alter string }{
 	// (a path may hold any character, a newline included). '' for a review
 	// that covered everything it set out to.
 	{"reviews", "unreviewed", `ALTER TABLE reviews ADD COLUMN unreviewed TEXT NOT NULL DEFAULT ''`},
+	// server: the model server a call went to (its normalized base URL), so
+	// what a model is learned to need (see ModelCallStatsSince) is kept apart
+	// per server. '' for calls from before it was recorded.
+	{"model_calls", "server", `ALTER TABLE model_calls ADD COLUMN server TEXT NOT NULL DEFAULT ''`},
 }
 
 // postMigrate indexes the added columns, so it runs after they exist.
