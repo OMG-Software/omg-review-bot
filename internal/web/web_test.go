@@ -141,13 +141,18 @@ func TestPagesRender(t *testing.T) {
 	if strings.Count(body, " selected>[P4] MINOR (Quality) and above") != 3 {
 		t.Error("comment, approval and request-changes selects should all show P4")
 	}
-	if _, body := get("/skill"); !strings.Contains(body, "No skill installed yet") || !strings.Contains(body, "github.com/OMG-Software/code-change-review-skill") {
-		t.Error("skill page doesn't point to the recommended skill when none is installed")
+	if _, body := get("/skill"); !strings.Contains(body, "built-in copy of") || !strings.Contains(body, "github.com/OMG-Software/skills/tree/") ||
+		!strings.Contains(body, "references/review-angles.md") {
+		t.Error("skill page doesn't show the built-in skill, where it came from and its references when none is installed")
 	}
 
+	// Saving SKILL.md over the built-in skill keeps its reference files.
 	post("/skill/save", url.Values{"content": {"---\nname: team-review\ndescription: ours\n---\nBe strict."}}, ts.URL)
-	if _, body := get("/skill"); !strings.Contains(body, "team-review") {
-		t.Error("saved skill not shown")
+	if _, body := get("/skill"); !strings.Contains(body, "team-review") || !strings.Contains(body, "references/review-angles.md") {
+		t.Error("saved skill not shown with the built-in references")
+	}
+	if raw, _ := os.ReadFile(filepath.Join(dir, "skill", "SKILL.md")); !strings.Contains(string(raw), "Be strict.") {
+		t.Errorf("saved SKILL.md = %q", raw)
 	}
 
 	// Signed-out clients are bounced to /login, which sends them on to the
