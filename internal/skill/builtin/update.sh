@@ -33,7 +33,7 @@ git -C "$work" checkout -q FETCH_HEAD
 commit="$(git -C "$work" rev-parse HEAD)"
 src="$work/$subdir"
 
-if [ ! -f "$src/SKILL.md" ]; then
+if [[ ! -f "$src/SKILL.md" ]]; then
   echo "no SKILL.md at $subdir in $source_repo@$ref" >&2
   exit 1
 fi
