@@ -10,6 +10,10 @@
 # its .md/.markdown/.txt files. Review the diff, then commit it; the next
 # build embeds it.
 #
+# The new copy is built in full before anything here changes, then swapped
+# in; if that fails, the old copy is put back. A failed refresh leaves the
+# skill, LICENSE and UPSTREAM as they were.
+#
 # SKILLS_REPO=<path or URL> fetches from another clone, such as a local one
 # with a commit not yet pushed. UPSTREAM still names the GitHub repository, so
 # push that commit before committing the refreshed copy.
@@ -22,9 +26,15 @@ subdir="$name-skill/skill/$name"
 ref="${1:-main}"
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-dest="$here/$name"
+[[ -n "$here" && -f "$here/update.sh" ]] || {
+  echo "can't find the builtin folder" >&2
+  exit 1
+}
 work="$(mktemp -d)"
-trap 'rm -rf "$work"' EXIT
+# Next to builtin/ so the swap is a rename on one file system. A dot folder:
+# go:embed skips it if one is ever left behind.
+stage="$(mktemp -d "$here/.update.XXXXXX")"
+trap 'rm -rf "$work" "$stage"' EXIT
 
 # Cloning (not init + fetch) picks up the repository's object format.
 git clone -q --depth 1 --no-checkout "$source_repo" "$work"
@@ -37,28 +47,41 @@ if [[ ! -f "$src/SKILL.md" ]]; then
   echo "no SKILL.md at $subdir in $source_repo@$ref" >&2
   exit 1
 fi
+if [[ ! -f "$work/LICENSE" ]]; then
+  echo "no LICENSE in $source_repo@$ref" >&2
+  exit 1
+fi
 
-# builtin/ holds one skill: drop the old copy, and any skill embedded before
-# under another name.
-for old in "$here"/*/; do
-  rm -rf "$old"
-done
-mkdir -p "$dest"
-cp "$src/SKILL.md" "$dest/SKILL.md"
+# Build the new copy in the staging folder.
+new="$stage/new"
+mkdir -p "$new/$name"
+cp "$src/SKILL.md" "$new/$name/SKILL.md"
 (
   cd "$src"
   find . -type f \( -name '*.md' -o -name '*.markdown' -o -name '*.txt' \) ! -path './SKILL.md' ! -path '*/.*' -print0 |
     while IFS= read -r -d '' f; do
-      mkdir -p "$dest/$(dirname "$f")"
-      cp "$f" "$dest/$f"
+      mkdir -p "$new/$name/$(dirname "$f")"
+      cp "$f" "$new/$name/$f"
     done
 )
-cp "$work/LICENSE" "$here/LICENSE"
+cp "$work/LICENSE" "$new/LICENSE"
+printf 'repository: %s\npath: %s\ncommit: %s\n' "$repo" "$subdir" "$commit" >"$new/UPSTREAM"
 
-cat >"$here/UPSTREAM" <<EOF
-repository: $repo
-path: $subdir
-commit: $commit
-EOF
+# builtin/ holds one skill: move the old copy aside (with any skill embedded
+# before under another name), move the new one in, and put the old one back
+# if that fails.
+old="$stage/old"
+mkdir -p "$old"
+for f in "$here"/*/ "$here/LICENSE" "$here/UPSTREAM"; do
+  if [[ -e "$f" ]]; then
+    mv "${f%/}" "$old/"
+  fi
+done
+if ! mv "$new"/* "$here/"; then
+  rm -rf "${here:?}/$name" "${here:?}/LICENSE" "${here:?}/UPSTREAM"
+  mv "$old"/* "$here/"
+  echo "couldn't install the new copy; the old one is back in place" >&2
+  exit 1
+fi
 
 echo "Updated the built-in skill to $repo@$commit"

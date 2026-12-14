@@ -756,10 +756,6 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 	// Context budget: the skill gets up to 35% of the input window and the
 	// diff gets what's left after the system prompt and PR header.
 	totalChars := (st.LLM.ContextTokens - st.LLM.MaxOutputTokens - 256) * charsPerToken
-	skillText, refs, truncated := sk.Prompt(reviewablePaths(st, files), totalChars*35/100)
-	if truncated {
-		b.logf("warn", pr.Repo, pr.Number, "skill %q was truncated to fit a %d-token context", sk.Name, st.LLM.ContextTokens)
-	}
 	// The project's own docs come from the base commit: a PR can't change the rules it is judged by.
 	changedPaths := make([]string, 0, len(files))
 	for _, f := range files {
@@ -771,6 +767,20 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 	}
 	guide, docsUsed := b.guidelinesFor(ctx, st, cl, pr.Repo, pr.Number, baseRef,
 		fmt.Sprintf("%s at %s", gp.Base.Ref, short(baseRef)), changedPaths, 15)
+	header := prHeader(gp)
+	// Besides the system prompt and header, each part's prompt holds the
+	// findings already reported (listRoom) and, with tools, what the model
+	// reads through them (toolRoom). The diff and full files get the rest.
+	listRoom := min(8000, totalChars/10)
+	// The skill's 35% never takes the room a part's diff needs: on a small
+	// context it is cut down so that, with the tools off, the 2000 characters
+	// checked below are left (and the note Prompt adds when it cuts).
+	fixedCost := len(reviewSystemPrompt(sk.Name, "", false)) + len(guide) + len(header) + 3000 + listRoom
+	skillRoom := max(1, min(totalChars*35/100, totalChars-fixedCost-2000-64))
+	skillText, refs, truncated := sk.Prompt(reviewablePaths(st, files), skillRoom)
+	if truncated {
+		b.logf("warn", pr.Repo, pr.Number, "skill %q was truncated to fit a %d-token context", sk.Name, st.LLM.ContextTokens)
+	}
 	fmt.Fprintf(&raw, "skill references sent: %s\nproject guidelines sent: %s\n\n", listOrNone(refs), listOrNone(docsUsed))
 	rt := newRepoTools(cl, st, pr.Repo, head, gp.Base.SHA)
 	if st.LLM.NoTools {
@@ -779,11 +789,6 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 	// The prompt says whether the tools are there; a server that refuses
 	// them turns them off for the rest of that model's review.
 	system := func(tools bool) string { return reviewSystemPrompt(sk.Name, skillText, tools) + guide }
-	header := prHeader(gp)
-	// Besides the system prompt and header, each part's prompt holds the
-	// findings already reported (listRoom) and, with tools, what the model
-	// reads through them (toolRoom). The diff and full files get the rest.
-	listRoom := min(8000, totalChars/10)
 	toolRoom := 0
 	if rt.on() {
 		toolRoom = totalChars / 4

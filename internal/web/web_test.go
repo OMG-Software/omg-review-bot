@@ -287,4 +287,21 @@ func TestSkillUpload(t *testing.T) {
 	if got, _ := settings.Load(st); got.Review.SkillDir != "" || b.SkillDir(got) != defaultDir {
 		t.Errorf("skill folder setting = %q, want the bot's own folder", got.Review.SkillDir)
 	}
+
+	// With Settings -> Skill folder naming an empty folder, the page says a
+	// save there won't bring the built-in references along.
+	cfg.Review.SkillDir = filepath.Join(dir, "empty")
+	_ = os.MkdirAll(cfg.Review.SkillDir, 0o755)
+	if err := settings.Save(st, cfg); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := c.Get(ts.URL + "/skill")
+	if err != nil {
+		t.Fatal(err)
+	}
+	page, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if !strings.Contains(string(page), "copy the skill's reference files there yourself") {
+		t.Error("with a custom skill folder, the skill page doesn't say saving leaves out the references")
+	}
 }

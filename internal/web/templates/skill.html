@@ -6,7 +6,8 @@
     <a href="{{.D.Source.URL}}" target="_blank" rel="noopener">code-change-review-bot</a>{{if .D.Source.Commit}} (commit <code>{{.D.Source.ShortCommit}}</code>){{end}}, which is updated with the bot.
     To use a newer version, clone <a href="https://github.com/OMG-Software/skills" target="_blank" rel="noopener">OMG-Software/skills</a> and set
     <a href="/settings">Settings → Skill folder</a> to its <code>code-change-review-bot-skill/skill/code-change-review-bot</code> folder (update with <code>git pull</code>).
-    Saving SKILL.md below writes the built-in skill, with your edit, into the folder above; from then on it stays as you saved it and no longer changes with the bot.</p>{{end}}
+    {{if .D.CustomDir}}Saving SKILL.md below writes only that file into the folder above, which <a href="/settings">Settings → Skill folder</a> names: copy the skill's reference files there yourself, or the saved skill has none.
+    {{else}}Saving SKILL.md below writes the built-in skill, with your edit, into the folder above; from then on it stays as you saved it and no longer changes with the bot.{{end}}</p>{{end}}
   <dl class="kv">
     <dt>Name</dt><dd>{{$k.Name}}{{if $k.Builtin}} <span class="pill">built-in</span>{{end}}</dd>
     <dt>Description</dt><dd>{{if $k.Description}}{{$k.Description}}{{else}}—{{end}}</dd>

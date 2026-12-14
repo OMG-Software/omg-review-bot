@@ -602,7 +602,7 @@ func (s *Server) skillPage(w http.ResponseWriter, r *http.Request) {
 	}
 	tokens, base := sk.Size()/3, sk.BaseSize()/3
 	d := map[string]any{
-		"Skill": sk, "Dir": dir, "Raw": raw, "Tokens": tokens, "BaseTokens": base, "Context": st.LLM.ContextTokens,
+		"Skill": sk, "Dir": dir, "CustomDir": st.Review.SkillDir != "", "Raw": raw, "Tokens": tokens, "BaseTokens": base, "Context": st.LLM.ContextTokens,
 		"Percent": base * 100 / max(1, st.LLM.ContextTokens), "HasLang": base != tokens, "LoadErr": "",
 		"Source": skill.BuiltinSource(),
 	}

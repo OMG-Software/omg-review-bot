@@ -215,7 +215,8 @@ upload any other skill: a `.zip` of its folder, or a single `SKILL.md` to replac
 Saving or uploading a `SKILL.md` while the built-in skill is in use writes the built-in reference
 files into `<data>/skill` next to it, so your edit keeps them. That copy then stays as you saved
 it: it no longer changes when you update the bot. To go back to the built-in skill, delete
-`<data>/skill`.
+`<data>/skill`. This applies only while **Settings → Skill folder** is empty: with a folder set
+there, saving writes just `SKILL.md` into it, and you copy the reference files there yourself.
 
 ### 5. Start reviewing
 

@@ -12,6 +12,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -193,24 +194,30 @@ func rawScalar(frontmatter, key, parsed string) string {
 // can't, so references are inlined. General references are always included;
 // those under a languages/ folder only when one of paths (the files being
 // reviewed) is in that language. A nil paths includes every reference.
-// References that don't fit the budget are skipped.
+// References that don't fit the budget are skipped, filled in this order:
+// general references, then the languages', then those under an axes/ folder,
+// which apply only to some kinds of code and so give way first.
 func (s *Skill) Prompt(paths []string, maxChars int) (text string, included []string, truncated bool) {
 	var tokens map[string]bool
 	if paths != nil {
 		tokens = LanguageTokens(paths)
 	}
-	var general, langs []File
+	var general, langs, axes []File
 	for _, r := range s.References {
 		switch {
-		case !IsLanguageRef(r.Path):
+		case IsLanguageRef(r.Path):
+			if tokens == nil || refMatches(r.Path, tokens) {
+				langs = append(langs, r)
+			}
+		case IsAxisRef(r.Path):
+			axes = append(axes, r)
+		default:
 			general = append(general, r)
-		case tokens == nil || refMatches(r.Path, tokens):
-			langs = append(langs, r)
 		}
 	}
 	var sb strings.Builder
 	sb.WriteString(s.Body)
-	for _, r := range append(general, langs...) {
+	for _, r := range slices.Concat(general, langs, axes) {
 		chunk := "\n\n---\n## Reference: " + r.Path + "\n\n" + strings.TrimSpace(r.Content)
 		if maxChars > 0 && sb.Len()+len(chunk) > maxChars {
 			truncated = true
