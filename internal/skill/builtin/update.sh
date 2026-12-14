@@ -72,16 +72,37 @@ printf 'repository: %s\npath: %s\ncommit: %s\n' "$repo" "$subdir" "$commit" >"$n
 # if that fails.
 old="$stage/old"
 mkdir -p "$old"
+
+# Puts back everything moved aside so far; fails if any of it can't go back.
+restore() {
+  local f ok=0
+  for f in "$old"/*; do
+    if [[ -e "$f" ]]; then
+      mv "$f" "$here/" || ok=1
+    fi
+  done
+  return "$ok"
+}
+# Called when a step fails: undo it, or keep the old copy for the user if
+# that fails too, and stop.
+give_up() {
+  if restore; then
+    echo "$1; the old copy is back in place" >&2
+  else
+    trap 'rm -rf "$work"' EXIT
+    echo "$1, and the old copy couldn't all be put back: it is in $old" >&2
+  fi
+  exit 1
+}
+
 for f in "$here"/*/ "$here/LICENSE" "$here/UPSTREAM"; do
-  if [[ -e "$f" ]]; then
-    mv "${f%/}" "$old/"
+  if [[ -e "$f" ]] && ! mv "${f%/}" "$old/"; then
+    give_up "couldn't move the old copy aside"
   fi
 done
 if ! mv "$new"/* "$here/"; then
-  rm -rf "${here:?}/$name" "${here:?}/LICENSE" "${here:?}/UPSTREAM"
-  mv "$old"/* "$here/"
-  echo "couldn't install the new copy; the old one is back in place" >&2
-  exit 1
+  rm -rf "${here:?}/$name" "${here:?}/LICENSE" "${here:?}/UPSTREAM" || true
+  give_up "couldn't install the new copy"
 fi
 
 echo "Updated the built-in skill to $repo@$commit"
