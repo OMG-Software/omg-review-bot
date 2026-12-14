@@ -7,9 +7,10 @@
 A self-hosted GitHub pull request reviewer. It's a single Go binary for Windows or Linux that
 reviews your org's PRs with a model you run yourself (**LM Studio** or **Ollama**), a hosted one
 (**Ollama Cloud**, **OpenRouter**, the **Anthropic API** or the **OpenAI API**), or the models of
-your **ChatGPT plan** (Sign in with ChatGPT). It follows a **review skill** (`SKILL.md`) that you
-install. We recommend
-[code-change-review](https://github.com/OMG-Software/code-change-review-skill).
+your **ChatGPT plan** (Sign in with ChatGPT). It follows a **review skill** (`SKILL.md`). The bot
+comes with
+[code-change-review-bot](https://github.com/OMG-Software/skills/tree/main/code-change-review-bot-skill)
+built in, and you can install your own instead.
 
 - **Webhooks or polling.** It connects as a GitHub App. With a public address it acts on webhooks
   straight away. Without one it polls, so it also works on a laptop behind NAT with no open port
@@ -161,33 +162,46 @@ While an account is paused:
 
 The activity log has one warning when an account is paused and one line when it resumes.
 
-### 4. Add your skill
+### 4. Choose your skill (optional)
 
-Until you add one, the bot uses short built-in review guidelines. We recommend
-[code-change-review](https://github.com/OMG-Software/code-change-review-skill). It isn't bundled
-with the bot, so you always get its current version. Install it in either of these ways:
+The bot comes with
+[code-change-review-bot](https://github.com/OMG-Software/skills/tree/main/code-change-review-bot-skill)
+built in: its `SKILL.md` and reference files are part of the program, and it reviews with them
+until you install a skill of your own. It is
+[code-change-review](https://github.com/OMG-Software/skills/tree/main/code-change-review-skill)
+made for a bot: the same review checklist, language files and review axes, without the steps
+the bot does itself (fetching the change, choosing the language files, formatting and posting
+the review) or can't do (running tests, starting verifier agents), so it takes less of the
+model's context. The **Skill** page shows the built-in copy's commit. Each
+release of the bot carries the version of the skill it was built with.
 
-**Option A: link a clone (easiest to keep up to date).** Clone the skill next to the bot:
+To follow the skill's newest version between releases, or to use another skill, install it in
+either of these ways:
+
+**Option A: link a clone (easiest to keep up to date).** Clone the skills repository next to the
+bot:
 
 ```powershell
-git clone https://github.com/OMG-Software/code-change-review-skill C:\prbot\code-change-review-skill
+git clone https://github.com/OMG-Software/skills C:\prbot\skills
 ```
 
 In **Settings → Reviews → Skill folder**, enter the skill's folder inside the clone,
-`C:\prbot\code-change-review-skill\skills\code-change-review`, and save. To update the skill
-later, run `git pull` in the clone. The next review uses the new version; no restart needed.
+`C:\prbot\skills\code-change-review-bot-skill\skill\code-change-review-bot`, and save. To update the
+skill later, run `git pull` in the clone. The next review uses the new version; no restart needed.
 
-**Option B: drop a zip on the web UI.** On the skill's GitHub page, click **Code → Download ZIP**.
-Then drag the zip onto the bot's **Skill** page (anywhere on the page), or choose it with the file
-picker. The zip goes to the machine the bot runs on, even if your browser is on another one, and
-is installed into the bot's skill folder (`<data>/skill`), replacing the current skill. It applies
-from the next review, with no restart. To update, download and drop the new zip.
+**Option B: drop a zip on the web UI.** Zip the folder that holds the skill's `SKILL.md` (for
+code-change-review-bot, `code-change-review-bot-skill/skill/code-change-review-bot` from the
+skills repository). Then drag the zip onto the bot's **Skill** page (anywhere on the page), or choose it
+with the file picker. The zip goes to the machine the bot runs on, even if your browser is on
+another one, and is installed into the bot's skill folder (`<data>/skill`), replacing the current
+skill. It applies from the next review, with no restart. To update, zip and drop the new version.
 
 How an uploaded zip is installed:
 
-- The folder that holds `SKILL.md` becomes the skill, wherever it sits in the zip, so GitHub's
-  download (`code-change-review-skill-main/skills/code-change-review/SKILL.md`) works as is.
-  Files outside that folder, such as the repository README, are left out.
+- The folder that holds `SKILL.md` becomes the skill, wherever it sits in the zip. Files outside
+  that folder, such as a repository README, are left out. A repository's **Code → Download ZIP**
+  from GitHub works as is when the repository holds one skill. The skills repository holds
+  several, so zip just the one you want.
 - A zip with several skills at the same level is refused; zip just the one you want. A zip
   without `SKILL.md`, or one over 20 MB unpacked, is refused too. In every refused case the
   current skill stays in place.
@@ -198,6 +212,11 @@ How an uploaded zip is installed:
 
 The **Skill** page shows the active skill's name and which reference files it sends. You can also
 upload any other skill: a `.zip` of its folder, or a single `SKILL.md` to replace just that file.
+Saving or uploading a `SKILL.md` while the built-in skill is in use writes the built-in reference
+files into `<data>/skill` next to it, so your edit keeps them. That copy then stays as you saved
+it: it no longer changes when you update the bot. To go back to the built-in skill, delete
+`<data>/skill`. This applies only while **Settings → Skill folder** is empty: with a folder set
+there, saving writes just `SKILL.md` into it, and you copy the reference files there yourself.
 
 ### 5. Start reviewing
 
@@ -464,6 +483,25 @@ Leave **Enforce JSON schema output** on unless your server rejects `response_for
 style) or `format` (Ollama). With it on, the model's reply is constrained to valid review JSON.
 
 ## The review skill
+
+The bot runs the review; the skill tells the model how to judge the code.
+
+| The bot | The skill |
+|---|---|
+| Fetches the PR's diff, changed files, earlier comments and the project's own rules | Says what to look for, most important first: correctness, security, compatibility, code quality, tests and docs |
+| Chooses which language files of the skill to send, from the PR's file types | Holds the checks for each language and kind of code (web requests, caches, money, migrations and so on) |
+| Gives the model read-only tools to open files and search the repository | Says how to use them: read definitions and callers, and prove each finding before reporting it |
+| Splits large PRs into parts, reviews each until nothing new turns up, and limits re-reviews to new changes | Says to work through the whole change before reporting, not stop at the first problems |
+| Sets the output format, the severity threshold and how many comments to post | Ranks each finding from P1 to P5 and explains it: what is wrong, why it matters, how to fix it |
+| Posts the review, holds back findings over the limit, resolves fixed threads, approves or requests changes | — |
+
+Where the two overlap, the bot wins: its prompt overrides any report format or finding limit a
+skill describes. [How it works](#how-it-works) has the bot's side in detail.
+
+The built-in skill lives in `internal/skill/builtin/code-change-review-bot`, and `UPSTREAM` next
+to it records the commit it was copied from. To refresh it, run
+`internal/skill/builtin/update.sh` (optionally with a branch, tag or commit), review the diff and
+commit it. The next build includes the new version.
 
 A skill is a Claude-style folder:
 

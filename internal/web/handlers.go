@@ -602,8 +602,9 @@ func (s *Server) skillPage(w http.ResponseWriter, r *http.Request) {
 	}
 	tokens, base := sk.Size()/3, sk.BaseSize()/3
 	d := map[string]any{
-		"Skill": sk, "Dir": dir, "Raw": raw, "Tokens": tokens, "BaseTokens": base, "Context": st.LLM.ContextTokens,
+		"Skill": sk, "Dir": dir, "CustomDir": st.Review.SkillDir != "", "Raw": raw, "Tokens": tokens, "BaseTokens": base, "Context": st.LLM.ContextTokens,
 		"Percent": base * 100 / max(1, st.LLM.ContextTokens), "HasLang": base != tokens, "LoadErr": "",
+		"Source": skill.BuiltinSource(),
 	}
 	if loadErr != nil {
 		d["LoadErr"] = loadErr.Error()
@@ -646,7 +647,7 @@ func (s *Server) skillUpload(w http.ResponseWriter, r *http.Request) {
 	case (ext == ".md" || ext == ".markdown") && clone:
 		err = fmt.Errorf("the skill folder is a git clone (%s): edit SKILL.md there, or upload a .zip of a whole skill to install it separately", dir)
 	case ext == ".md" || ext == ".markdown":
-		err = skill.WriteSkillFile(dir, string(data))
+		err = writeSkillFile(st, dir, string(data))
 	default:
 		err = errors.New("upload a .zip of the skill folder or a SKILL.md file")
 	}
@@ -688,11 +689,26 @@ func (s *Server) skillSave(w http.ResponseWriter, r *http.Request) {
 		redirectErr(w, r, "/skill", errors.New("SKILL.md can't be empty"))
 		return
 	}
-	if err := skill.WriteSkillFile(s.bot.SkillDir(s.bot.Settings()), content); err != nil {
+	st := s.bot.Settings()
+	if err := writeSkillFile(st, s.bot.SkillDir(st), content); err != nil {
 		redirectErr(w, r, "/skill", err)
 		return
 	}
 	redirectMsg(w, r, "/skill", "SKILL.md saved.")
+}
+
+// writeSkillFile saves SKILL.md into dir. While the bot's own skill folder
+// has none, the bot is using its built-in skill, so the built-in reference
+// files are written first: an edited SKILL.md then keeps them rather than
+// losing them all. A folder named in Settings → Skill folder is the user's,
+// and gets only the SKILL.md they saved.
+func writeSkillFile(st settings.Settings, dir, content string) error {
+	if st.Review.SkillDir == "" && !skill.HasSkillFile(dir) {
+		if err := skill.InstallBuiltin(dir); err != nil {
+			return err
+		}
+	}
+	return skill.WriteSkillFile(dir, content)
 }
 
 // ---------- activity ----------
