@@ -14,7 +14,7 @@ Covers `.c`, `.h`, `.cc`, `.cpp`, `.cxx`, `.hpp`, `.hh`, `.m`, `.mm` (plus `CMak
 
 ## Undefined behaviour
 - Null dereference; strict aliasing violations (type-punning through pointer casts); unaligned access.
-- Shifts by negative amounts or by at least the type width; sequence-point violations (`i = i++`).
+- Shifts by negative amounts or by at least the type width; unsequenced modifications (`i++ + i++` in any version; `i = i++` and `a[i] = i++` before C++17, which sequences the right side of an assignment first).
 - Data races (UB in the C++ memory model).
 - Calling a pure virtual function (directly or through a helper) from a constructor or destructor; deleting through a base pointer without a virtual destructor.
 - Not UB but often a bug: a non-pure virtual call in a constructor or destructor runs the class under construction's version, not the derived override. Flag it only when the code expects the derived one.

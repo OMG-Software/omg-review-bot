@@ -9,7 +9,7 @@ Covers `.sh`, `.bash`, `.zsh`, `.ps1`, `.psm1`, `.bat`, `.cmd`, scripts with she
 - Missing `set -eu` (plus `set -o pipefail` where the target shell supports it: bash, zsh, ksh, BusyBox ash) in scripts where failures should stop execution. Some `/bin/sh` implementations, such as older dash, reject `pipefail` and abort at that line, so in POSIX `#!/bin/sh` scripts check pipeline failures explicitly instead. `set -e` pitfalls: it doesn't trigger inside `if`, `&&`/`||` chains or some command substitutions.
 - Bashisms (`[[ ]]`, arrays, `local`, `${var//x/y}`) in scripts with `#!/bin/sh` (dash on Debian/Ubuntu).
 - `cd dir` without `|| exit` (later commands run in the wrong directory, which is dangerous with `rm`).
-- Parsing `ls` output; `for f in $(find …)` (breaks on spaces; use `find -print0 | xargs -0` or `while IFS= read -r`).
+- Parsing `ls` output; `for f in $(find …)` (breaks on spaces; use `find -exec … {} +`, `find -print0 | xargs -0` or `find -print0 | while IFS= read -r -d '' f`: a newline-delimited `read` loop still splits names that contain a newline).
 - `read` without `-r` (backslashes mangled).
 - `[ $x = y ]` with empty `$x` (syntax error); quote it: `[ "$x" = y ]`. Suggest `[[ ]]` only for bash/zsh/ksh scripts, never in `#!/bin/sh`.
 - Exit codes lost through pipes (without `pipefail`) or by `local var=$(cmd)` (masks the cmd's status).
