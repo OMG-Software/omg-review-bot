@@ -483,6 +483,20 @@ style) or `format` (Ollama). With it on, the model's reply is constrained to val
 
 ## The review skill
 
+The bot runs the review; the skill tells the model how to judge the code.
+
+| The bot | The skill |
+|---|---|
+| Fetches the PR's diff, changed files, earlier comments and the project's own rules | Says what to look for, most important first: correctness, security, compatibility, code quality, tests and docs |
+| Chooses which language files of the skill to send, from the PR's file types | Holds the checks for each language and kind of code (web requests, caches, money, migrations and so on) |
+| Gives the model read-only tools to open files and search the repository | Says how to use them: read definitions and callers, and prove each finding before reporting it |
+| Splits large PRs into parts, reviews each until nothing new turns up, and limits re-reviews to new changes | Says to work through the whole change before reporting, not stop at the first problems |
+| Sets the output format, the severity threshold and how many comments to post | Ranks each finding from P1 to P5 and explains it: what is wrong, why it matters, how to fix it |
+| Posts the review, holds back findings over the limit, resolves fixed threads, approves or requests changes | — |
+
+Where the two overlap, the bot wins: its prompt overrides any report format or finding limit a
+skill describes. [How it works](#how-it-works) has the bot's side in detail.
+
 The built-in skill lives in `internal/skill/builtin/code-change-review-bot`, and `UPSTREAM` next
 to it records the commit it was copied from. To refresh it, run
 `internal/skill/builtin/update.sh` (optionally with a branch, tag or commit), review the diff and
