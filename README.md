@@ -643,8 +643,8 @@ event checks it for replies, so polling only catches anything missed.
    clone is removed when its PR is closed (merged or not), or once its branch has had no new
    commit for 24 hours (counted from the head commit's date, and from each push the bot sees),
    whichever comes first; one a review is using goes when that review ends. A removal that fails
-   is tried again every 5 minutes, and clones left when the bot stopped are removed when it
-   starts. Without a clone (no `git`, or the fetch failed, which
+   is tried again every 5 minutes (with clones off too), and clones left when the bot stopped
+   are removed when it starts. Without a clone (no `git`, or the fetch failed, which
    the PR's log says), the tools read through the API: a search then covers at most 300 files,
    and one review reads at most 1,000 files. The review's ignore patterns keep files out of the review, not out of reach: a search
    skips them unless the model gives a path pattern, and `read_file` opens any file, so the

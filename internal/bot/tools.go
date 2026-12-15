@@ -370,6 +370,10 @@ func (rt *repoTools) readFile(ctx context.Context, ref, path string, from, to, l
 		return "Error: give a file path."
 	}
 	content, err := rt.file(ctx, ref, path)
+	if errors.Is(err, errTooLarge) && rt.local.has(ref) {
+		// Too large to hold whole: the lines asked for are read as it streams.
+		return rt.readLarge(ctx, ref, path, from, to, limit)
+	}
 	if err != nil {
 		if isNoFile(err) {
 			return fmt.Sprintf("Error: %s does not exist at this version. list_files shows the paths that do.", path)
@@ -387,28 +391,55 @@ func (rt *repoTools) readFile(ctx context.Context, ref, path string, from, to, l
 	}
 	lines := fileLines(content)
 	from = max(from, 1)
-	if to <= 0 || to > len(lines) {
-		to = len(lines)
+	return renderLines(path, len(lines), from, to, func(i int) (string, bool) { return lines[i-1], true }, limit)
+}
+
+// readLarge is readFile for a file of the clone too large to hold whole: it
+// keeps only the lines asked for, as many as can be shown.
+func (rt *repoTools) readLarge(ctx context.Context, ref, path string, from, to, limit int) string {
+	from = max(from, 1)
+	kept, total, binary, err := rt.local.readRange(ctx, ref, path, from, to, limit)
+	switch {
+	case err != nil:
+		return fmt.Sprintf("Error: couldn't read %s.", path)
+	case binary:
+		return fmt.Sprintf("%s is a binary file.", path)
+	}
+	return renderLines(path, total, from, to, func(i int) (string, bool) {
+		if k := i - from; k < len(kept) {
+			return kept[k], true
+		}
+		return "", false
+	}, limit)
+}
+
+// renderLines shows lines from..to (to 0 or less: the end) of a file of total
+// lines, numbered, in at most about limit characters. line gives line i, or
+// false if it wasn't kept (only past what limit can show).
+func renderLines(path string, total, from, to int, line func(i int) (string, bool), limit int) string {
+	if to <= 0 || to > total {
+		to = total
 	}
 	if from > to {
-		return fmt.Sprintf("%s has %d lines.", path, len(lines))
+		return fmt.Sprintf("%s has %d lines.", path, total)
 	}
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "%s (%d lines)\n", path, len(lines))
+	fmt.Fprintf(&sb, "%s (%d lines)\n", path, total)
 	for i := from; i <= to; i++ {
-		l := fmt.Sprintf("%5d | %s\n", i, lines[i-1])
+		text, ok := line(i)
+		l := fmt.Sprintf("%5d | %s\n", i, text)
 		if i == from && sb.Len()+len(l) > limit-120 {
 			// One line too long to show whole: show its start, and go on
 			// from the next.
 			fmt.Fprintf(&sb, "%s\n(line %d is too long to show whole", textutil.Truncate(strings.TrimSuffix(l, "\n"), max(limit-sb.Len()-200, 40)), i)
-			if i < len(lines) {
+			if i < total {
 				fmt.Fprintf(&sb, ": ask for start_line %d to read on", i+1)
 			}
 			sb.WriteString(")\n")
 			break
 		}
-		if sb.Len()+len(l) > limit-120 {
-			fmt.Fprintf(&sb, "(stopped at line %d of %d to fit: ask for start_line %d to read on)\n", i-1, len(lines), i)
+		if !ok || sb.Len()+len(l) > limit-120 {
+			fmt.Fprintf(&sb, "(stopped at line %d of %d to fit: ask for start_line %d to read on)\n", i-1, total, i)
 			break
 		}
 		sb.WriteString(l)

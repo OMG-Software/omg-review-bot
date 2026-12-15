@@ -2,6 +2,7 @@ package bot
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/base64"
 	"errors"
@@ -40,9 +41,11 @@ const (
 	// gitWaitDelay is how long a git command's output is waited for once its
 	// deadline has passed (a transport helper can hold the pipe open).
 	gitWaitDelay = 2 * time.Second
-	// maxLocalRead is the largest file read from a clone, as through the API.
-	maxLocalRead = 64 << 20
 )
+
+// maxLocalRead is the largest file read whole from a clone, as through the
+// API; a larger one is streamed for the lines asked (readRange). Tests lower it.
+var maxLocalRead = 64 << 20
 
 // minGitVersion is the oldest git that takes the settings clones need from
 // the environment: GIT_CONFIG_COUNT (2.31) and GIT_CONFIG_GLOBAL (2.32).
@@ -78,6 +81,12 @@ type cloneManager struct {
 	// undeleted holds directories whose removal failed, retried at each
 	// sweep. They belong to no clone: no review uses them again.
 	undeleted map[string]bool
+	// mine holds the clone directories this run made and hasn't removed;
+	// anything else in root is left from an earlier run.
+	mine map[string]bool
+	// rescan: root couldn't be emptied at start, nor listed, so the next
+	// sweep looks again for what an earlier run left.
+	rescan bool
 }
 
 // prClone is one pull request's clone.
@@ -99,6 +108,7 @@ func newCloneManager(dataDir string) *cloneManager {
 		logf:      func(string, string, int, string, ...any) {},
 		clones:    map[string]*prClone{},
 		undeleted: map[string]bool{},
+		mine:      map[string]bool{},
 		remote: func(ctx context.Context, cl *github.Client, repo string) (string, string, error) {
 			if cl == nil {
 				return "", "", errClonesOff
@@ -111,16 +121,15 @@ func newCloneManager(dataDir string) *cloneManager {
 		},
 	}
 	if dataDir == "" {
+		m.root = ""
 		return m // off: there's nowhere to keep them
 	}
 	// No clone outlives the run that made it: one left by a run that ended
 	// can't be timed, so it goes now (or is fetched again when needed). What
-	// can't be removed now is retried at each sweep.
-	if err := removeTree(m.root); err != nil {
-		entries, _ := os.ReadDir(m.root)
-		for _, e := range entries {
-			m.undeleted[filepath.Join(m.root, e.Name())] = true
-		}
+	// can't be removed now is retried at each sweep, with clones on or off.
+	if removeTree(m.root) != nil {
+		m.rescan = true
+		m.findLeftovers()
 	}
 	if git, err := exec.LookPath("git"); err == nil && gitVersionOK(git) {
 		m.git = git
@@ -152,6 +161,34 @@ func versionAtLeast(out string, min [2]int) bool {
 		return false
 	}
 	return major > min[0] || major == min[0] && minor >= min[1]
+}
+
+// findLeftovers queues for removal what root holds that this run didn't
+// make. If root can't be listed, it's looked at again at the next sweep.
+func (m *cloneManager) findLeftovers() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.rescan {
+		return
+	}
+	entries, err := os.ReadDir(m.root)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return
+	}
+	for _, e := range entries {
+		if dir := filepath.Join(m.root, e.Name()); !m.mine[dir] {
+			m.undeleted[dir] = true
+		}
+	}
+	m.rescan = false
+}
+
+// gone records that dir was removed.
+func (m *cloneManager) gone(dir string) {
+	m.mu.Lock()
+	delete(m.undeleted, dir)
+	delete(m.mine, dir)
+	m.mu.Unlock()
 }
 
 // on reports whether local clones are used.
@@ -218,12 +255,16 @@ func (m *cloneManager) prepare(ctx context.Context, cl *github.Client, c *prClon
 		if err != nil {
 			return nil, err
 		}
+		m.mu.Lock()
+		m.mine[d] = true
+		m.mu.Unlock()
 		if _, err := m.run(ctx, d, nil, "init", "--bare", "--quiet", d); err != nil {
 			m.remove(c, d, "")
 			return nil, fmt.Errorf("git init: %w", err)
 		}
 		m.mu.Lock()
 		c.dir, dir = d, d
+		m.mine[d] = true
 		m.mu.Unlock()
 	}
 	var missing []string
@@ -344,11 +385,12 @@ func (m *cloneManager) sweep() {
 	if m == nil {
 		return
 	}
-	type gone struct {
+	type doomedDir struct {
 		c   *prClone
 		dir string
 	}
-	var rm []gone
+	m.findLeftovers()
+	var rm []doomedDir
 	m.mu.Lock()
 	var retry []string
 	for dir := range m.undeleted {
@@ -358,16 +400,14 @@ func (m *cloneManager) sweep() {
 		if m.expired(c) {
 			m.doom(c)
 			if dir := m.takeDir(c); dir != "" {
-				rm = append(rm, gone{c, dir})
+				rm = append(rm, doomedDir{c, dir})
 			}
 		}
 	}
 	m.mu.Unlock()
 	for _, dir := range retry {
 		if removeTree(dir) == nil {
-			m.mu.Lock()
-			delete(m.undeleted, dir)
-			m.mu.Unlock()
+			m.gone(dir)
 		}
 	}
 	for _, g := range rm {
@@ -390,7 +430,9 @@ func (m *cloneManager) closeAll() {
 	}
 	m.mu.Unlock()
 	for _, dir := range rm {
-		if removeTree(dir) != nil {
+		if removeTree(dir) == nil {
+			m.gone(dir)
+		} else {
 			// The next start removes the clones folder; until then it's
 			// listed for any sweep that still runs.
 			m.mu.Lock()
@@ -400,9 +442,10 @@ func (m *cloneManager) closeAll() {
 	}
 }
 
-// janitor sweeps the clones until ctx ends, then removes them all.
+// janitor sweeps the clones until ctx ends, then removes them all. It runs
+// with clones off too, to retry removing what an earlier run left.
 func (m *cloneManager) janitor(ctx context.Context) {
-	if !m.on() {
+	if m == nil || m.root == "" {
 		return
 	}
 	t := time.NewTicker(cloneSweepEvery)
@@ -455,6 +498,7 @@ func (m *cloneManager) remove(c *prClone, dir, why string) {
 		m.mu.Unlock()
 		return
 	}
+	m.gone(dir)
 	if why != "" {
 		m.logf("info", c.repo, c.number, "removed the local clone: %s", why)
 	}
@@ -682,6 +726,67 @@ func (l *localRepo) readEach(ctx context.Context, ref string, paths []string, ma
 		return readErr
 	}
 	return cmd.Wait()
+}
+
+// readRange streams one file of commit ref, for a file too large to read
+// whole (see maxLocalRead): it keeps lines from..to (1-based; to 0 or less
+// for the end), each cut to budget bytes, while those kept come to at most
+// about budget, and counts every line, as fileLines would. binary is whether
+// the file holds a NUL byte.
+func (l *localRepo) readRange(ctx context.Context, ref, path string, from, to, budget int) (kept []string, total int, binary bool, err error) {
+	if path == "" || strings.ContainsAny(path, "\n\x00") || hasDotDot(path) {
+		return nil, 0, false, errNoFile
+	}
+	ctx, cancel := context.WithTimeout(ctx, cloneGitTime)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, l.m.git, "--git-dir="+l.dir, "cat-file", "blob", ref+":"+path)
+	cmd.WaitDelay = gitWaitDelay
+	cmd.Env = l.m.env(nil)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, 0, false, err
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, 0, false, err
+	}
+	r := bufio.NewReaderSize(stdout, 64<<10)
+	used := 0
+	var cur []byte // the line being read, cut to budget
+	partial := false
+	for {
+		chunk, rerr := r.ReadSlice('\n')
+		if bytes.IndexByte(chunk, 0) >= 0 {
+			binary = true
+		}
+		if room := budget - len(cur); room > 0 {
+			cur = append(cur, chunk[:min(len(chunk), room)]...)
+		}
+		partial = partial || len(chunk) > 0
+		if errors.Is(rerr, bufio.ErrBufferFull) {
+			continue // the same line goes on
+		}
+		if ended := len(chunk) > 0 && chunk[len(chunk)-1] == '\n'; ended || (rerr != nil && partial) {
+			total++
+			if total >= from && (to <= 0 || total <= to) && used < budget {
+				line := strings.TrimSuffix(strings.TrimSuffix(string(cur), "\n"), "\r")
+				kept = append(kept, line)
+				used += len(line) + 10 // and its number
+			}
+			cur, partial = cur[:0], false
+		}
+		if rerr != nil {
+			if rerr == io.EOF {
+				break
+			}
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			return nil, 0, false, fmt.Errorf("git cat-file: %w", rerr)
+		}
+	}
+	if err := cmd.Wait(); err != nil {
+		return nil, 0, false, err
+	}
+	return kept, total, binary, nil
 }
 
 // hasDotDot reports whether a repository path climbs out with "..".

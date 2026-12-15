@@ -474,3 +474,81 @@ func TestFailedRemovalIsRetried(t *testing.T) {
 		t.Error("the sweep didn't retry the removal")
 	}
 }
+
+// read_file on a file too large to hold whole streams the lines asked for,
+// and counts its lines as for any other file.
+func TestReadFileStreamsALargeFilesLines(t *testing.T) {
+	ctx := context.Background()
+	var big strings.Builder
+	for i := 1; i <= 500; i++ {
+		fmt.Fprintf(&big, "line %d of the big file\r\n", i)
+	}
+	src := newSrcRepo(t, map[string]string{"big.txt": big.String(), "blob.bin": strings.Repeat("a\x00b\n", 1000)}, time.Time{})
+	m := testClones(t, src, nil)
+	lr, release, err := m.acquire(ctx, nil, "acme/web", 7, src.head, src.base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	old := maxLocalRead
+	maxLocalRead = 1000
+	t.Cleanup(func() { maxLocalRead = old })
+	rt := &repoTools{repo: "acme/web", head: src.head, base: src.base, local: lr,
+		cache: &toolCache{files: map[string]toolFile{}, trees: map[string]toolTree{}}}
+	out := rt.readFile(ctx, src.head, "big.txt", 250, 252, 20000)
+	want := "big.txt (500 lines)\n  250 | line 250 of the big file\n  251 | line 251 of the big file\n  252 | line 252 of the big file\n"
+	if out != want {
+		t.Errorf("range of a large file:\n%q\nwant\n%q", out, want)
+	}
+	// Past what fits, it stops and says where to go on.
+	out = rt.readFile(ctx, src.head, "big.txt", 1, 0, 600)
+	if !strings.Contains(out, "    1 | line 1 of the big file") || !strings.Contains(out, "of 500 to fit: ask for start_line") {
+		t.Errorf("a large file read from the start:\n%s", out)
+	}
+	if out := rt.readFile(ctx, src.head, "big.txt", 600, 0, 20000); out != "big.txt has 500 lines." {
+		t.Errorf("a range past the end: %q", out)
+	}
+	if out := rt.readFile(ctx, src.head, "blob.bin", 1, 0, 20000); out != "blob.bin is a binary file." {
+		t.Errorf("a large binary file: %q", out)
+	}
+}
+
+// What an earlier run left and couldn't be removed at start, even when the
+// folder couldn't be listed then, is removed by a later sweep, with clones
+// off too; this run's own clones are left alone.
+func TestLeftoversAreRetriedWithClonesOff(t *testing.T) {
+	dataDir := t.TempDir()
+	m := newCloneManager(dataDir)
+	m.git = "" // clones off: the sweeps still run
+	root := m.root
+	// A folder that can't be listed keeps the look for leftovers pending.
+	if err := os.WriteFile(root, []byte("not a folder"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m.rescan = true
+	m.sweep()
+	if !m.rescan {
+		t.Fatal("a folder that couldn't be listed was taken as looked at")
+	}
+	if err := os.Remove(root); err != nil {
+		t.Fatal(err)
+	}
+	left := filepath.Join(root, "acme_web-7-123")
+	mine := filepath.Join(root, "acme_web-8-456")
+	for _, d := range []string{filepath.Join(left, "objects"), mine} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m.mine[mine] = true
+	m.sweep()
+	if exists(left) {
+		t.Error("the sweep didn't remove what the earlier run left")
+	}
+	if !exists(mine) {
+		t.Error("the sweep removed this run's own clone")
+	}
+	if m.rescan || len(m.undeleted) != 0 {
+		t.Errorf("after the sweep: rescan %v, queued %v", m.rescan, m.undeleted)
+	}
+}
