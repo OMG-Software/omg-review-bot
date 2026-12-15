@@ -264,7 +264,7 @@ func (rt *repoTools) readLocal(ctx context.Context, ref, path string) (content s
 		return "", nil, false
 	}
 	content, err = rt.local.read(ctx, ref, path)
-	if err != nil && !errors.Is(err, errNoFile) {
+	if err != nil && !errors.Is(err, errNoFile) && !errors.Is(err, errTooLarge) {
 		return "", nil, false
 	}
 	return content, err, true
@@ -311,7 +311,18 @@ func (c *toolCache) release(key string, done chan struct{}) {
 // of the review: contents, or a definite miss. Anything else (rate limits,
 // server errors, a cancelled review) might go away, so the next read retries.
 func settled(err error) bool {
-	return err == nil || isNoFile(err)
+	return err == nil || isNoFile(err) || errors.Is(err, errTooLarge)
+}
+
+// knownSize is a file's size from the review's clone, without reading it;
+// ok is false without a clone holding ref, or with no such file.
+func (rt *repoTools) knownSize(ctx context.Context, ref, path string) (size int, ok bool) {
+	if !rt.local.has(ref) {
+		return 0, false
+	}
+	t := rt.tree(ctx, ref)
+	size, ok = t.sizes[path]
+	return size, ok && t.err == nil
 }
 
 // isNoFile reports whether a read found no such file: a 404 from the API, or
@@ -365,6 +376,9 @@ func (rt *repoTools) readFile(ctx context.Context, ref, path string, from, to, l
 		}
 		if errors.Is(err, errReadBudget) {
 			return fmt.Sprintf("Error: this review has read as many files as it may (%d), so %s can't be read. Files already read can still be read again: work from those.", maxReviewFetches, path)
+		}
+		if errors.Is(err, errTooLarge) {
+			return fmt.Sprintf("Error: %s is too large to read (over %d MB).", path, maxLocalRead>>20)
 		}
 		return fmt.Sprintf("Error: couldn't read %s.", path)
 	}
@@ -491,11 +505,16 @@ func (rt *repoTools) search(ctx context.Context, ref, pattern, glob string) stri
 		spent bool // not read: the review's reads are used up
 	}
 	results := make([]hit, len(cands))
-	match := func(i int, content string) {
+	// match counts a file's matching lines and keeps the first ones shown.
+	// room is how many more a file may keep: a clone's files are read one
+	// after another, in order, so all of them share the maxSearchHits that
+	// can be shown; the API's are read at once, so each keeps that many.
+	match := func(i int, content string, room *int) {
 		for n, l := range strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n") {
 			if re.MatchString(l) {
-				if results[i].count < maxSearchHits {
+				if *room > 0 {
 					results[i].lines = append(results[i].lines, fmt.Sprintf("%s:%d: %s", cands[i], n+1, textutil.Truncate(strings.TrimSpace(l), 240)))
+					*room--
 				}
 				results[i].count++
 			}
@@ -506,6 +525,7 @@ func (rt *repoTools) search(ctx context.Context, ref, pattern, glob string) stri
 		// known from the listing and never read.
 		var paths []string
 		var idx []int
+		room := maxSearchHits
 		for i, p := range cands {
 			if t.sizes[p] > maxToolFileBytes {
 				results[i].read, results[i].large = true, true
@@ -519,7 +539,7 @@ func (rt *repoTools) search(ctx context.Context, ref, pattern, glob string) stri
 			results[i].read = err == nil || errors.Is(err, errTooLarge)
 			results[i].large = errors.Is(err, errTooLarge)
 			if err == nil && !isBinary(content) {
-				match(i, content)
+				match(i, content, &room)
 			}
 		})
 		if err != nil && ctx.Err() == nil {
@@ -549,7 +569,8 @@ func (rt *repoTools) search(ctx context.Context, ref, pattern, glob string) stri
 				if err != nil || isBinary(content) {
 					return
 				}
-				match(i, content)
+				room := maxSearchHits
+				match(i, content, &room)
 			}()
 		}
 		wg.Wait()

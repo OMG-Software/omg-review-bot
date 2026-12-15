@@ -97,12 +97,20 @@ func (b *Bot) recheckHeld(ctx context.Context, st settings.Settings, lc llm.Clie
 		old := f.SeenPath
 		changed, moved := diffs(f.Seen)
 		f, inPR, keep := status.place(f, changed, moved)
-		if !inPR {
+		switch {
+		case !inPR && !f.Repo:
 			if keep { // unchecked, and posted as a note
 				kept = append(kept, f)
 			}
 			continue
+		case !inPR && changed == nil:
+			// On a file outside the PR (see blastPass), and with no way to
+			// tell whether it changed since: kept unchecked.
+			kept = append(kept, f)
+			continue
 		}
+		// Here a finding on a file outside the PR is checked like one in it:
+		// against the file at head, if it changed since.
 		if changed != nil && !changed[f.Path] && !changed[old] {
 			f.Seen = head // the file hasn't changed since, so the line holds
 			kept = append(kept, f)
@@ -127,6 +135,18 @@ func (b *Bot) recheckHeld(ctx context.Context, st settings.Settings, lc llm.Clie
 			unchecked += len(fs)
 		}
 		content, err := rt.file(ctx, head, path)
+		if err != nil && isNoFile(err) {
+			// The file is gone: a finding found outside the PR goes with it.
+			var rest []finding
+			for _, f := range fs {
+				if !f.Repo {
+					rest = append(rest, f)
+				}
+			}
+			if fs = rest; len(fs) == 0 {
+				continue
+			}
+		}
 		if err != nil {
 			skip(fmt.Sprintf("couldn't read the file: %v", err))
 			continue
@@ -312,6 +332,11 @@ func (s prFiles) place(f finding, changed map[string]bool, moved map[string]stri
 	}
 	if s.inPR(f.Path) {
 		return f, true, true
+	}
+	if f.Repo {
+		// Found outside the PR (see blastPass): the PR not changing the file
+		// says nothing about whether the problem is still there.
+		return f, false, s.status[f.Path] != "removed"
 	}
 	return f, false, changed == nil && s.status[f.Path] != "removed"
 }

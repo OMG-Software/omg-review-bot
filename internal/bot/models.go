@@ -570,7 +570,9 @@ func collateFindings(p plan, lists [][]finding) []finding {
 	for li, l := range lists {
 	next:
 		for _, f := range l {
-			f.Path = matchPath(p.files, f.Path)
+			if !f.Repo { // a repository path stays as it is (see existingPaths)
+				f.Path = matchPath(p.files, f.Path)
+			}
 			f.Severity = normSeverity(f.Severity)
 			for k := range out {
 				g := &out[k]

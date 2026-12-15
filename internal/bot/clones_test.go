@@ -27,7 +27,15 @@ func gitIn(t *testing.T, dir string, env []string, args ...string) string {
 	t.Helper()
 	cmd := exec.Command("git", args...)
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull,
+	// The caller's GIT_* settings (GIT_DIR, GIT_INDEX_FILE...) would point the
+	// fixture's commands elsewhere: they're left out, as for the bot's own.
+	var base []string
+	for _, e := range os.Environ() {
+		if !strings.HasPrefix(strings.ToUpper(e), "GIT_") {
+			base = append(base, e)
+		}
+	}
+	cmd.Env = append(base, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull,
 		"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.com", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@example.com")
 	cmd.Env = append(cmd.Env, env...)
 	out, err := cmd.CombinedOutput()
@@ -125,7 +133,7 @@ func TestCloneReadsTheReviewsCommits(t *testing.T) {
 	if c, err := lr.read(ctx, src.base, "main.go"); err != nil || strings.Contains(c, "println") {
 		t.Errorf("base main.go = %q, %v", c, err)
 	}
-	for _, p := range []string{"nope.go", "pkg", "../main.go", "pkg/../main.go", "a\nb"} {
+	for _, p := range []string{"nope.go", "missing file.go", "pkg", "../main.go", "pkg/../main.go", "a\nb"} {
 		if _, err := lr.read(ctx, src.head, p); !errors.Is(err, errNoFile) {
 			t.Errorf("read(%q) = %v, want errNoFile", p, err)
 		}
@@ -354,5 +362,115 @@ func TestToolsSearchTheWholeCloneWithoutTheAPI(t *testing.T) {
 	}
 	if rt.cache.fetches != 0 {
 		t.Errorf("%d reads went to the API", rt.cache.fetches)
+	}
+}
+
+func TestGitVersionCheck(t *testing.T) {
+	for out, want := range map[string]bool{
+		"git version 2.56.1\n":               true,
+		"git version 2.32.0":                 true,
+		"git version 2.31.8":                 false,
+		"git version 3.0":                    true,
+		"git version 1.9.5":                  false,
+		"git version 2.39.5 (Apple Git-154)": true,
+		"git version 2.45.1.windows.1":       true,
+		"something else":                     false,
+	} {
+		if got := versionAtLeast(out, minGitVersion); got != want {
+			t.Errorf("versionAtLeast(%q) = %v, want %v", out, got, want)
+		}
+	}
+}
+
+// A search keeps at most maxSearchHits lines across all the files it reads
+// from a clone, and still counts every match.
+func TestLocalSearchKeepsOnlyTheHitsItShows(t *testing.T) {
+	ctx := context.Background()
+	extra := map[string]string{}
+	for i := range 50 {
+		extra[fmt.Sprintf("hits/f%02d.go", i)] = strings.Repeat("hit\n", 10)
+	}
+	src := newSrcRepo(t, extra, time.Time{})
+	m := testClones(t, src, nil)
+	lr, release, err := m.acquire(ctx, nil, "acme/web", 7, src.head, src.base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	rt := &repoTools{repo: "acme/web", head: src.head, base: src.base, local: lr,
+		cache: &toolCache{files: map[string]toolFile{}, trees: map[string]toolTree{}}}
+	out := rt.search(ctx, src.head, "^hit$", "hits/**")
+	if n := strings.Count(out, ": hit\n"); n != maxSearchHits {
+		t.Errorf("search showed %d hits, want %d", n, maxSearchHits)
+	}
+	if !strings.Contains(out, "...and 420 more matches") || !strings.Contains(out, "hits/f00.go:1:") {
+		t.Errorf("search output:\n%s", out)
+	}
+}
+
+// A file over the read limit is refused before it's read into memory.
+func TestCloneReadIsBounded(t *testing.T) {
+	ctx := context.Background()
+	src := newSrcRepo(t, map[string]string{"big.txt": strings.Repeat("x", 3000)}, time.Time{})
+	m := testClones(t, src, nil)
+	lr, release, err := m.acquire(ctx, nil, "acme/web", 7, src.head, src.base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	var got error
+	if err := lr.readEach(ctx, src.head, []string{"big.txt"}, 2000, func(_ int, _ string, err error) { got = err }); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(got, errTooLarge) {
+		t.Errorf("reading past the limit = %v, want errTooLarge", got)
+	}
+	rt := &repoTools{repo: "acme/web", head: src.head, base: src.base, local: lr,
+		cache: &toolCache{files: map[string]toolFile{}, trees: map[string]toolTree{}}}
+	if size, ok := rt.knownSize(ctx, src.head, "big.txt"); !ok || size != 3000 {
+		t.Errorf("knownSize = %d, %v", size, ok)
+	}
+}
+
+// A clone whose removal failed is retried at the next sweep, and isn't
+// offered to a review again.
+func TestFailedRemovalIsRetried(t *testing.T) {
+	ctx := context.Background()
+	src := newSrcRepo(t, nil, time.Time{})
+	m := testClones(t, src, nil)
+	lr, release, err := m.acquire(ctx, nil, "acme/web", 7, src.head, src.base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release()
+	// Removal fails while the folder holding the clone can't be written.
+	if err := os.Chmod(m.root, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(m.root, 0o700) })
+	m.drop("acme/web", 7)
+	if !exists(lr.dir) {
+		t.Skip("the clone could be removed from a read-only folder (running as root?)")
+	}
+	m.mu.Lock()
+	queued := m.undeleted[lr.dir]
+	m.mu.Unlock()
+	if !queued {
+		t.Fatal("the failed removal wasn't kept for a retry")
+	}
+	if err := os.Chmod(m.root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	fresh, release2, err := m.acquire(ctx, nil, "acme/web", 7, src.head, src.base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release2()
+	if fresh.dir == lr.dir {
+		t.Error("a review was given the clone waiting for removal")
+	}
+	m.sweep()
+	if exists(lr.dir) {
+		t.Error("the sweep didn't retry the removal")
 	}
 }

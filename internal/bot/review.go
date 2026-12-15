@@ -57,6 +57,12 @@ type finding struct {
 	// on a serious finding outside the code changed since the last review
 	// (see keepOutsideRank); like Seen, it's never taken from a model.
 	Note bool `json:"note,omitempty"`
+	// Repo: found by the pass over the code the change didn't change (see
+	// blastPass), so Path is a repository path, kept as written rather than
+	// matched onto a file of the diff, and the finding stands while that
+	// file is in the repository, in the PR or not (see recheckHeld). Set by
+	// the bot, never taken from a model.
+	Repo bool `json:"repo,omitempty"`
 }
 
 // keepOutsideRank is the least severe level (as a rank) at which a
@@ -547,6 +553,10 @@ func (b *Bot) addFileContents(ctx context.Context, rt *repoTools, p *plan, files
 				break
 			}
 			if added[path] {
+				continue
+			}
+			// A clone knows each file's size, so one that can't fit isn't read.
+			if size, ok := rt.knownSize(ctx, rt.head, path); ok && size >= room {
 				continue
 			}
 			content, err := rt.file(ctx, rt.head, path)
@@ -1245,9 +1255,11 @@ func (b *Bot) reviewPass(ctx context.Context, st settings.Settings, pr *store.PR
 	}()
 	// take adds what a model reported to the review, and says how many of its
 	// findings are new at a level that sends the part through another pass.
-	take := func(out modelOutput) (fresh int) {
+	// wide: the findings are from blastPass, which set their Repo itself.
+	take := func(out modelOutput, wide bool) (fresh int) {
 		for _, f := range out.Comments {
 			f.Seen, f.SeenPath, f.Note = "", "", false // set by the bot, not by the model
+			f.Repo = wide && f.Repo
 			f, ok := normFinding(p, f)
 			if !ok {
 				continue
@@ -1341,7 +1353,7 @@ func (b *Bot) reviewPass(ctx context.Context, st settings.Settings, pr *store.PR
 				counted = true
 				b.partDone(pr)
 			}
-			if fresh := take(out); fresh == 0 && pass >= minPasses(bt, in.scope) {
+			if fresh := take(out, false); fresh == 0 && pass >= minPasses(bt, in.scope) {
 				break
 			}
 		}
@@ -1383,7 +1395,7 @@ func blastLook(p plan, scope *reviewScope) bool {
 // outside the diff is posted in the review's body (prepareFindings). A
 // finding on a file the repository doesn't have is dropped.
 func (b *Bot) blastPass(ctx context.Context, st settings.Settings, pr *store.PR, lc modelClient, many bool,
-	p plan, in reviewInputs, all []finding, ps *reviewPass, raw *strings.Builder, take func(modelOutput) int) {
+	p plan, in reviewInputs, all []finding, ps *reviewPass, raw *strings.Builder, take func(modelOutput, bool) int) {
 	label := "the code that relies on the change"
 	if many {
 		label = lc.Label() + ", " + label
@@ -1410,11 +1422,15 @@ func (b *Bot) blastPass(ctx context.Context, st settings.Settings, pr *store.PR,
 		return
 	}
 	out.Comments = b.existingPaths(ctx, in.rt, p, out.Comments, raw)
-	take(out)
+	take(out, true)
 }
 
 // existingPaths keeps the findings on a file of the diff or of the repository
-// at the head commit, with the path written as the repository has it.
+// at the head commit, with the path written as the repository has it, and
+// marks them Repo. A path the repository or the diff has exactly is kept as it
+// is: matching by suffix would move a finding on unchanged pkg/foo.go onto a
+// changed foo.go. Only a path found in neither is matched by suffix onto a
+// file of the diff.
 func (b *Bot) existingPaths(ctx context.Context, rt *repoTools, p plan, fs []finding, raw *strings.Builder) []finding {
 	t := rt.tree(ctx, rt.head)
 	have := make(map[string]bool, len(t.paths))
@@ -1423,16 +1439,19 @@ func (b *Bot) existingPaths(ctx context.Context, rt *repoTools, p plan, fs []fin
 	}
 	var kept []finding
 	for _, f := range fs {
-		f.Path = matchPath(p.files, f.Path)
-		if _, inDiff := p.files[f.Path]; !inDiff {
-			f.Path = cleanRepoPath(strings.Trim(f.Path, "`"))
+		exact := cleanRepoPath(strings.Trim(strings.TrimSpace(f.Path), "`"))
+		if _, inDiff := p.files[exact]; inDiff || have[exact] {
+			f.Path = exact
+		} else if f.Path = matchPath(p.files, f.Path); p.files[f.Path] == nil {
+			f.Path = exact
 			// A listing that failed or was cut short can't say a file is
 			// missing, so the finding stays.
-			if t.err == nil && !t.truncated && !have[f.Path] {
+			if t.err == nil && !t.truncated {
 				fmt.Fprintf(raw, "finding on %s left out: the repository has no such file\n", textutil.Truncate(f.Path, 200))
 				continue
 			}
 		}
+		f.Repo = true
 		kept = append(kept, f)
 	}
 	return kept
@@ -1493,7 +1512,7 @@ func passHeader(label string, took time.Duration, u llm.Response) string {
 // cross-part integration as what remained unchecked. A failed pass keeps what
 // the parts found, as a failed later pass of a part does.
 func (b *Bot) integrationPass(ctx context.Context, st settings.Settings, pr *store.PR, lc modelClient, many bool,
-	p plan, in reviewInputs, all []finding, ps *reviewPass, raw *strings.Builder, take func(modelOutput) int) {
+	p plan, in reviewInputs, all []finding, ps *reviewPass, raw *strings.Builder, take func(modelOutput, bool) int) {
 	label := fmt.Sprintf("how the %d parts fit together", len(p.batches))
 	if many {
 		label = lc.Label() + ", " + label
@@ -1519,7 +1538,7 @@ func (b *Bot) integrationPass(ctx context.Context, st settings.Settings, pr *sto
 		b.logf("warn", pr.Repo, pr.Number, "the review of how the parts fit together by %s failed, so the review has only what the parts found: %v", lc.Label(), err)
 		return
 	}
-	take(out)
+	take(out, false)
 }
 
 // reviewEvent picks the review's event from the open findings: blocking at
@@ -1680,7 +1699,7 @@ func normFinding(p plan, f finding) (finding, bool) {
 	// A model's path may be loosely written; a held finding's (it has Seen)
 	// is a real file's name, and stays it even if the PR no longer shows
 	// that file: it's posted as a note rather than moved to a similar name.
-	if f.Seen == "" {
+	if f.Seen == "" && !f.Repo {
 		f.Path = matchPath(p.files, f.Path)
 	}
 	return f, f.Title != "" || f.Body != ""

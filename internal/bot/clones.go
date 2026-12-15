@@ -37,7 +37,17 @@ const (
 	cloneSweepEvery = 5 * time.Minute
 	cloneFetchTime  = 10 * time.Minute // one fetch of a review's commits
 	cloneGitTime    = 2 * time.Minute  // one local git command
+	// gitWaitDelay is how long a git command's output is waited for once its
+	// deadline has passed (a transport helper can hold the pipe open).
+	gitWaitDelay = 2 * time.Second
+	// maxLocalRead is the largest file read from a clone, as through the API.
+	maxLocalRead = 64 << 20
 )
+
+// minGitVersion is the oldest git that takes the settings clones need from
+// the environment: GIT_CONFIG_COUNT (2.31) and GIT_CONFIG_GLOBAL (2.32).
+// With an older one the tools read through the API.
+var minGitVersion = [2]int{2, 32}
 
 // errClonesOff: local clones aren't used (no git program, or the GitHub host
 // isn't one the bot fetches from over Git). Nothing to warn about.
@@ -65,6 +75,9 @@ type cloneManager struct {
 
 	mu     sync.Mutex
 	clones map[string]*prClone // by prNumberKey
+	// undeleted holds directories whose removal failed, retried at each
+	// sweep. They belong to no clone: no review uses them again.
+	undeleted map[string]bool
 }
 
 // prClone is one pull request's clone.
@@ -81,10 +94,11 @@ type prClone struct {
 
 func newCloneManager(dataDir string) *cloneManager {
 	m := &cloneManager{
-		root:   filepath.Join(dataDir, "clones"),
-		now:    time.Now,
-		logf:   func(string, string, int, string, ...any) {},
-		clones: map[string]*prClone{},
+		root:      filepath.Join(dataDir, "clones"),
+		now:       time.Now,
+		logf:      func(string, string, int, string, ...any) {},
+		clones:    map[string]*prClone{},
+		undeleted: map[string]bool{},
 		remote: func(ctx context.Context, cl *github.Client, repo string) (string, string, error) {
 			if cl == nil {
 				return "", "", errClonesOff
@@ -100,12 +114,44 @@ func newCloneManager(dataDir string) *cloneManager {
 		return m // off: there's nowhere to keep them
 	}
 	// No clone outlives the run that made it: one left by a run that ended
-	// can't be timed, so it goes now (or is fetched again when needed).
-	_ = removeTree(m.root)
-	if git, err := exec.LookPath("git"); err == nil {
+	// can't be timed, so it goes now (or is fetched again when needed). What
+	// can't be removed now is retried at each sweep.
+	if err := removeTree(m.root); err != nil {
+		entries, _ := os.ReadDir(m.root)
+		for _, e := range entries {
+			m.undeleted[filepath.Join(m.root, e.Name())] = true
+		}
+	}
+	if git, err := exec.LookPath("git"); err == nil && gitVersionOK(git) {
 		m.git = git
 	}
 	return m
+}
+
+// gitVersionOK reports whether the git program is minGitVersion or later.
+func gitVersionOK(git string) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, git, "version").Output()
+	return err == nil && versionAtLeast(string(out), minGitVersion)
+}
+
+// versionAtLeast reads "git version X.Y[.Z...]" and compares X.Y with min.
+func versionAtLeast(out string, min [2]int) bool {
+	f := strings.Fields(out)
+	if len(f) < 3 || f[0] != "git" || f[1] != "version" {
+		return false
+	}
+	parts := strings.SplitN(f[2], ".", 3)
+	if len(parts) < 2 {
+		return false
+	}
+	major, err1 := strconv.Atoi(parts[0])
+	minor, err2 := strconv.Atoi(parts[1])
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	return major > min[0] || major == min[0] && minor >= min[1]
 }
 
 // on reports whether local clones are used.
@@ -173,7 +219,7 @@ func (m *cloneManager) prepare(ctx context.Context, cl *github.Client, c *prClon
 			return nil, err
 		}
 		if _, err := m.run(ctx, d, nil, "init", "--bare", "--quiet", d); err != nil {
-			_ = removeTree(d)
+			m.remove(c, d, "")
 			return nil, fmt.Errorf("git init: %w", err)
 		}
 		m.mu.Lock()
@@ -304,6 +350,10 @@ func (m *cloneManager) sweep() {
 	}
 	var rm []gone
 	m.mu.Lock()
+	var retry []string
+	for dir := range m.undeleted {
+		retry = append(retry, dir)
+	}
 	for _, c := range m.clones {
 		if m.expired(c) {
 			m.doom(c)
@@ -313,6 +363,13 @@ func (m *cloneManager) sweep() {
 		}
 	}
 	m.mu.Unlock()
+	for _, dir := range retry {
+		if removeTree(dir) == nil {
+			m.mu.Lock()
+			delete(m.undeleted, dir)
+			m.mu.Unlock()
+		}
+	}
 	for _, g := range rm {
 		m.remove(g.c, g.dir, "no new commit for 24 hours")
 	}
@@ -333,7 +390,13 @@ func (m *cloneManager) closeAll() {
 	}
 	m.mu.Unlock()
 	for _, dir := range rm {
-		_ = removeTree(dir)
+		if removeTree(dir) != nil {
+			// The next start removes the clones folder; until then it's
+			// listed for any sweep that still runs.
+			m.mu.Lock()
+			m.undeleted[dir] = true
+			m.mu.Unlock()
+		}
 	}
 }
 
@@ -386,7 +449,10 @@ func (m *cloneManager) remove(c *prClone, dir, why string) {
 		return
 	}
 	if err := removeTree(dir); err != nil {
-		m.logf("warn", c.repo, c.number, "couldn't remove the local clone %s: %v", dir, err)
+		m.logf("warn", c.repo, c.number, "couldn't remove the local clone %s, so it's tried again at the next sweep: %v", dir, err)
+		m.mu.Lock()
+		m.undeleted[dir] = true
+		m.mu.Unlock()
 		return
 	}
 	if why != "" {
@@ -448,6 +514,7 @@ func (m *cloneManager) run(ctx context.Context, dir string, extra [][2]string, a
 		defer cancel()
 	}
 	cmd := exec.CommandContext(ctx, m.git, append([]string{"--git-dir=" + dir}, args...)...)
+	cmd.WaitDelay = gitWaitDelay
 	cmd.Env = m.env(extra)
 	out, err := cmd.Output()
 	if err != nil {
@@ -523,11 +590,12 @@ func (l *localRepo) tree(ctx context.Context, ref string) ([]github.TreeFile, er
 	return files, nil
 }
 
-// read returns one file of commit ref (errNoFile if there's none).
+// read returns one file of commit ref (errNoFile if there's none, errTooLarge
+// if it's over maxLocalRead).
 func (l *localRepo) read(ctx context.Context, ref, path string) (string, error) {
 	var content string
 	var rerr error
-	err := l.readEach(ctx, ref, []string{path}, -1, func(_ int, c string, err error) { content, rerr = c, err })
+	err := l.readEach(ctx, ref, []string{path}, maxLocalRead, func(_ int, c string, err error) { content, rerr = c, err })
 	if err != nil {
 		return "", err
 	}
@@ -536,9 +604,11 @@ func (l *localRepo) read(ctx context.Context, ref, path string) (string, error) 
 
 // readEach reads files of commit ref in one git process, calling fn with
 // each one's index in paths and its content, or errNoFile (not a file) or
-// errTooLarge (over maxBytes; -1 for no limit). An error ends the reading.
+// errTooLarge (over maxBytes, which is never read into memory). An error ends
+// the reading.
 func (l *localRepo) readEach(ctx context.Context, ref string, paths []string, maxBytes int, fn func(i int, content string, err error)) error {
-	var asked []int // the indexes sent to git, in order
+	var asked []int       // the indexes sent to git, in order
+	var requests []string // what was asked for each
 	var in strings.Builder
 	for i, p := range paths {
 		if p == "" || strings.ContainsAny(p, "\n\x00") || hasDotDot(p) {
@@ -546,6 +616,7 @@ func (l *localRepo) readEach(ctx context.Context, ref string, paths []string, ma
 			continue
 		}
 		asked = append(asked, i)
+		requests = append(requests, ref+":"+p)
 		in.WriteString(ref + ":" + p + "\n")
 	}
 	if len(asked) == 0 {
@@ -554,6 +625,7 @@ func (l *localRepo) readEach(ctx context.Context, ref string, paths []string, ma
 	ctx, cancel := context.WithTimeout(ctx, cloneGitTime)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, l.m.git, "--git-dir="+l.dir, "cat-file", "--batch")
+	cmd.WaitDelay = gitWaitDelay
 	cmd.Env = l.m.env(nil)
 	cmd.Stdin = strings.NewReader(in.String())
 	stdout, err := cmd.StdoutPipe()
@@ -565,16 +637,19 @@ func (l *localRepo) readEach(ctx context.Context, ref string, paths []string, ma
 	}
 	readErr := func() error {
 		r := bufio.NewReaderSize(stdout, 64<<10)
-		for _, i := range asked {
+		for k, i := range asked {
 			header, err := r.ReadString('\n')
 			if err != nil {
 				return fmt.Errorf("git cat-file: %w", err)
 			}
-			f := strings.Fields(header)
-			if len(f) == 2 && (f[1] == "missing" || f[1] == "ambiguous") {
+			// A miss repeats the request, which may hold spaces: it's
+			// matched whole, before the header is split into fields.
+			line := strings.TrimSuffix(header, "\n")
+			if line == requests[k]+" missing" || line == requests[k]+" ambiguous" {
 				fn(i, "", errNoFile)
 				continue
 			}
+			f := strings.Fields(line)
 			if len(f) != 3 {
 				return fmt.Errorf("git cat-file: unexpected %q", strings.TrimSpace(header))
 			}
@@ -582,7 +657,7 @@ func (l *localRepo) readEach(ctx context.Context, ref string, paths []string, ma
 			if err != nil || size < 0 {
 				return fmt.Errorf("git cat-file: unexpected %q", strings.TrimSpace(header))
 			}
-			if f[1] != "blob" || (maxBytes >= 0 && size > maxBytes) {
+			if f[1] != "blob" || size > maxBytes {
 				if _, err := io.CopyN(io.Discard, r, int64(size)+1); err != nil {
 					return fmt.Errorf("git cat-file: %w", err)
 				}

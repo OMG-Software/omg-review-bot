@@ -25,7 +25,7 @@ description: |-
 depends:
   - "@CA_PACKAGE@"
 
-# With git installed, reviews read each pull request from a local clone
+# With git 2.32 or later installed, reviews read each pull request from a local clone
 # (searching the whole repository); without it they read through the API.
 recommends:
   - git

@@ -48,11 +48,11 @@ Reply with a single JSON object and nothing else:
 {"summary": "...", "comments": [{"path": "...", "line": 123, "severity": "P1|P2|P3|P4|P5", "title": "...", "body": "..."}]}
 
 Rules:
-- "path" must be a file path exactly as shown after "### File:" in the diff.
-- "line" must be a line number printed in the left gutter of the diff for that file (the full file view uses the same numbers). Prefer lines marked "+" (added). Removed lines ("-") have no number and cannot be commented on.
+- "path" must be a file path exactly as shown after "### File:" in the diff, unless the request says a finding may be on another file of the repository: then it is that file's full path from the repository root.
+- "line" must be a line number printed in the left gutter of the diff for that file (the full file view uses the same numbers). Prefer lines marked "+" (added). Removed lines ("-") have no number and cannot be commented on. On a file outside the diff, where the request allows one, it is that file's line number at the head commit.
 - One issue per comment. "title" is a one-line claim stating the defect, not the topic. Don't put the severity in the title.
 - "body" is markdown in this order: "**Issue:**" what is wrong (1-3 sentences, pointing at the code); "**Why it matters:**" the concrete failure scenario (input or state, then the wrong outcome); "**Suggested fix:**" the specific change, with a short code snippet when clearer than prose.
-- Only report real issues in the changed code. No praise, no comments on formatting a linter would catch, no restating what the code does.
+- Only report real issues in the changed code, or ones it causes elsewhere where the request asks for those. No praise, no comments on formatting a linter would catch, no restating what the code does.
 - "severity" is one of:
 %s
 - If you find nothing worth raising, return an empty "comments" array.

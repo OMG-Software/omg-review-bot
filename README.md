@@ -634,16 +634,17 @@ event checks it for replies, so polling only catches anything missed.
    head (or base) commit: `read_file`, `search_code` (a grep) and `list_files`. It uses them for
    the skill's context and verification steps: reading definitions, finding callers, and checking
    a finding against the real code before reporting it. The tools only read the PR's own
-   repository; nothing is run, and at most 8 calls run per model turn. Where a `git` program is
-   installed and GitHub is served over HTTPS, they read a **local clone**: each PR gets its own,
+   repository; nothing is run, and at most 8 calls run per model turn. Where `git` 2.32 or later
+   is installed and GitHub is served over HTTPS, they read a **local clone**: each PR gets its own,
    in a directory of its own (made unique when it's created) under the data directory's `clones`
    folder, holding only the commits its reviews asked for (a shallow fetch of each head and its
    base, with the installation's token, passed to `git` in its environment). From a clone,
    `search_code` searches every file of the repository and reads nothing through the API. A
    clone is removed when its PR is closed (merged or not), or once its branch has had no new
    commit for 24 hours (counted from the head commit's date, and from each push the bot sees),
-   whichever comes first; one a review is using goes when that review ends. Clones left when the
-   bot stopped are removed when it starts. Without a clone (no `git`, or the fetch failed, which
+   whichever comes first; one a review is using goes when that review ends. A removal that fails
+   is tried again every 5 minutes, and clones left when the bot stopped are removed when it
+   starts. Without a clone (no `git`, or the fetch failed, which
    the PR's log says), the tools read through the API: a search then covers at most 300 files,
    and one review reads at most 1,000 files. The review's ignore patterns keep files out of the review, not out of reach: a search
    skips them unless the model gives a path pattern, and `read_file` opens any file, so the
@@ -676,7 +677,8 @@ event checks it for replies, so polling only catches anything missed.
    account a lookup now resolves to, a format, an error code) and searches the whole repository
    for the callers and the other places that do the same job, to find those left as they were. Its
    findings may be on any file; one outside the diff is posted in the review's body, and one on a
-   file the repository doesn't have is dropped. On an automatic re-review, the model is told
+   file the repository doesn't have is dropped. Held for a later review, such a finding stays
+   while its file is in the repository, and is checked again if the file has changed. On an automatic re-review, the model is told
    which lines changed since the bot's last posted review, and only findings on those lines (or
    within 3 lines of them) are kept, apart from `[P1]` and `[P2]` findings, which are posted in the
    review's body wherever they are: the rest of the PR was reviewed then, which is why the first
