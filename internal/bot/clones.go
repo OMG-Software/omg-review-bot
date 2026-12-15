@@ -141,7 +141,9 @@ func newCloneManager(dataDir string) *cloneManager {
 func gitVersionOK(git string) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, git, "version").Output()
+	cmd := exec.CommandContext(ctx, git, "version")
+	cmd.WaitDelay = gitWaitDelay
+	out, err := cmd.Output()
 	return err == nil && versionAtLeast(string(out), minGitVersion)
 }
 
