@@ -19,16 +19,20 @@ import (
 // The model's read-only view of the repository during a review, so the
 // skill's context steps (read around each change, open definitions, find
 // callers) and its verification step can run. Every call reads the PR's own
-// repository through the installation's API: nothing runs, nothing is
-// written, and nothing leaves for another host.
+// repository: from the review's local clone where it has one (see clones.go),
+// else through the installation's API. Nothing runs, nothing is written, and
+// nothing leaves for another host.
 const (
-	maxToolSteps     = 16      // model turns per question before it must answer
-	maxCallsPerStep  = 8       // tool calls run per model turn; the rest are refused
-	maxSearchFiles   = 300     // files one search_code call may read
-	maxSearchHits    = 80      // matching lines one search_code call returns
-	maxListPaths     = 400     // paths one list_files call returns
-	maxToolFileBytes = 1 << 20 // larger files aren't searched
-	maxCacheBytes    = 64 << 20
+	maxToolSteps    = 16  // model turns per question before it must answer
+	maxCallsPerStep = 8   // tool calls run per model turn; the rest are refused
+	maxSearchFiles  = 300 // files one search_code call may read through the API
+	// files one search_code call may read from a local clone: in effect the
+	// whole repository, which a search for callers must cover.
+	maxLocalSearchFiles = 200_000
+	maxSearchHits       = 80      // matching lines one search_code call returns
+	maxListPaths        = 400     // paths one list_files call returns
+	maxToolFileBytes    = 1 << 20 // larger files aren't searched
+	maxCacheBytes       = 64 << 20
 	// GitHub reads of files one review may make: the installation's hourly
 	// quota (5,000 calls) is shared with every other review and with posting.
 	maxReviewFetches  = 1000
@@ -47,6 +51,10 @@ type repoTools struct {
 	// They keep files out of the review, not out of reach: read_file opens
 	// them, and a path_glob searches them, for context the review needs.
 	ignore []*regexp.Regexp
+
+	// local is the review's clone, if it has one: what it holds is read
+	// from it, with no API reads and no limit on them.
+	local *localRepo
 
 	mu       sync.Mutex
 	disabled bool // the model or server refused tools: not offered again
@@ -72,7 +80,7 @@ type toolCache struct {
 // has been read, but each model's server can refuse tools on its own.
 func (rt *repoTools) fork() *repoTools {
 	return &repoTools{cl: rt.cl, repo: rt.repo, head: rt.head, base: rt.base, ignore: rt.ignore,
-		disabled: !rt.on(), cache: rt.cache}
+		local: rt.local, disabled: !rt.on(), cache: rt.cache}
 }
 
 type toolFile struct {
@@ -224,15 +232,18 @@ func (rt *repoTools) file(ctx context.Context, ref, path string) (string, error)
 	if done == nil {
 		return f.content, f.err
 	}
-	c.mu.Lock()
-	if c.fetches >= c.maxFetches {
-		c.release(key, done)
+	content, err, ok := rt.readLocal(ctx, ref, path)
+	if !ok {
+		c.mu.Lock()
+		if c.fetches >= c.maxFetches {
+			c.release(key, done)
+			c.mu.Unlock()
+			return "", errReadBudget
+		}
+		c.fetches++
 		c.mu.Unlock()
-		return "", errReadBudget
+		content, err = rt.cl.FileContent(ctx, rt.repo, path, ref)
 	}
-	c.fetches++
-	c.mu.Unlock()
-	content, err := rt.cl.FileContent(ctx, rt.repo, path, ref)
 	c.mu.Lock()
 	// What's cached in a review is capped: past it, files are read again.
 	// Files too large to search aren't cached, so they can't crowd out the
@@ -244,6 +255,19 @@ func (rt *repoTools) file(ctx context.Context, ref, path string) (string, error)
 	c.release(key, done)
 	c.mu.Unlock()
 	return content, err
+}
+
+// readLocal reads a file from the review's clone. ok is false when there's no
+// clone holding ref, or it couldn't be read: then the API is asked.
+func (rt *repoTools) readLocal(ctx context.Context, ref, path string) (content string, err error, ok bool) {
+	if !rt.local.has(ref) {
+		return "", nil, false
+	}
+	content, err = rt.local.read(ctx, ref, path)
+	if err != nil && !errors.Is(err, errNoFile) {
+		return "", nil, false
+	}
+	return content, err, true
 }
 
 // claim is how a cache read starts: it returns nil if cached (hit reports
@@ -287,7 +311,13 @@ func (c *toolCache) release(key string, done chan struct{}) {
 // of the review: contents, or a definite miss. Anything else (rate limits,
 // server errors, a cancelled review) might go away, so the next read retries.
 func settled(err error) bool {
-	return err == nil || github.IsStatus(err, http.StatusNotFound)
+	return err == nil || isNoFile(err)
+}
+
+// isNoFile reports whether a read found no such file: a 404 from the API, or
+// none in the clone.
+func isNoFile(err error) bool {
+	return errors.Is(err, errNoFile) || github.IsStatus(err, http.StatusNotFound)
 }
 
 func (rt *repoTools) tree(ctx context.Context, ref string) toolTree {
@@ -302,7 +332,13 @@ func (rt *repoTools) tree(ctx context.Context, ref string) toolTree {
 		return t
 	}
 	var files []github.TreeFile
-	files, t.truncated, t.err = rt.cl.TreeFiles(ctx, rt.repo, ref)
+	t.err = errNoFile
+	if rt.local.has(ref) {
+		files, t.err = rt.local.tree(ctx, ref)
+	}
+	if t.err != nil {
+		files, t.truncated, t.err = rt.cl.TreeFiles(ctx, rt.repo, ref)
+	}
 	t.sizes = make(map[string]int, len(files))
 	for _, f := range files {
 		t.paths = append(t.paths, f.Path)
@@ -324,7 +360,7 @@ func (rt *repoTools) readFile(ctx context.Context, ref, path string, from, to, l
 	}
 	content, err := rt.file(ctx, ref, path)
 	if err != nil {
-		if github.IsStatus(err, 404) {
+		if isNoFile(err) {
 			return fmt.Sprintf("Error: %s does not exist at this version. list_files shows the paths that do.", path)
 		}
 		if errors.Is(err, errReadBudget) {
@@ -398,6 +434,15 @@ func (rt *repoTools) list(ctx context.Context, ref, dir string) string {
 	return sb.String()
 }
 
+// searchLimit is how many files one search reads: the whole repository from
+// a clone, fewer through the API.
+func searchLimit(local bool) int {
+	if local {
+		return maxLocalSearchFiles
+	}
+	return maxSearchFiles
+}
+
 // binaryExt are file types search_code doesn't read.
 var binaryExt = regexp.MustCompile(`(?i)\.(png|jpe?g|gif|bmp|ico|webp|pdf|zip|gz|tgz|bz2|xz|7z|rar|jar|war|class|exe|dll|so|dylib|a|o|obj|bin|woff2?|ttf|otf|eot|mp[34]|mov|avi|wav|ogg|flac|psd|sqlite|db)$`)
 
@@ -432,8 +477,9 @@ func (rt *repoTools) search(ctx context.Context, ref, pattern, glob string) stri
 		cands = append(cands, p)
 	}
 	total := len(cands)
-	if total > maxSearchFiles {
-		cands = cands[:maxSearchFiles]
+	local := rt.local.has(ref)
+	if limit := searchLimit(local); total > limit {
+		cands = cands[:limit]
 	}
 
 	// Each file keeps at most the lines that could be shown, and counts the rest.
@@ -445,40 +491,69 @@ func (rt *repoTools) search(ctx context.Context, ref, pattern, glob string) stri
 		spent bool // not read: the review's reads are used up
 	}
 	results := make([]hit, len(cands))
-	sem := make(chan struct{}, searchConcurrency)
-	var wg sync.WaitGroup
-	for i, p := range cands {
-		wg.Add(1)
-		sem <- struct{}{}
-		go func() {
-			defer func() { <-sem; wg.Done() }()
-			// The listing gives sizes, so a file too large to search isn't
-			// downloaded (again, on every search) just to find that out.
+	match := func(i int, content string) {
+		for n, l := range strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n") {
+			if re.MatchString(l) {
+				if results[i].count < maxSearchHits {
+					results[i].lines = append(results[i].lines, fmt.Sprintf("%s:%d: %s", cands[i], n+1, textutil.Truncate(strings.TrimSpace(l), 240)))
+				}
+				results[i].count++
+			}
+		}
+	}
+	if local {
+		// One git process reads them all; files too large to search are
+		// known from the listing and never read.
+		var paths []string
+		var idx []int
+		for i, p := range cands {
 			if t.sizes[p] > maxToolFileBytes {
 				results[i].read, results[i].large = true, true
-				return
+				continue
 			}
-			content, err := rt.file(ctx, ref, p)
-			results[i].read = err == nil
-			results[i].spent = errors.Is(err, errReadBudget)
-			if len(content) > maxToolFileBytes {
-				results[i].large = true
-				return
+			paths = append(paths, p)
+			idx = append(idx, i)
+		}
+		err := rt.local.readEach(ctx, ref, paths, maxToolFileBytes, func(j int, content string, err error) {
+			i := idx[j]
+			results[i].read = err == nil || errors.Is(err, errTooLarge)
+			results[i].large = errors.Is(err, errTooLarge)
+			if err == nil && !isBinary(content) {
+				match(i, content)
 			}
-			if err != nil || isBinary(content) {
-				return
-			}
-			for n, l := range strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n") {
-				if re.MatchString(l) {
-					if results[i].count < maxSearchHits {
-						results[i].lines = append(results[i].lines, fmt.Sprintf("%s:%d: %s", p, n+1, textutil.Truncate(strings.TrimSpace(l), 240)))
-					}
-					results[i].count++
+		})
+		if err != nil && ctx.Err() == nil {
+			return "Error: couldn't search the repository's files just now: try again."
+		}
+	} else {
+		sem := make(chan struct{}, searchConcurrency)
+		var wg sync.WaitGroup
+		for i, p := range cands {
+			wg.Add(1)
+			sem <- struct{}{}
+			go func() {
+				defer func() { <-sem; wg.Done() }()
+				// The listing gives sizes, so a file too large to search isn't
+				// downloaded (again, on every search) just to find that out.
+				if t.sizes[p] > maxToolFileBytes {
+					results[i].read, results[i].large = true, true
+					return
 				}
-			}
-		}()
+				content, err := rt.file(ctx, ref, p)
+				results[i].read = err == nil
+				results[i].spent = errors.Is(err, errReadBudget)
+				if len(content) > maxToolFileBytes {
+					results[i].large = true
+					return
+				}
+				if err != nil || isBinary(content) {
+					return
+				}
+				match(i, content)
+			}()
+		}
+		wg.Wait()
 	}
-	wg.Wait()
 	if ctx.Err() != nil {
 		return "Error: the review was stopped."
 	}

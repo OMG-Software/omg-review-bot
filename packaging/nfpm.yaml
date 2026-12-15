@@ -25,6 +25,11 @@ description: |-
 depends:
   - "@CA_PACKAGE@"
 
+# With git installed, reviews read each pull request from a local clone
+# (searching the whole repository); without it they read through the API.
+recommends:
+  - git
+
 contents:
   - src: "@PRBOT_BINARY@"
     dst: /usr/bin/prbot

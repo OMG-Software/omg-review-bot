@@ -1,0 +1,358 @@
+package bot
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/OMG-Software/omg-review-bot/internal/github"
+	"github.com/OMG-Software/omg-review-bot/internal/llm"
+)
+
+// srcRepo is a repository to fetch from in tests, with a base commit and a
+// head commit on top of it.
+type srcRepo struct {
+	url        string // file:// URL
+	base, head string
+}
+
+// gitIn runs git in dir for a test, with no user or system configuration.
+func gitIn(t *testing.T, dir string, env []string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull,
+		"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.com", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@example.com")
+	cmd.Env = append(cmd.Env, env...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// newSrcRepo makes a repository whose base commit has files and whose head
+// commit changes main.go; extra adds more files to the head. The head is
+// committed at headDate (zero: now).
+func newSrcRepo(t *testing.T, extra map[string]string, headDate time.Time) srcRepo {
+	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("no git program")
+	}
+	dir := t.TempDir()
+	gitIn(t, dir, nil, "init", "--quiet", "--initial-branch=main", ".")
+	write := func(name, content string) {
+		p := filepath.Join(dir, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("main.go", "package main\n\nfunc main() {}\n")
+	write("pkg/util.go", "package pkg\n\nfunc Owner(id int) int { return id }\n")
+	gitIn(t, dir, nil, "add", "-A")
+	gitIn(t, dir, nil, "commit", "--quiet", "-m", "base")
+	base := gitIn(t, dir, nil, "rev-parse", "HEAD")
+	write("main.go", "package main\n\nfunc main() { println(1) }\n")
+	for name, content := range extra {
+		write(name, content)
+	}
+	gitIn(t, dir, nil, "add", "-A")
+	var env []string
+	if !headDate.IsZero() {
+		d := headDate.Format(time.RFC3339)
+		env = []string{"GIT_AUTHOR_DATE=" + d, "GIT_COMMITTER_DATE=" + d}
+	}
+	gitIn(t, dir, env, "commit", "--quiet", "-m", "head")
+	head := gitIn(t, dir, nil, "rev-parse", "HEAD")
+	return srcRepo{url: "file://" + filepath.ToSlash(dir), base: base, head: head}
+}
+
+// testClones is a clone manager fetching from src, its clock at *now.
+func testClones(t *testing.T, src srcRepo, now *time.Time) *cloneManager {
+	t.Helper()
+	m := newCloneManager(t.TempDir())
+	if !m.on() {
+		t.Skip("no git program")
+	}
+	m.config = [][2]string{{"protocol.file.allow", "always"}}
+	m.remote = func(context.Context, *github.Client, string) (string, string, error) { return src.url, "", nil }
+	if now != nil {
+		m.now = func() time.Time { return *now }
+	}
+	return m
+}
+
+func exists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+func TestCloneReadsTheReviewsCommits(t *testing.T) {
+	ctx := context.Background()
+	src := newSrcRepo(t, map[string]string{"big.txt": strings.Repeat("x", 5000)}, time.Time{})
+	m := testClones(t, src, nil)
+	lr, release, err := m.acquire(ctx, nil, "acme/web", 7, src.head, src.base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	if !lr.has(src.head) || !lr.has(src.base) || lr.has("0000000000000000000000000000000000000000") {
+		t.Errorf("has: head %v, base %v", lr.has(src.head), lr.has(src.base))
+	}
+	files, err := lr.tree(ctx, src.head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, f := range files {
+		names = append(names, fmt.Sprintf("%s:%d", f.Path, f.Size))
+	}
+	if got := strings.Join(names, ","); got != "big.txt:5000,main.go:41,pkg/util.go:50" {
+		t.Errorf("tree = %s", got)
+	}
+	if c, err := lr.read(ctx, src.head, "main.go"); err != nil || !strings.Contains(c, "println") {
+		t.Errorf("head main.go = %q, %v", c, err)
+	}
+	if c, err := lr.read(ctx, src.base, "main.go"); err != nil || strings.Contains(c, "println") {
+		t.Errorf("base main.go = %q, %v", c, err)
+	}
+	for _, p := range []string{"nope.go", "pkg", "../main.go", "pkg/../main.go", "a\nb"} {
+		if _, err := lr.read(ctx, src.head, p); !errors.Is(err, errNoFile) {
+			t.Errorf("read(%q) = %v, want errNoFile", p, err)
+		}
+	}
+	got := map[string]string{}
+	err = lr.readEach(ctx, src.head, []string{"main.go", "big.txt", "nope", "pkg/util.go"}, 1000, func(i int, c string, err error) {
+		got[[]string{"main.go", "big.txt", "nope", "pkg/util.go"}[i]] = fmt.Sprintf("%d %v", len(c), err)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{"main.go": "41 <nil>", "big.txt": "0 file too large", "nope": "0 no such file at this version", "pkg/util.go": "50 <nil>"}
+	for k, v := range want {
+		if got[k] != v {
+			t.Errorf("readEach %s = %q, want %q", k, got[k], v)
+		}
+	}
+}
+
+// Each pull request's clone has a directory of its own, kept for its later
+// reviews; once removed, the next review makes a new one.
+func TestCloneDirectoriesAreUniqueAndReused(t *testing.T) {
+	ctx := context.Background()
+	src := newSrcRepo(t, nil, time.Time{})
+	m := testClones(t, src, nil)
+	dirOf := func(repo string, n int) string {
+		lr, release, err := m.acquire(ctx, nil, repo, n, src.head, src.base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		release()
+		return lr.dir
+	}
+	a, b, c := dirOf("acme/web", 7), dirOf("acme/web", 8), dirOf("acme/api", 7)
+	if a == b || a == c || b == c {
+		t.Fatalf("clones share a directory: %s %s %s", a, b, c)
+	}
+	for _, d := range []string{a, b, c} {
+		if filepath.Dir(d) != m.root || !exists(d) {
+			t.Errorf("clone %s isn't a directory of %s", d, m.root)
+		}
+	}
+	if again := dirOf("acme/web", 7); again != a {
+		t.Errorf("a later review of the same PR fetched into %s, not its clone %s", again, a)
+	}
+	m.drop("acme/web", 7)
+	if exists(a) {
+		t.Errorf("a closed PR's clone %s is still there", a)
+	}
+	if fresh := dirOf("acme/web", 7); fresh == a || !exists(fresh) {
+		t.Errorf("after its removal, a review got %s (the old one was %s)", fresh, a)
+	}
+	if !exists(b) || !exists(c) {
+		t.Error("dropping one PR's clone removed another's")
+	}
+}
+
+// A clone in use stays until its review ends.
+func TestCloneRemovalWaitsForTheReview(t *testing.T) {
+	ctx := context.Background()
+	src := newSrcRepo(t, nil, time.Time{})
+	m := testClones(t, src, nil)
+	lr, release, err := m.acquire(ctx, nil, "acme/web", 7, src.head, src.base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.drop("acme/web", 7)
+	if !exists(lr.dir) {
+		t.Fatal("the clone was removed under a running review")
+	}
+	if _, err := lr.read(ctx, src.head, "main.go"); err != nil {
+		t.Errorf("the review can't read its clone: %v", err)
+	}
+	release()
+	release() // twice is harmless
+	if exists(lr.dir) {
+		t.Error("the dropped clone outlived its review")
+	}
+}
+
+// A clone goes once its branch has had no new commit for 24 hours: a push
+// starts the time again.
+func TestCloneExpiresADayAfterTheLastCommit(t *testing.T) {
+	ctx := context.Background()
+	start := time.Now().Truncate(time.Second)
+	now := start
+	src := newSrcRepo(t, nil, start)
+	m := testClones(t, src, &now)
+	lr, release, err := m.acquire(ctx, nil, "acme/web", 7, src.head, src.base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release()
+	now = start.Add(23 * time.Hour)
+	m.sweep()
+	if !exists(lr.dir) {
+		t.Fatal("the clone went before 24 hours without a commit")
+	}
+	m.touch("acme/web", 7) // a push at 23 hours
+	now = start.Add(46 * time.Hour)
+	m.sweep()
+	if !exists(lr.dir) {
+		t.Fatal("the clone went 23 hours after a push")
+	}
+	now = start.Add(47 * time.Hour)
+	m.sweep()
+	if exists(lr.dir) {
+		t.Error("the clone is still there 24 hours after the last push")
+	}
+}
+
+// A branch whose last commit is already a day old gets a clone for its
+// review, gone when the review ends.
+func TestCloneOfAnIdleBranchGoesAfterItsReview(t *testing.T) {
+	ctx := context.Background()
+	src := newSrcRepo(t, nil, time.Now().Add(-30*time.Hour))
+	m := testClones(t, src, nil)
+	lr, release, err := m.acquire(ctx, nil, "acme/web", 7, src.head, src.base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.sweep()
+	if !exists(lr.dir) {
+		t.Fatal("the clone was removed under its review")
+	}
+	release()
+	if exists(lr.dir) {
+		t.Error("a clone of a branch idle for 30 hours outlived its review")
+	}
+}
+
+func TestClonesLeftByAnEarlierRunAreRemoved(t *testing.T) {
+	dataDir := t.TempDir()
+	left := filepath.Join(dataDir, "clones", "acme_web-7-123")
+	if err := os.MkdirAll(filepath.Join(left, "objects"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	newCloneManager(dataDir)
+	if exists(left) {
+		t.Error("a clone left by an earlier run is still there")
+	}
+}
+
+func TestCloneRefusesWhatIsNotACommitID(t *testing.T) {
+	src := newSrcRepo(t, nil, time.Time{})
+	m := testClones(t, src, nil)
+	for _, bad := range []string{"main", "--upload-pack=x", src.head[:12]} {
+		if _, _, err := m.acquire(context.Background(), nil, "acme/web", 7, bad, src.base); err == nil {
+			t.Errorf("acquire(%q) worked", bad)
+		}
+	}
+	if entries, _ := os.ReadDir(m.root); len(entries) != 0 {
+		t.Errorf("refused acquires left %d directories", len(entries))
+	}
+}
+
+// With no git remote for the host (a plain-HTTP GitHub, as in the other
+// tests), clones are off and nothing is made.
+func TestClonesOffWithoutAnHTTPSHost(t *testing.T) {
+	m := newCloneManager(t.TempDir())
+	if !m.on() {
+		t.Skip("no git program")
+	}
+	app, err := github.NewApp(1, testKey(t), "http://127.0.0.1:1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	head := strings.Repeat("a", 40)
+	if _, _, err := m.acquire(context.Background(), app.Installation(1), "acme/web", 7, head, ""); !errors.Is(err, errClonesOff) {
+		t.Errorf("acquire = %v, want errClonesOff", err)
+	}
+	if exists(m.root) {
+		t.Error("a clone directory was made")
+	}
+}
+
+func TestGitEnvironmentKeepsTheTokenOffTheCommandLine(t *testing.T) {
+	m := &cloneManager{git: "git"}
+	env := strings.Join(m.env([][2]string{{"http.https://h/r.git.extraHeader", "Authorization: Basic c2VjcmV0"}}), "\n")
+	for _, want := range []string{"GIT_CONFIG_GLOBAL=" + os.DevNull, "GIT_TERMINAL_PROMPT=0", "=http.https://h/r.git.extraHeader", "=Authorization: Basic c2VjcmV0", "=protocol.allow\n", "=http.followRedirects\n"} {
+		if !strings.Contains(env+"\n", want) {
+			t.Errorf("environment lacks %q", want)
+		}
+	}
+	if got := redactAuth("fatal: Authorization: Basic c2VjcmV0 refused; https://x-access-token:tok@h/r"); strings.Contains(got, "c2VjcmV0") || strings.Contains(got, "tok@") {
+		t.Errorf("redactAuth kept the token: %s", got)
+	}
+}
+
+// With a clone, a search covers every file of the repository and reads
+// nothing through the API (the tools have no client to read it with).
+func TestToolsSearchTheWholeCloneWithoutTheAPI(t *testing.T) {
+	ctx := context.Background()
+	extra := map[string]string{}
+	for i := range 400 {
+		extra[fmt.Sprintf("gen/f%03d.go", i)] = "package gen\n"
+	}
+	extra["zz/last.go"] = "package zz\n\nvar x = pkg.Owner(1)\n"
+	src := newSrcRepo(t, extra, time.Time{})
+	m := testClones(t, src, nil)
+	lr, release, err := m.acquire(ctx, nil, "acme/web", 7, src.head, src.base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	rt := &repoTools{repo: "acme/web", head: src.head, base: src.base, local: lr,
+		cache: &toolCache{files: map[string]toolFile{}, trees: map[string]toolTree{}, maxFetches: 0}}
+	call := func(name, args string) string {
+		return rt.run(ctx, llm.ToolCall{Name: name, Arguments: args}, 20000)
+	}
+	out := call("search_code", `{"pattern":"Owner\\("}`)
+	if !strings.Contains(out, "zz/last.go:3:") || !strings.Contains(out, "pkg/util.go:3:") || strings.Contains(out, "Searched the first") {
+		t.Errorf("search over the clone:\n%s", out)
+	}
+	if out := call("read_file", `{"path":"zz/last.go"}`); !strings.Contains(out, "pkg.Owner(1)") {
+		t.Errorf("read_file: %s", out)
+	}
+	if out := call("read_file", `{"path":"main.go","version":"base"}`); strings.Contains(out, "println") || !strings.Contains(out, "func main()") {
+		t.Errorf("read_file at base: %s", out)
+	}
+	if out := call("read_file", `{"path":"nope.go"}`); !strings.Contains(out, "does not exist") {
+		t.Errorf("read_file of a missing file: %s", out)
+	}
+	if out := call("list_files", `{"dir":"zz"}`); strings.TrimSpace(out) != "zz/last.go" {
+		t.Errorf("list_files: %s", out)
+	}
+	if rt.cache.fetches != 0 {
+		t.Errorf("%d reads went to the API", rt.cache.fetches)
+	}
+}

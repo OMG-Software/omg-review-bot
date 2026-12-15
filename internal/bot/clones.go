@@ -1,0 +1,620 @@
+package bot
+
+import (
+	"bufio"
+	"context"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/OMG-Software/omg-review-bot/internal/github"
+)
+
+// Local clones give the review tools the whole repository to read and search,
+// rather than what the API's per-review read budget allows (maxReviewFetches,
+// maxSearchFiles). Each pull request gets its own clone, in a directory of its
+// own under the data directory's clones folder, made unique when it's created.
+// A clone holds only the commits reviews asked for (a shallow fetch of each
+// head and its base), with no working tree.
+//
+// A clone is removed when its pull request is closed (merged or not), or once
+// no new commit has come to its branch for cloneIdle, whichever is first; one
+// a review is using goes once that review ends. Clones left by an earlier run
+// are removed at start. Without a git program, or when a fetch fails, the
+// tools read through the API as before.
+const (
+	cloneIdle       = 24 * time.Hour
+	cloneSweepEvery = 5 * time.Minute
+	cloneFetchTime  = 10 * time.Minute // one fetch of a review's commits
+	cloneGitTime    = 2 * time.Minute  // one local git command
+)
+
+// errClonesOff: local clones aren't used (no git program, or the GitHub host
+// isn't one the bot fetches from over Git). Nothing to warn about.
+var errClonesOff = errors.New("local clones are off")
+
+// errNoFile is a read of a path that isn't a file at that commit.
+var errNoFile = errors.New("no such file at this version")
+
+// errTooLarge is a file over the size a search reads.
+var errTooLarge = errors.New("file too large")
+
+var commitRE = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
+
+type cloneManager struct {
+	root string // the clones folder; each clone is a directory in it
+	git  string // the git program; "" turns local clones off
+	// remote says where to fetch a repository and with what token
+	// (github.Client.GitRemote; tests replace it).
+	remote func(ctx context.Context, cl *github.Client, repo string) (url, token string, err error)
+	// config is more Git configuration for every command (tests allow the
+	// file protocol with it).
+	config [][2]string
+	now    func() time.Time
+	logf   func(level, repo string, number int, format string, args ...any)
+
+	mu     sync.Mutex
+	clones map[string]*prClone // by prNumberKey
+}
+
+// prClone is one pull request's clone.
+type prClone struct {
+	repo   string
+	number int
+	fetch  sync.Mutex // one fetch into it at a time
+	// The rest is guarded by cloneManager.mu.
+	dir        string    // "" until made, and again once removed
+	refs       int       // reviews using it
+	lastCommit time.Time // when the branch last got a new commit (zero: not known yet)
+	doomed     bool      // removed once no review uses it
+}
+
+func newCloneManager(dataDir string) *cloneManager {
+	m := &cloneManager{
+		root:   filepath.Join(dataDir, "clones"),
+		now:    time.Now,
+		logf:   func(string, string, int, string, ...any) {},
+		clones: map[string]*prClone{},
+		remote: func(ctx context.Context, cl *github.Client, repo string) (string, string, error) {
+			if cl == nil {
+				return "", "", errClonesOff
+			}
+			u, tok, err := cl.GitRemote(ctx, repo)
+			if errors.Is(err, github.ErrNoGitRemote) {
+				err = errClonesOff
+			}
+			return u, tok, err
+		},
+	}
+	if dataDir == "" {
+		return m // off: there's nowhere to keep them
+	}
+	// No clone outlives the run that made it: one left by a run that ended
+	// can't be timed, so it goes now (or is fetched again when needed).
+	_ = removeTree(m.root)
+	if git, err := exec.LookPath("git"); err == nil {
+		m.git = git
+	}
+	return m
+}
+
+// on reports whether local clones are used.
+func (m *cloneManager) on() bool { return m != nil && m.git != "" }
+
+// acquire returns a local copy holding the commits head and base (base may be
+// ""), fetching what it lacks, for one review; release must be called when
+// the review ends. An error means the review reads through the API instead;
+// errClonesOff is not worth a warning.
+func (m *cloneManager) acquire(ctx context.Context, cl *github.Client, repo string, number int, head, base string) (lr *localRepo, release func(), err error) {
+	noop := func() {}
+	if !m.on() {
+		return nil, noop, errClonesOff
+	}
+	// Where to fetch from first: a host the bot doesn't fetch from turns
+	// clones off before anything else.
+	if _, _, err := m.remote(ctx, cl, repo); err != nil {
+		return nil, noop, err
+	}
+	shas := []string{head}
+	if base != "" && base != head {
+		shas = append(shas, base)
+	}
+	for _, s := range shas {
+		if !commitRE.MatchString(s) {
+			return nil, noop, fmt.Errorf("%q is not a commit id", s)
+		}
+	}
+	key := prNumberKey(repo, number)
+	m.mu.Lock()
+	c := m.clones[key]
+	if c == nil {
+		c = &prClone{repo: repo, number: number}
+		m.clones[key] = c
+	}
+	c.refs++
+	m.mu.Unlock()
+	var once sync.Once
+	release = func() { once.Do(func() { m.release(c) }) }
+	lr, err = m.prepare(ctx, cl, c, shas)
+	if err != nil {
+		// Whatever it holds is suspect: the next review starts a new one.
+		m.mu.Lock()
+		m.doom(c)
+		m.mu.Unlock()
+		release()
+		return nil, noop, err
+	}
+	return lr, release, nil
+}
+
+// prepare makes c's directory if it has none and fetches the commits it lacks.
+func (m *cloneManager) prepare(ctx context.Context, cl *github.Client, c *prClone, shas []string) (*localRepo, error) {
+	c.fetch.Lock()
+	defer c.fetch.Unlock()
+	m.mu.Lock()
+	dir := c.dir
+	m.mu.Unlock()
+	if dir == "" {
+		if err := os.MkdirAll(m.root, 0o700); err != nil {
+			return nil, err
+		}
+		d, err := os.MkdirTemp(m.root, cloneDirPrefix(c.repo, c.number))
+		if err != nil {
+			return nil, err
+		}
+		if _, err := m.run(ctx, d, nil, "init", "--bare", "--quiet", d); err != nil {
+			_ = removeTree(d)
+			return nil, fmt.Errorf("git init: %w", err)
+		}
+		m.mu.Lock()
+		c.dir, dir = d, d
+		m.mu.Unlock()
+	}
+	var missing []string
+	for _, s := range shas {
+		if !m.hasCommit(ctx, dir, s) {
+			missing = append(missing, s)
+		}
+	}
+	if len(missing) > 0 {
+		if err := m.fetch(ctx, cl, c, dir, missing); err != nil {
+			return nil, err
+		}
+	}
+	lr := &localRepo{m: m, dir: dir, shas: map[string]bool{}}
+	for _, s := range shas {
+		lr.shas[s] = true
+	}
+	// The branch's last commit is the head's, as its committer dated it
+	// (never later than now), unless a push was seen since (touch).
+	when := m.now()
+	if out, err := m.run(ctx, dir, nil, "show", "-s", "--format=%ct", shas[0]); err == nil {
+		if sec, err := strconv.ParseInt(strings.TrimSpace(out), 10, 64); err == nil && time.Unix(sec, 0).Before(when) {
+			when = time.Unix(sec, 0)
+		}
+	}
+	m.mu.Lock()
+	if when.After(c.lastCommit) {
+		c.lastCommit = when
+	}
+	m.mu.Unlock()
+	return lr, nil
+}
+
+// fetch fetches shas into dir, each kept by a ref of its own so nothing
+// collects it. A server that won't give a commit by its id gives the pull
+// request's head ref instead.
+func (m *cloneManager) fetch(ctx context.Context, cl *github.Client, c *prClone, dir string, shas []string) error {
+	ctx, cancel := context.WithTimeout(ctx, cloneFetchTime)
+	defer cancel()
+	remote, token, err := m.remote(ctx, cl, c.repo)
+	if err != nil {
+		return err
+	}
+	auth := [][2]string{}
+	if token != "" {
+		basic := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + token))
+		auth = append(auth, [2]string{"http." + remote + ".extraHeader", "Authorization: Basic " + basic})
+	}
+	args := []string{"fetch", "--quiet", "--no-tags", "--depth=1", remote}
+	for _, s := range shas {
+		args = append(args, "+"+s+":refs/prbot/"+s)
+	}
+	_, err = m.run(ctx, dir, auth, args...)
+	if err == nil {
+		return nil
+	}
+	pull := fmt.Sprintf("+refs/pull/%d/head:refs/prbot/pull", c.number)
+	if _, err2 := m.run(ctx, dir, auth, "fetch", "--quiet", "--no-tags", "--depth=1", remote, pull); err2 != nil {
+		return fmt.Errorf("git fetch: %w", err)
+	}
+	for _, s := range shas {
+		if !m.hasCommit(ctx, dir, s) {
+			return fmt.Errorf("git fetch: commit %s not found (%w)", short(s), err)
+		}
+	}
+	return nil
+}
+
+func (m *cloneManager) hasCommit(ctx context.Context, dir, sha string) bool {
+	_, err := m.run(ctx, dir, nil, "cat-file", "-e", sha+"^{commit}")
+	return err == nil
+}
+
+// release ends a review's use of c, removing it if it's doomed or expired.
+func (m *cloneManager) release(c *prClone) {
+	m.mu.Lock()
+	c.refs--
+	if m.expired(c) {
+		m.doom(c)
+	}
+	dir := m.takeDir(c)
+	m.mu.Unlock()
+	m.remove(c, dir, "")
+}
+
+// drop removes a pull request's clone, now or once the review using it ends:
+// the pull request was closed (merged, or not).
+func (m *cloneManager) drop(repo string, number int) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	c := m.clones[prNumberKey(repo, number)]
+	if c == nil {
+		m.mu.Unlock()
+		return
+	}
+	m.doom(c)
+	dir := m.takeDir(c)
+	m.mu.Unlock()
+	m.remove(c, dir, "the pull request was closed")
+}
+
+// touch records a new commit on a pull request's branch, now.
+func (m *cloneManager) touch(repo string, number int) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	if c := m.clones[prNumberKey(repo, number)]; c != nil && !c.doomed {
+		c.lastCommit = m.now()
+	}
+	m.mu.Unlock()
+}
+
+// sweep removes the clones whose branch had no new commit for cloneIdle.
+func (m *cloneManager) sweep() {
+	if m == nil {
+		return
+	}
+	type gone struct {
+		c   *prClone
+		dir string
+	}
+	var rm []gone
+	m.mu.Lock()
+	for _, c := range m.clones {
+		if m.expired(c) {
+			m.doom(c)
+			if dir := m.takeDir(c); dir != "" {
+				rm = append(rm, gone{c, dir})
+			}
+		}
+	}
+	m.mu.Unlock()
+	for _, g := range rm {
+		m.remove(g.c, g.dir, "no new commit for 24 hours")
+	}
+}
+
+// closeAll dooms every clone at shutdown: those in use go when released.
+func (m *cloneManager) closeAll() {
+	if m == nil {
+		return
+	}
+	var rm []string
+	m.mu.Lock()
+	for _, c := range m.clones {
+		m.doom(c)
+		if dir := m.takeDir(c); dir != "" {
+			rm = append(rm, dir)
+		}
+	}
+	m.mu.Unlock()
+	for _, dir := range rm {
+		_ = removeTree(dir)
+	}
+}
+
+// janitor sweeps the clones until ctx ends, then removes them all.
+func (m *cloneManager) janitor(ctx context.Context) {
+	if !m.on() {
+		return
+	}
+	t := time.NewTicker(cloneSweepEvery)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			m.closeAll()
+			return
+		case <-t.C:
+			m.sweep()
+		}
+	}
+}
+
+// expired reports whether c's branch has had no new commit for cloneIdle.
+// With m.mu held.
+func (m *cloneManager) expired(c *prClone) bool {
+	return !c.lastCommit.IsZero() && m.now().Sub(c.lastCommit) >= cloneIdle
+}
+
+// doom marks c for removal and takes it out of the map, so a later review
+// makes a new clone. With m.mu held.
+func (m *cloneManager) doom(c *prClone) {
+	c.doomed = true
+	if key := prNumberKey(c.repo, c.number); m.clones[key] == c {
+		delete(m.clones, key)
+	}
+}
+
+// takeDir returns c's directory for removal if c is doomed and unused, and
+// forgets it; "" otherwise. With m.mu held.
+func (m *cloneManager) takeDir(c *prClone) string {
+	if !c.doomed || c.refs > 0 {
+		return ""
+	}
+	dir := c.dir
+	c.dir = ""
+	return dir
+}
+
+func (m *cloneManager) remove(c *prClone, dir, why string) {
+	if dir == "" {
+		return
+	}
+	if err := removeTree(dir); err != nil {
+		m.logf("warn", c.repo, c.number, "couldn't remove the local clone %s: %v", dir, err)
+		return
+	}
+	if why != "" {
+		m.logf("info", c.repo, c.number, "removed the local clone: %s", why)
+	}
+}
+
+// cloneDirPrefix names a clone's directory after its pull request, for
+// people looking at the folder; os.MkdirTemp makes it unique.
+func cloneDirPrefix(repo string, number int) string {
+	safe := strings.Map(func(r rune) rune {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '.':
+			return r
+		}
+		return '_'
+	}, repo)
+	return fmt.Sprintf("%s-%d-", strings.TrimLeft(safe, "."), number)
+}
+
+// removeTree removes dir and everything in it, read-only files included
+// (Git makes its pack files read-only, which Windows won't delete).
+func removeTree(dir string) error {
+	if err := os.RemoveAll(dir); err == nil {
+		return nil
+	}
+	_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err == nil {
+			_ = os.Chmod(p, 0o700)
+		}
+		return nil
+	})
+	return os.RemoveAll(dir)
+}
+
+// gitConfig is the configuration every git command runs with: only HTTPS,
+// no redirects (the token stays on the host it was meant for), and nothing
+// that runs code or changes the repository in the background.
+var gitConfig = [][2]string{
+	{"protocol.allow", "never"},
+	{"protocol.https.allow", "always"},
+	{"http.followRedirects", "false"},
+	{"credential.helper", ""},
+	{"core.hooksPath", os.DevNull},
+	{"core.fsmonitor", "false"},
+	{"gc.auto", "0"},
+	{"maintenance.auto", "false"},
+	{"fetch.recurseSubmodules", "false"},
+	{"fetch.writeCommitGraph", "false"},
+}
+
+// run runs git on the repository in dir and returns its output. Settings
+// are passed in the environment, not on the command line, so a token isn't
+// in the process list; the user's and system's Git configuration is ignored.
+func (m *cloneManager) run(ctx context.Context, dir string, extra [][2]string, args ...string) (string, error) {
+	if len(args) == 0 || args[0] != "fetch" { // a fetch has its own deadline (cloneFetchTime)
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, cloneGitTime)
+		defer cancel()
+	}
+	cmd := exec.CommandContext(ctx, m.git, append([]string{"--git-dir=" + dir}, args...)...)
+	cmd.Env = m.env(extra)
+	out, err := cmd.Output()
+	if err != nil {
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			msg := strings.TrimSpace(string(ee.Stderr))
+			return "", fmt.Errorf("%w: %s", err, redactAuth(lastLine(msg)))
+		}
+		return "", err
+	}
+	return string(out), nil
+}
+
+func (m *cloneManager) env(extra [][2]string) []string {
+	var env []string
+	for _, e := range os.Environ() {
+		if !strings.HasPrefix(strings.ToUpper(e), "GIT_") {
+			env = append(env, e)
+		}
+	}
+	env = append(env, "GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_ASKPASS=", "SSH_ASKPASS=")
+	cfg := append(append(append([][2]string{}, gitConfig...), m.config...), extra...)
+	env = append(env, "GIT_CONFIG_COUNT="+strconv.Itoa(len(cfg)))
+	for i, kv := range cfg {
+		env = append(env, fmt.Sprintf("GIT_CONFIG_KEY_%d=%s", i, kv[0]), fmt.Sprintf("GIT_CONFIG_VALUE_%d=%s", i, kv[1]))
+	}
+	return env
+}
+
+func lastLine(s string) string {
+	if i := strings.LastIndexByte(s, '\n'); i >= 0 {
+		return s[i+1:]
+	}
+	return s
+}
+
+var authRE = regexp.MustCompile(`(?i)(authorization:\s*basic\s+)\S+|x-access-token:[^@\s]+`)
+
+// redactAuth keeps a token out of an error message.
+func redactAuth(s string) string { return authRE.ReplaceAllString(s, "${1}[redacted]") }
+
+// ---------- reading a clone ----------
+
+// localRepo reads the commits one review fetched into a clone.
+type localRepo struct {
+	m    *cloneManager
+	dir  string
+	shas map[string]bool // the commits it holds
+}
+
+// has reports whether l holds commit ref.
+func (l *localRepo) has(ref string) bool { return l != nil && l.shas[ref] }
+
+// tree lists the files of commit ref, with their sizes.
+func (l *localRepo) tree(ctx context.Context, ref string) ([]github.TreeFile, error) {
+	out, err := l.m.run(ctx, l.dir, nil, "ls-tree", "-r", "-l", "-z", "--full-tree", ref)
+	if err != nil {
+		return nil, err
+	}
+	var files []github.TreeFile
+	for _, e := range strings.Split(out, "\x00") {
+		meta, path, ok := strings.Cut(e, "\t")
+		if !ok {
+			continue
+		}
+		f := strings.Fields(meta) // mode, type, object, size
+		if len(f) != 4 || f[1] != "blob" {
+			continue
+		}
+		size, _ := strconv.Atoi(f[3])
+		files = append(files, github.TreeFile{Path: path, Size: size})
+	}
+	return files, nil
+}
+
+// read returns one file of commit ref (errNoFile if there's none).
+func (l *localRepo) read(ctx context.Context, ref, path string) (string, error) {
+	var content string
+	var rerr error
+	err := l.readEach(ctx, ref, []string{path}, -1, func(_ int, c string, err error) { content, rerr = c, err })
+	if err != nil {
+		return "", err
+	}
+	return content, rerr
+}
+
+// readEach reads files of commit ref in one git process, calling fn with
+// each one's index in paths and its content, or errNoFile (not a file) or
+// errTooLarge (over maxBytes; -1 for no limit). An error ends the reading.
+func (l *localRepo) readEach(ctx context.Context, ref string, paths []string, maxBytes int, fn func(i int, content string, err error)) error {
+	var asked []int // the indexes sent to git, in order
+	var in strings.Builder
+	for i, p := range paths {
+		if p == "" || strings.ContainsAny(p, "\n\x00") || hasDotDot(p) {
+			fn(i, "", errNoFile)
+			continue
+		}
+		asked = append(asked, i)
+		in.WriteString(ref + ":" + p + "\n")
+	}
+	if len(asked) == 0 {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, cloneGitTime)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, l.m.git, "--git-dir="+l.dir, "cat-file", "--batch")
+	cmd.Env = l.m.env(nil)
+	cmd.Stdin = strings.NewReader(in.String())
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	readErr := func() error {
+		r := bufio.NewReaderSize(stdout, 64<<10)
+		for _, i := range asked {
+			header, err := r.ReadString('\n')
+			if err != nil {
+				return fmt.Errorf("git cat-file: %w", err)
+			}
+			f := strings.Fields(header)
+			if len(f) == 2 && (f[1] == "missing" || f[1] == "ambiguous") {
+				fn(i, "", errNoFile)
+				continue
+			}
+			if len(f) != 3 {
+				return fmt.Errorf("git cat-file: unexpected %q", strings.TrimSpace(header))
+			}
+			size, err := strconv.Atoi(f[2])
+			if err != nil || size < 0 {
+				return fmt.Errorf("git cat-file: unexpected %q", strings.TrimSpace(header))
+			}
+			if f[1] != "blob" || (maxBytes >= 0 && size > maxBytes) {
+				if _, err := io.CopyN(io.Discard, r, int64(size)+1); err != nil {
+					return fmt.Errorf("git cat-file: %w", err)
+				}
+				if f[1] != "blob" {
+					fn(i, "", errNoFile)
+				} else {
+					fn(i, "", errTooLarge)
+				}
+				continue
+			}
+			buf := make([]byte, size+1) // and the newline after it
+			if _, err := io.ReadFull(r, buf); err != nil {
+				return fmt.Errorf("git cat-file: %w", err)
+			}
+			fn(i, string(buf[:size]), nil)
+		}
+		return nil
+	}()
+	if readErr != nil {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		return readErr
+	}
+	return cmd.Wait()
+}
+
+// hasDotDot reports whether a repository path climbs out with "..".
+func hasDotDot(p string) bool {
+	for _, part := range strings.Split(p, "/") {
+		if part == ".." {
+			return true
+		}
+	}
+	return false
+}

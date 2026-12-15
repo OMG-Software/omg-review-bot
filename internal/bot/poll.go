@@ -248,7 +248,9 @@ func (b *Bot) closeMissing(st settings.Settings, repo string, open map[int]bool,
 		b.recompute(pr, st)
 		if err := b.store.SavePR(pr); err != nil {
 			refetch = true // still open here: check again next poll
+			continue
 		}
+		go b.clones.drop(pr.Repo, pr.Number) // off the poll's lock: a large clone takes a while to delete
 	}
 	return refetch
 }
@@ -336,6 +338,14 @@ func (b *Bot) applyPull(st settings.Settings, r store.Repo, p *github.PullReques
 	b.recompute(pr, st)
 	u.pr = pr
 	err = b.store.SavePR(pr)
+	// A closed (or merged) PR's clone goes now; a push starts its clone's
+	// 24 hours again.
+	switch {
+	case !pr.Open:
+		go b.clones.drop(pr.Repo, pr.Number) // off the poll's lock: a large clone takes a while to delete
+	case u.pushed:
+		b.clones.touch(pr.Repo, pr.Number)
+	}
 	if err == nil && u.pushed {
 		// The review of the previous commit, if one is under way and little
 		// done, is stopped: this commit's replaces it. The replacement waits

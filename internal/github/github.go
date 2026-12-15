@@ -432,6 +432,34 @@ type Client struct {
 
 func (a *App) Installation(id int64) *Client { return &Client{app: a, inst: id} }
 
+// repoNameRE is a repository's full name as GitHub allows it: owner/name.
+var repoNameRE = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?/[A-Za-z0-9._-]+$`)
+
+// ErrNoGitRemote: the GitHub website isn't one the bot fetches from over Git
+// (it isn't https).
+var ErrNoGitRemote = errors.New("the GitHub website is not https, so the bot doesn't fetch over Git from it")
+
+// GitRemote returns where to fetch a repository over Git's HTTPS protocol,
+// and an installation token that may read it (as the password of the user
+// x-access-token). The remote is on the website's host, derived from the
+// API base (WebBaseURL). Only an https remote is given: a token never goes
+// over plain HTTP.
+func (c *Client) GitRemote(ctx context.Context, fullName string) (remote, token string, err error) {
+	if !repoNameRE.MatchString(fullName) || strings.Contains(fullName, "..") {
+		return "", "", fmt.Errorf("not a repository name: %q", fullName)
+	}
+	web := WebBaseURL(c.app.base)
+	u, err := url.Parse(web)
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Host == "" {
+		return "", "", ErrNoGitRemote
+	}
+	tok, err := c.app.token(ctx, c.inst)
+	if err != nil {
+		return "", "", fmt.Errorf("installation token: %w", err)
+	}
+	return strings.TrimRight(web, "/") + "/" + fullName + ".git", tok, nil
+}
+
 func (c *Client) do(ctx context.Context, method, path string, body any, hdr map[string]string, out any) (*http.Response, error) {
 	tok, err := c.app.token(ctx, c.inst)
 	if err != nil {

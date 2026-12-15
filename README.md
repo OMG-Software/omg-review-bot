@@ -20,8 +20,9 @@ built in, and you can install your own instead.
   activity. Org owners manage their members and can give the org its own review settings. An
   administrator sees everything.
 - **Reviews every push.** New PRs are reviewed, and each new commit triggers a re-review after
-  a short wait. A re-review raises new findings only on the code changed since the last review,
-  and doesn't repeat issues it has already raised.
+  a short wait. A re-review raises new findings only on the code changed since the last review
+  (a serious one, `[P1]` or `[P2]`, elsewhere goes in its body), and doesn't repeat issues it has
+  already raised.
 - **Inline comments, graded P1–P5.** Each finding is posted on the exact changed line, labelled
   `[P1] CRITICAL`, `[P2] MAJOR`, `[P3] MINOR (Defect)`, `[P4] MINOR (Quality)` or `[P5] NIT`,
   with a summary on top. You choose the lowest level that gets posted.
@@ -633,8 +634,18 @@ event checks it for replies, so polling only catches anything missed.
    head (or base) commit: `read_file`, `search_code` (a grep) and `list_files`. It uses them for
    the skill's context and verification steps: reading definitions, finding callers, and checking
    a finding against the real code before reporting it. The tools only read the PR's own
-   repository through the installation's API; nothing is run, and at most 8 calls run per model
-   turn. The review's ignore patterns keep files out of the review, not out of reach: a search
+   repository; nothing is run, and at most 8 calls run per model turn. Where a `git` program is
+   installed and GitHub is served over HTTPS, they read a **local clone**: each PR gets its own,
+   in a directory of its own (made unique when it's created) under the data directory's `clones`
+   folder, holding only the commits its reviews asked for (a shallow fetch of each head and its
+   base, with the installation's token, passed to `git` in its environment). From a clone,
+   `search_code` searches every file of the repository and reads nothing through the API. A
+   clone is removed when its PR is closed (merged or not), or once its branch has had no new
+   commit for 24 hours (counted from the head commit's date, and from each push the bot sees),
+   whichever comes first; one a review is using goes when that review ends. Clones left when the
+   bot stopped are removed when it starts. Without a clone (no `git`, or the fetch failed, which
+   the PR's log says), the tools read through the API: a search then covers at most 300 files,
+   and one review reads at most 1,000 files. The review's ignore patterns keep files out of the review, not out of reach: a search
    skips them unless the model gives a path pattern, and `read_file` opens any file, so the
    model can still read generated or vendored code for context. Turn them off with *Let the model
    read the repository* in a model's settings: a review offers them only if every model it may
@@ -658,11 +669,19 @@ event checks it for replies, so polling only catches anything missed.
    time and tokens are on its heading in the review's raw log. When the diff was split into several parts and the model has the tools, one
    more pass follows: it gets a map of the lines each part changed, what each part's review said
    and found, and no diff, and follows the changes that cross from one part to another. If that
-   pass fails, the review keeps what the parts found. On an automatic re-review, the model is told
+   pass fails, the review keeps what the parts found. A review of a change with 40,000 characters
+   of diff or more (in all its parts), when the model has the tools, ends with one more pass over
+   the code the PR **didn't** change: given a map of what changed and no diff, the model works
+   out what the change alters that other code relies on (a function's meaning, which id, owner or
+   account a lookup now resolves to, a format, an error code) and searches the whole repository
+   for the callers and the other places that do the same job, to find those left as they were. Its
+   findings may be on any file; one outside the diff is posted in the review's body, and one on a
+   file the repository doesn't have is dropped. On an automatic re-review, the model is told
    which lines changed since the bot's last posted review, and only findings on those lines (or
-   within 3 lines of them) are kept: the rest of the PR was reviewed then, which is why the first
-   review is the one that gets the second look and the cross-part pass, and a re-review gets
-   neither. Parts with no such changes aren't sent to the model again. A review asked for with
+   within 3 lines of them) are kept, apart from `[P1]` and `[P2]` findings, which are posted in the
+   review's body wherever they are: the rest of the PR was reviewed then, which is why the first
+   review is the one that gets the second look, the cross-part pass and the pass over the code
+   the PR didn't change, and a re-review gets none of them. Parts with no such changes aren't sent to the model again. A review asked for with
    **Review now**, or the first one the bot posts on a PR, covers everything. The bot
    checks each finding's file and line against the diff, moving it to the nearest changed line
    up to 3 lines away if needed. It drops findings the bot already raised in an earlier review,
@@ -1132,6 +1151,10 @@ a public issue.
   `data/prbot.db`. Keep the `data` folder private; it's gitignored. Orgs' own models and every
   ChatGPT sign-in are stored encrypted (see `secret.key` above); a sign-in only decrypts for the set
   of models it was made for, so one org's model can't use another's.
+- A PR's local clone (in the data directory's `clones` folder) holds its repository's code.
+  `git` runs with no user or system configuration, HTTPS only, no redirects and no hooks, and
+  the installation token reaches it in its environment, scoped to the repository's address, not
+  on its command line.
 - An Anthropic API model without a key of its own sends none: the bot never uses the host's
   `ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL` or other Anthropic environment settings.
 - A ChatGPT sign-in uses an authorization code with PKCE. The verifier never goes through the
