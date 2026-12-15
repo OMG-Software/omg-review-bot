@@ -253,20 +253,23 @@ func (m *cloneManager) prepare(ctx context.Context, cl *github.Client, c *prClon
 		if err := os.MkdirAll(m.root, 0o700); err != nil {
 			return nil, err
 		}
+		// Made and recorded under the lock findLeftovers lists root under,
+		// so a scan for leftovers never sees it unrecorded.
+		m.mu.Lock()
 		d, err := os.MkdirTemp(m.root, cloneDirPrefix(c.repo, c.number))
+		if err == nil {
+			m.mine[d] = true
+		}
+		m.mu.Unlock()
 		if err != nil {
 			return nil, err
 		}
-		m.mu.Lock()
-		m.mine[d] = true
-		m.mu.Unlock()
 		if _, err := m.run(ctx, d, nil, "init", "--bare", "--quiet", d); err != nil {
 			m.remove(c, d, "")
 			return nil, fmt.Errorf("git init: %w", err)
 		}
 		m.mu.Lock()
 		c.dir, dir = d, d
-		m.mine[d] = true
 		m.mu.Unlock()
 	}
 	var missing []string
@@ -519,9 +522,12 @@ func cloneDirPrefix(repo string, number int) string {
 	return fmt.Sprintf("%s-%d-", strings.TrimLeft(safe, "."), number)
 }
 
-// removeTree removes dir and everything in it, read-only files included
+// removeTree is removeTreeNow; tests watch what it removes.
+var removeTree = removeTreeNow
+
+// removeTreeNow removes dir and everything in it, read-only files included
 // (Git makes its pack files read-only, which Windows won't delete).
-func removeTree(dir string) error {
+func removeTreeNow(dir string) error {
 	if err := os.RemoveAll(dir); err == nil {
 		return nil
 	}

@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -550,5 +551,73 @@ func TestLeftoversAreRetriedWithClonesOff(t *testing.T) {
 	}
 	if m.rescan || len(m.undeleted) != 0 {
 		t.Errorf("after the sweep: rescan %v, queued %v", m.rescan, m.undeleted)
+	}
+}
+
+// A scan for leftovers running while reviews make their clones never takes a
+// new clone for one: none is queued for removal or removed under a review.
+func TestLeftoverScanSparesClonesBeingMade(t *testing.T) {
+	ctx := context.Background()
+	src := newSrcRepo(t, map[string]string{"a.go": "package a\n"}, time.Time{})
+	m := testClones(t, src, nil)
+	var removedMu sync.Mutex
+	removed := map[string]bool{}
+	removeTree = func(dir string) error {
+		removedMu.Lock()
+		removed[dir] = true
+		removedMu.Unlock()
+		return removeTreeNow(dir)
+	}
+	t.Cleanup(func() { removeTree = removeTreeNow })
+	const reviews = 24
+	stop := make(chan struct{})
+	scans := make(chan struct{})
+	go func() {
+		defer close(scans)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			m.mu.Lock()
+			m.rescan = true
+			m.mu.Unlock()
+			m.sweep()
+		}
+	}()
+	var wg sync.WaitGroup
+	errs := make(chan string, reviews)
+	for n := 1; n <= reviews; n++ {
+		wg.Add(1)
+		go func(n int) {
+			defer wg.Done()
+			lr, release, err := m.acquire(ctx, nil, "acme/web", n, src.head, src.base)
+			if err != nil {
+				errs <- fmt.Sprintf("PR %d: %v", n, err)
+				return
+			}
+			defer release()
+			time.Sleep(5 * time.Millisecond) // let a few scans pass
+			m.mu.Lock()
+			queued := m.undeleted[lr.dir]
+			m.mu.Unlock()
+			removedMu.Lock()
+			gone := removed[lr.dir]
+			removedMu.Unlock()
+			if queued || gone || !exists(lr.dir) {
+				errs <- fmt.Sprintf("PR %d: its clone was taken as a leftover (queued %v, removed %v)", n, queued, gone)
+			}
+			if _, err := lr.read(ctx, src.head, "a.go"); err != nil {
+				errs <- fmt.Sprintf("PR %d: read: %v", n, err)
+			}
+		}(n)
+	}
+	wg.Wait()
+	close(stop)
+	<-scans
+	close(errs)
+	for e := range errs {
+		t.Error(e)
 	}
 }
