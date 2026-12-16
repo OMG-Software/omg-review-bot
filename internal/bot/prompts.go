@@ -48,11 +48,11 @@ Reply with a single JSON object and nothing else:
 {"summary": "...", "comments": [{"path": "...", "line": 123, "severity": "P1|P2|P3|P4|P5", "title": "...", "body": "..."}]}
 
 Rules:
-- "path" must be a file path exactly as shown after "### File:" in the diff.
-- "line" must be a line number printed in the left gutter of the diff for that file (the full file view uses the same numbers). Prefer lines marked "+" (added). Removed lines ("-") have no number and cannot be commented on.
+- "path" must be a file path exactly as shown after "### File:" in the diff, unless the request says a finding may be on another file of the repository: then it is that file's full path from the repository root.
+- "line" must be a line number printed in the left gutter of the diff for that file (the full file view uses the same numbers). Prefer lines marked "+" (added). Removed lines ("-") have no number and cannot be commented on. On a file outside the diff, where the request allows one, it is that file's line number at the head commit.
 - One issue per comment. "title" is a one-line claim stating the defect, not the topic. Don't put the severity in the title.
 - "body" is markdown in this order: "**Issue:**" what is wrong (1-3 sentences, pointing at the code); "**Why it matters:**" the concrete failure scenario (input or state, then the wrong outcome); "**Suggested fix:**" the specific change, with a short code snippet when clearer than prose.
-- Only report real issues in the changed code. No praise, no comments on formatting a linter would catch, no restating what the code does.
+- Only report real issues in the changed code, or ones it causes elsewhere where the request asks for those. No praise, no comments on formatting a linter would catch, no restating what the code does.
 - "severity" is one of:
 %s
 - If you find nothing worth raising, return an empty "comments" array.
@@ -88,7 +88,7 @@ func batchPrompt(header string, i, n int, bt batch, previous, found []string, pa
 	if s := scope.describe(bt); s != "" && scope.resumes {
 		fmt.Fprintf(&sb, "\nAn earlier review of this commit stopped before it reached the files listed below, and the rest of the pull request was reviewed then. Review the files below in full; findings anywhere else are discarded.\n%s", s)
 	} else if s != "" {
-		fmt.Fprintf(&sb, "\nThis is a re-review after new commits. The rest of the pull request was reviewed before, at commit %s. Report only problems in the code changed since then, listed below, including problems those changes cause elsewhere; put each finding on one of these lines, or within %d lines of one. Findings anywhere else are discarded.\n%s", short(scope.since), scopeSlack, s)
+		fmt.Fprintf(&sb, "\nThis is a re-review after new commits. The rest of the pull request was reviewed before, at commit %s. Report only problems in the code changed since then, listed below, including problems those changes cause elsewhere; put each finding on one of these lines, or within %d lines of one. Findings anywhere else are discarded, except a P1 or P2, which is posted in the review's body: put a serious problem these changes cause in another place where its fix belongs.\n%s", short(scope.since), scopeSlack, s)
 	}
 	switch {
 	case pass > 1 && deepLook(bt, scope):
@@ -173,26 +173,8 @@ func integrationPrompt(header string, p plan, summaries, previous, found []strin
 	sb.WriteString(header)
 	fmt.Fprintf(&sb, "\nThe diff of this pull request is large, so it was split into %d parts, and each was reviewed by someone who saw only that part. They have finished. You are the last reviewer, and what you look at is how the parts fit together: the problems that no single part shows.\n", len(p.batches))
 	sb.WriteString("\nWhat each part changed. You are not given the diff this time. The ranges are new-file line numbers at the head commit: open them with read_file.\n")
-	var mapped strings.Builder
-	for i, bt := range p.batches {
-		fmt.Fprintf(&mapped, "Part %d:\n", i+1)
-		for _, path := range bt.paths {
-			var rs []string
-			for _, sp := range bt.spans[path] {
-				if sp.lo == sp.hi {
-					rs = append(rs, strconv.Itoa(sp.lo))
-				} else {
-					rs = append(rs, fmt.Sprintf("%d-%d", sp.lo, sp.hi))
-				}
-			}
-			if len(rs) == 0 {
-				rs = []string{"the whole file"}
-			}
-			fmt.Fprintf(&mapped, "- %s: %s\n", path, strings.Join(rs, ", "))
-		}
-	}
 	// The request has no diff, so the room a part's diff has is the map's.
-	sb.WriteString(textutil.Truncate(mapped.String(), min(24_000, mapRoom)))
+	sb.WriteString(textutil.Truncate(changeMap(p), min(24_000, mapRoom)))
 	room := listRoom
 	list := func(intro string, items []string) {
 		if len(items) == 0 {
@@ -223,6 +205,77 @@ Follow what the change does across the parts. For each main flow it adds or alte
 - The docs and tests in other parts: do they describe what the code does?
 
 Report only what you confirmed by reading the code, with the file and line where the fix belongs, on a line the change touched (the ranges above). A problem you can't place on one of them is still worth reporting: use the nearest changed line of the file where it belongs. Respond with the JSON object only; an empty "comments" array if you find nothing.`)
+	return sb.String()
+}
+
+// changeMap lists, part by part, the files a plan changes and the new-file
+// line ranges of its hunks.
+func changeMap(p plan) string {
+	var mapped strings.Builder
+	for i, bt := range p.batches {
+		if len(p.batches) > 1 {
+			fmt.Fprintf(&mapped, "Part %d:\n", i+1)
+		}
+		for _, path := range bt.paths {
+			var rs []string
+			for _, sp := range bt.spans[path] {
+				if sp.lo == sp.hi {
+					rs = append(rs, strconv.Itoa(sp.lo))
+				} else {
+					rs = append(rs, fmt.Sprintf("%d-%d", sp.lo, sp.hi))
+				}
+			}
+			if len(rs) == 0 {
+				rs = []string{"the whole file"}
+			}
+			fmt.Fprintf(&mapped, "- %s: %s\n", path, strings.Join(rs, ", "))
+		}
+	}
+	return mapped.String()
+}
+
+// blastPrompt is the user prompt for the pass over the code a pull request
+// didn't change but that relies on what it changed: callers, other places that
+// do the same job, and the places that compare or check the same things. The
+// passes over the diff read around each change; this one goes looking for what
+// the change reaches. summaries are what the parts' reviewers said, previous
+// the bot's comments from earlier reviews and found this review's findings so
+// far; the lists together take at most listRoom characters, and the map of
+// what changed at most mapRoom.
+func blastPrompt(header string, p plan, summaries, previous, found []string, listRoom, mapRoom int) string {
+	var sb strings.Builder
+	sb.WriteString(header)
+	sb.WriteString("\nThe changed lines of this pull request have been reviewed. You are the last reviewer, and you look at the code the pull request did NOT change: the places elsewhere in the repository that rely on what it changed, which no earlier reviewer read. A change is often right where it is made and wrong where it lands: a caller still passing the old meaning, a check in another file still comparing the old id, a second implementation of the same rule left as it was.\n")
+	sb.WriteString("\nWhat changed. You are not given the diff this time. The ranges are new-file line numbers at the head commit: open them with read_file (version \"base\" shows the code before the change).\n")
+	sb.WriteString(textutil.Truncate(changeMap(p), min(24_000, mapRoom)))
+	room := listRoom
+	list := func(intro string, items []string) {
+		if len(items) == 0 {
+			return
+		}
+		sb.WriteString(intro)
+		for j, it := range items {
+			l := "- " + it + "\n"
+			if len(l) > room {
+				fmt.Fprintf(&sb, "- ...and %d more\n", len(items)-j)
+				room = 0
+				return
+			}
+			sb.WriteString(l)
+			room -= len(l)
+		}
+	}
+	list("\nWhat the reviewers of the changed lines said:\n", summaries)
+	list("\nYou already raised these issues in an earlier review. Do NOT repeat them; only report new problems:\n", previous)
+	list("\nThese issues have already been found in this review and will be posted. Do NOT repeat them:\n", found)
+	sb.WriteString(`
+Work in two steps.
+
+1. From the changed code (read it, and the base version where it helps), work out what the change alters that other code may rely on: a function's arguments, return value, errors, defaults or side effects; which id, owner, account, container, folder or setting a lookup now resolves to; a type's fields or variants; a wire format, schema, config key, error code, file layout or ordering; a rule the change now applies in some places.
+
+2. For each of those, search the whole repository for every other place that uses it or does the same job its own way: the callers, other implementations, the places that compare the same ids, check the same permission or grant, refresh or withdraw the same account, or build the same value. search_code covers every file of the repository: search by the names involved (functions, fields, types, keys, error codes), not only by the changed function's name. Read each place you find, above all in files the diff doesn't touch, and ask whether it still agrees with the new behaviour. Where the change routes something through a new rule in some places, find the places that still use the old one.
+
+Report only what you confirmed by reading the code, and say in the finding which change it follows from. Unlike the earlier passes, a finding may be on any file of the repository: give "path" as the file's full path from the repository root, exactly as search_code and list_files show it, and "line" as its line number at the head commit, as read_file numbers it. Put each finding where the fix belongs: on the place that no longer agrees, or on the changed line if the change itself should be different. Respond with the JSON object only; an empty "comments" array if you find nothing.`)
 	return sb.String()
 }
 
@@ -552,7 +605,7 @@ func reviewBody(ri reviewInfo) string {
 		fmt.Fprintf(&sb, "_%s_\n\n", l)
 	}
 	if ri.since != "" {
-		fmt.Fprintf(&sb, "_New findings are only on code changed since the last review (`%s`); the rest was reviewed then._\n\n", short(ri.since))
+		fmt.Fprintf(&sb, "_New findings are only on code changed since the last review (`%s`), apart from serious ones ([P1] or [P2]), which are listed below wherever they are; the rest was reviewed then._\n\n", short(ri.since))
 	}
 	if ri.carried > 0 {
 		fmt.Fprintf(&sb, "_This review also covers the %d file(s) an earlier partial review did not reach._\n\n", ri.carried)

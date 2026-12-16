@@ -196,6 +196,10 @@ type Bot struct {
 	docsMu    sync.Mutex
 	docsCache map[string]docsEntry // project guideline docs by repo@ref
 
+	// clones are the pull requests' local clones the review tools read
+	// (see clones.go).
+	clones *cloneManager
+
 	// box seals organizations' own models (see secretBox; tests may set it).
 	boxMu sync.Mutex
 	box   *secret.Box
@@ -240,7 +244,7 @@ type Bot struct {
 }
 
 func New(st *store.Store, dataDir string, log *slog.Logger) *Bot {
-	return &Bot{
+	b := &Bot{
 		store:   st,
 		dataDir: dataDir,
 		log:     log,
@@ -273,11 +277,15 @@ func New(st *store.Store, dataDir string, log *slog.Logger) *Bot {
 		// arriving doesn't start over at every restart.
 		lastWebhook: st.LastDeliveryAt(),
 	}
+	b.clones = newCloneManager(dataDir)
+	b.clones.logf = b.logf
+	return b
 }
 
 // Run polls until ctx is cancelled. Four workers process the queue, so the
 // model handles at most four requests at a time.
 func (b *Bot) Run(ctx context.Context) {
+	go b.clones.janitor(ctx)
 	if err := b.store.ResetReviewing(); err != nil {
 		b.log.Warn("reset interrupted reviews", "err", err)
 	}

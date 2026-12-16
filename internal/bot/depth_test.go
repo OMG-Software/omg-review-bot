@@ -441,8 +441,11 @@ func TestCleanLargePartGetsASecondLook(t *testing.T) {
 	e.b.pollOnce(e.ctx)
 	drain(e.ctx, e.b)
 	prompts := e.lm.prompts["code_review"]
-	if len(prompts) != 2 {
-		t.Fatalf("a large clean diff took %d requests, want 2", len(prompts))
+	if len(prompts) != 3 {
+		t.Fatalf("a large clean diff took %d requests, want 3 (two looks, then the code relying on it)", len(prompts))
+	}
+	if !strings.Contains(prompts[2], blastMarker) {
+		t.Errorf("the last request isn't the pass over the code relying on the change:\n%.600s", prompts[2])
 	}
 	for _, want := range []string{"This is pass 2", "Earlier passes found nothing", "If a later step fails after an earlier one succeeded", "tied to the item's identity"} {
 		if !strings.Contains(prompts[1], want) {
@@ -574,13 +577,17 @@ func TestIntegrationPassAcrossParts(t *testing.T) {
 		reviewOf(), reviewOf(), // part 1, and its second look
 		reviewOf(), reviewOf(), // part 2, and its second look
 		reviewOf(crossPart), // across the parts
+		reviewOf(),          // the code relying on the change
 	}
 	e.b.pollOnce(e.ctx)
 	drain(e.ctx, e.b)
 
 	prompts := e.lm.prompts["code_review"]
-	if len(prompts) != 5 {
-		t.Fatalf("model asked %d times, want 5 (two parts twice, then across them)", len(prompts))
+	if len(prompts) != 6 {
+		t.Fatalf("model asked %d times, want 6 (two parts twice, across them, then the code relying on them)", len(prompts))
+	}
+	if !strings.Contains(prompts[5], blastMarker) {
+		t.Errorf("the last request isn't the pass over the code relying on the change:\n%.600s", prompts[5])
 	}
 	for i, want := range []string{"This is part 1 of 2", "This is pass 2", "This is part 2 of 2", "This is pass 2"} {
 		if !strings.Contains(prompts[i], want) {
@@ -638,6 +645,9 @@ func TestIntegrationPassNeedsToolsAndKeepsWhatPartsFound(t *testing.T) {
 		if strings.Contains(p, "You are the last reviewer") {
 			t.Errorf("a review without tools ran the cross-part pass")
 		}
+		if strings.Contains(p, blastMarker) {
+			t.Errorf("a review without tools ran the pass over the code relying on the change")
+		}
 	}
 
 	e = setup(func(*settings.Settings) {})
@@ -648,8 +658,8 @@ func TestIntegrationPassNeedsToolsAndKeepsWhatPartsFound(t *testing.T) {
 	e.lm.failOffer = 5
 	e.b.pollOnce(e.ctx)
 	drain(e.ctx, e.b)
-	if e.lm.toolOffers != 5 {
-		t.Fatalf("model asked %d times, want 5 (the last, across the parts, failing)", e.lm.toolOffers)
+	if e.lm.toolOffers != 6 {
+		t.Fatalf("model asked %d times, want 6 (the fifth, across the parts, failing, then the code relying on them)", e.lm.toolOffers)
 	}
 	if len(e.gh.reviews) != 1 || !slices.ContainsFunc(e.gh.reviews[0].Comments, func(c github.DraftComment) bool { return c.Path == "big2.go" && c.Line == 9 }) {
 		t.Errorf("the finding from a part is missing from the review after the cross-part pass failed: %+v", e.gh.reviews)
