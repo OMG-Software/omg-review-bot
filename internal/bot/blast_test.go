@@ -3,6 +3,7 @@ package bot
 import (
 	"context"
 	"fmt"
+	"github.com/OMG-Software/omg-review-bot/internal/store"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -227,6 +228,39 @@ func TestHeldRepositoryFindingsAreCheckedAgainstTheRepository(t *testing.T) {
 		if !strings.Contains(systems[i], "use read_file and search_code on the files changed since") {
 			t.Errorf("held check %d wasn't offered the tools: %s", i+1, systems[i])
 		}
+	}
+}
+
+// Without the tools, a held finding that follows from code elsewhere can't be
+// checked against what changed: it's kept as it was, and its line isn't
+// taken as confirmed at head, so if it stays held a later review with the
+// tools still checks it against everything that changed since it was found.
+func TestHeldRepositoryFindingWithoutToolsStaysUnconfirmed(t *testing.T) {
+	e := newReviewEnv(t, reviewOf(), noApproval)
+	seedHeld(t, e, "zzz000",
+		finding{Path: "pkg/still.go", Line: 5, Severity: "P2", Title: "Refresh misses the parent's account", Body: "x", Repo: true, Seen: "zzz000", SeenPath: "pkg/still.go"},
+		finding{Path: "pkg/same.go", Line: 2, Severity: "P2", Title: "Nothing changed since", Body: "x", Repo: true, Seen: "aaa111", SeenPath: "pkg/same.go"})
+	e.gh.compareFiles = []any{map[string]any{"filename": "main.go"}}
+	app, err := github.NewApp(1, testKey(t), e.cfg.GitHub.APIBaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pr := &store.PR{AccountID: 500, InstallationID: 10, Repo: "acme/web", Number: 7, Open: true}
+	var raw strings.Builder
+	kept, _, err := e.b.recheckHeld(e.ctx, e.cfg, nil, app.Installation(10), nil, pr, "aaa111",
+		[]github.PRFile{{Filename: "main.go"}}, &raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := len(e.lm.prompts["held_check"]); n != 0 {
+		t.Errorf("held checks = %d, want none without the tools", n)
+	}
+	seen := map[string]string{}
+	for _, f := range kept {
+		seen[f.Path] = f.Seen
+	}
+	if len(kept) != 2 || seen["pkg/still.go"] != "zzz000" || seen["pkg/same.go"] != "aaa111" {
+		t.Errorf("kept %d, seen %v; want both, pkg/still.go still at zzz000:\n%s", len(kept), seen, raw.String())
 	}
 }
 

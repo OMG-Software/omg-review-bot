@@ -101,6 +101,7 @@ func (b *Bot) recheckHeld(ctx context.Context, st settings.Settings, lc llm.Clie
 	status := prFileStatus(files)
 	diffs := heldDiffs(ctx, cl, pr.Repo, head)
 
+	unchecked := 0
 	byPath := map[string][]finding{}
 	since := map[string]map[string]bool{} // path -> files changed since its findings that follow from code elsewhere
 	var paths []string
@@ -128,10 +129,20 @@ func (b *Bot) recheckHeld(ctx context.Context, st settings.Settings, lc llm.Clie
 		// the PR follows from code elsewhere, which can fix it without its
 		// own file changing: it's checked if anything changed since, with
 		// the tools to read what did.
-		if changed != nil && !changed[f.Path] && !changed[old] && (!f.Repo || len(changed) == 0 || !rt.on()) {
-			f.Seen = head // the file hasn't changed since, so the line holds
-			kept = append(kept, f)
-			continue
+		if changed != nil && !changed[f.Path] && !changed[old] {
+			switch {
+			case !f.Repo || len(changed) == 0:
+				f.Seen = head // the file hasn't changed since, so the line holds
+				kept = append(kept, f)
+				continue
+			case !rt.on():
+				// What changed can't be read without the tools: kept as it
+				// was, and not confirmed (Seen stays), so a review with the
+				// tools checks it against all that changed since.
+				kept = append(kept, f)
+				unchecked++
+				continue
+			}
 		}
 		if byPath[f.Path] == nil {
 			paths = append(paths, f.Path)
@@ -147,7 +158,6 @@ func (b *Bot) recheckHeld(ctx context.Context, st settings.Settings, lc llm.Clie
 		}
 	}
 
-	unchecked := 0
 	for _, path := range paths {
 		fs := byPath[path]
 		b.setCurrent(ctx, pr, "Checking held findings in %s on %s#%d", path, pr.Repo, pr.Number)
