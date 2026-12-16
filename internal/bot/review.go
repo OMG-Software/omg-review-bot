@@ -53,7 +53,24 @@ type finding struct {
 	// are stored with it, and never taken from a model's answer.
 	Seen     string `json:"seen,omitempty"`
 	SeenPath string `json:"seen_path,omitempty"`
+	// Note: posted in the review's body, not on a line. A re-review sets it
+	// on a serious finding outside the code changed since the last review
+	// (see keepOutsideRank); like Seen, it's never taken from a model.
+	Note bool `json:"note,omitempty"`
+	// Repo: found by the pass over the code the change didn't change (see
+	// blastPass), so Path is a repository path, kept as written rather than
+	// matched onto a file of the diff, and the finding stands while that
+	// file is in the repository, in the PR or not (see recheckHeld). Set by
+	// the bot, never taken from a model.
+	Repo bool `json:"repo,omitempty"`
 }
+
+// keepOutsideRank is the least severe level (as a rank) at which a
+// re-review keeps a finding on code that didn't change since the last
+// review, as a note in its body. Less severe ones are left out, so a push
+// isn't answered with nitpicks on code it never touched; a P1 or P2 is
+// worth hearing about wherever it is.
+const keepOutsideRank = 2
 
 type modelOutput struct {
 	Summary  string    `json:"summary"`
@@ -538,6 +555,10 @@ func (b *Bot) addFileContents(ctx context.Context, rt *repoTools, p *plan, files
 			if added[path] {
 				continue
 			}
+			// A clone knows each file's size, so one that can't fit isn't read.
+			if size, ok := rt.knownSize(ctx, rt.head, path); ok && size >= room {
+				continue
+			}
 			content, err := rt.file(ctx, rt.head, path)
 			// Numbering only lengthens a file, so one that doesn't fit as it
 			// is isn't numbered just to be thrown away.
@@ -809,6 +830,25 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 		return nil, fmt.Errorf("model context (%d tokens) is too small for the skill and PR description; raise 'Context tokens' in Settings or shorten the skill", st.LLM.ContextTokens)
 	}
 	p := buildPlan(st, files, budget)
+	if len(p.batches) > 0 && rt.on() {
+		// A local clone lets the tools read and search the whole repository
+		// (see clones.go); without one they read through the API. Without
+		// the tools a review reads only a few files, which isn't worth
+		// fetching the repository for.
+		b.noteDoing(ctx, "fetching the repository")
+		began := time.Now()
+		lr, release, err := b.clones.acquire(ctx, cl, pr.Repo, pr.Number, head, gp.Base.SHA)
+		switch {
+		case err == nil:
+			defer release()
+			rt.local = lr
+			fmt.Fprintf(&raw, "repository: read from a local clone (ready in %s)\n\n", time.Since(began).Round(time.Millisecond))
+		case errors.Is(err, errClonesOff):
+		default:
+			b.logf("warn", pr.Repo, pr.Number, "couldn't fetch the repository into a local clone, so the review reads it through the API: %v", err)
+			fmt.Fprintf(&raw, "repository: read through the API (no local clone: %v)\n\n", err)
+		}
+	}
 	// The whole files beside a part's diff are context, not what is under
 	// review: they don't get to grow a part back to the size the cap removed.
 	if sent := b.addFileContents(ctx, rt, &p, files, min(budget, 2*maxPartChars)); len(sent) > 0 {
@@ -1197,10 +1237,14 @@ func (b *Bot) reviewPass(ctx context.Context, st settings.Settings, pr *store.PR
 	defer func() { ps.label, ps.raw = lc.Label(), raw.String() }()
 	all := append([]finding(nil), in.seed...)
 	maxRank := passRank(st)
-	outside := 0 // findings on code that didn't change since the last review
+	outside := 0 // findings on code that didn't change since the last review, left out
+	noted := 0   // the serious ones of those, kept as notes
 	defer func() {
 		if outside > 0 {
 			fmt.Fprintf(&raw, "%d finding(s) left out: not on code changed since %s\n\n", outside, short(in.scope.since))
+		}
+		if noted > 0 {
+			fmt.Fprintf(&raw, "%d serious finding(s) not on code changed since %s kept as notes\n\n", noted, short(in.scope.since))
 		}
 	}()
 	reviewed, said := false, false // a part was reviewed; the model gave a summary or a finding
@@ -1213,20 +1257,33 @@ func (b *Bot) reviewPass(ctx context.Context, st settings.Settings, pr *store.PR
 	}()
 	// take adds what a model reported to the review, and says how many of its
 	// findings are new at a level that sends the part through another pass.
-	take := func(out modelOutput) (fresh int) {
+	// wide: the findings are from blastPass, which set their Repo itself.
+	take := func(out modelOutput, wide bool) (fresh int) {
 		for _, f := range out.Comments {
-			f.Seen, f.SeenPath = "", "" // set when it's held, not by the model
+			f.Seen, f.SeenPath, f.Note = "", "", false // set by the bot, not by the model
+			f.Repo = wide && f.Repo
+			written := f.Path
 			f, ok := normFinding(p, f)
 			if !ok {
 				continue
 			}
 			said = true // even if posted before or off the changes: the model did review
+			if !wide && in.scope != nil {
+				f.Path = written // normFinding matched it onto the diff
+				if f, ok = reReviewPath(ctx, in.rt, p, f, &raw); !ok {
+					continue
+				}
+			}
 			if isDuplicate(f, in.mine) {
 				continue
 			}
 			if !in.scope.covers(f) {
-				outside++
-				continue
+				if r := settings.SeverityRank(f.Severity); r == 0 || r > keepOutsideRank {
+					outside++
+					continue
+				}
+				f.Note = true
+				noted++
 			}
 			if k := sameIndex(f, all); k >= 0 {
 				// Found again, but more severe: passed on too, so the
@@ -1305,7 +1362,7 @@ func (b *Bot) reviewPass(ctx context.Context, st settings.Settings, pr *store.PR
 				counted = true
 				b.partDone(pr)
 			}
-			if fresh := take(out); fresh == 0 && pass >= minPasses(bt, in.scope) {
+			if fresh := take(out, false); fresh == 0 && pass >= minPasses(bt, in.scope) {
 				break
 			}
 		}
@@ -1318,7 +1375,154 @@ func (b *Bot) reviewPass(ctx context.Context, st settings.Settings, pr *store.PR
 	if ps.err == nil && reviewed && in.scope == nil && len(p.batches) > 1 && in.rt.on() {
 		b.integrationPass(ctx, st, pr, lc, many, p, in, all, &ps, &raw, take)
 	}
+	// What the change reaches in the code it didn't change, looked for last.
+	// take has added every finding so far to all.
+	if ps.err == nil && reviewed && blastLook(p, in.scope) && in.rt.on() {
+		b.blastPass(ctx, st, pr, lc, many, p, in, all, &ps, &raw, take)
+	}
 	return ps
+}
+
+// blastLook says whether a review gets the pass over the code that relies on
+// what the change changed (see blastPrompt): a full review of a large change,
+// one with at least secondLookChars of diff. A re-review keeps only findings
+// on what changed since the last one, so it doesn't; neither does a small
+// change, where the passes over the diff can follow its few callers.
+func blastLook(p plan, scope *reviewScope) bool {
+	if scope != nil {
+		return false
+	}
+	n := 0
+	for _, bt := range p.batches {
+		n += len(bt.text)
+	}
+	return n >= secondLookChars
+}
+
+// blastPass looks for what the change breaks in the code it didn't change
+// (see blastPrompt). Its findings may be on any file of the repository: one
+// outside the diff is posted in the review's body (prepareFindings). A
+// finding on a file the repository doesn't have is dropped.
+func (b *Bot) blastPass(ctx context.Context, st settings.Settings, pr *store.PR, lc modelClient, many bool,
+	p plan, in reviewInputs, all []finding, ps *reviewPass, raw *strings.Builder, take func(modelOutput, bool) int) {
+	label := "the code that relies on the change"
+	if many {
+		label = lc.Label() + ", " + label
+	} else {
+		b.setStep(ctx, pr, doneParts(p, len(all), "Checking the code that relies on the change"),
+			"Reviewing %s#%d (%s)", pr.Repo, pr.Number, label)
+	}
+	var found, paths []string
+	for _, f := range all {
+		found = append(found, findingLine(f))
+	}
+	for _, bt := range p.batches {
+		paths = append(paths, bt.paths...)
+	}
+	user := blastPrompt(in.header, p, ps.summaries, previousFor(in.mine, paths), found, in.listRoom, in.mapRoom)
+	var out modelOutput
+	began := time.Now()
+	usage, rawOut, err := b.chatTools(ctx, lc, st, in.rt, reviewSchema, "code_review", in.system, user, in.toolRoom, &out)
+	fmt.Fprintf(raw, "%s\n%s\n\n", passHeader(label, time.Since(began), usage), rawOut)
+	ps.usage.PromptTokens += usage.PromptTokens
+	ps.usage.CompletionTokens += usage.CompletionTokens
+	if err != nil {
+		b.logf("warn", pr.Repo, pr.Number, "the review of the code that relies on the change by %s failed, so the review has what the earlier passes found: %v", lc.Label(), err)
+		return
+	}
+	if !in.rt.on() {
+		// The tools were turned off during this call (a model it failed
+		// over to refused them), so its answer never read the repository.
+		fmt.Fprintf(raw, "findings of the review of the code that relies on the change left out: it was answered without the repository tools\n")
+		b.logf("warn", pr.Repo, pr.Number, "the review of the code that relies on the change was answered without the repository tools, so its findings are left out")
+		return
+	}
+	out.Comments = b.existingPaths(ctx, in.rt, p, out.Comments, raw)
+	take(out, true)
+}
+
+// existingPaths keeps the findings on a file of the diff or of the repository
+// at the head commit, with the path written as the repository has it, and
+// marks them Repo. A path the repository or the diff has exactly is kept as it
+// is: matching by suffix would move a finding on unchanged pkg/foo.go onto a
+// changed foo.go. Only a path found in neither is matched by suffix onto a
+// file of the diff.
+func (b *Bot) existingPaths(ctx context.Context, rt *repoTools, p plan, fs []finding, raw *strings.Builder) []finding {
+	have, whole := repoListing(rt.tree(ctx, rt.head))
+	var kept []finding
+	for _, f := range fs {
+		f, ok := placeRepoPath(have, whole, p, f)
+		if !ok {
+			fmt.Fprintf(raw, "finding on %s left out: the repository has no such file\n", textutil.Truncate(f.Path, 200))
+			continue
+		}
+		f.Repo = true
+		kept = append(kept, f)
+	}
+	return kept
+}
+
+// repoListing is the set of a listing's paths, and whether it's whole: a
+// listing that failed or was cut short can't say a file is missing.
+func repoListing(t toolTree) (have map[string]bool, whole bool) {
+	have = make(map[string]bool, len(t.paths))
+	for _, path := range t.paths {
+		have[path] = true
+	}
+	return have, t.err == nil && !t.truncated
+}
+
+// placeRepoPath writes a finding's path as the diff or the repository (the
+// paths it has at head, and whether that listing is whole) has it: exactly
+// if either has it, else matched by suffix onto a file of the diff (see
+// existingPaths). ok is false when neither has the file.
+func placeRepoPath(have map[string]bool, whole bool, p plan, f finding) (_ finding, ok bool) {
+	exact := cleanRepoPath(strings.Trim(strings.TrimSpace(f.Path), "`"))
+	if _, inDiff := p.files[exact]; inDiff || have[exact] {
+		f.Path = exact
+		return f, true
+	}
+	// A path written as a diff names it ("a/foo.go", "b/foo.go").
+	for _, pre := range []string{"a/", "b/"} {
+		if q := strings.TrimPrefix(exact, pre); q != exact && (p.files[q] != nil || have[q]) {
+			f.Path = q
+			return f, true
+		}
+	}
+	if !whole {
+		// Without a whole listing the file may well be there: it stays as
+		// written, never matched by suffix onto another file of the diff.
+		f.Path = exact
+		return f, true
+	}
+	// The repository has no such file: one loosely written path of a diff
+	// file ("src/foo.go" for foo.go) is that file, and anything else goes.
+	if m := matchPath(p.files, f.Path); p.files[m] != nil {
+		f.Path = m
+		return f, true
+	}
+	f.Path = exact
+	return f, false
+}
+
+// reReviewPath places the path of a re-review's finding, as the model wrote
+// it. A serious finding is kept wherever it is (as a note: see
+// keepOutsideRank), so a path the diff doesn't have is placed as blastPass
+// places its findings: one the repository has stays as it is, marked Repo,
+// rather than matched by suffix onto a file of the diff, and one on a file
+// the repository doesn't have is left out (ok false).
+func reReviewPath(ctx context.Context, rt *repoTools, p plan, f finding, raw *strings.Builder) (_ finding, ok bool) {
+	if exact := cleanRepoPath(strings.Trim(strings.TrimSpace(f.Path), "`")); p.files[exact] != nil {
+		f.Path = exact
+		return f, true
+	}
+	have, whole := repoListing(rt.tree(ctx, rt.head))
+	if f, ok = placeRepoPath(have, whole, p, f); !ok {
+		fmt.Fprintf(raw, "finding on %s left out: the repository has no such file\n", textutil.Truncate(f.Path, 200))
+		return f, false
+	}
+	f.Repo = p.files[f.Path] == nil
+	return f, true
 }
 
 // touchedParts is how many of the plan's parts the review looks at: all, or
@@ -1376,7 +1580,7 @@ func passHeader(label string, took time.Duration, u llm.Response) string {
 // cross-part integration as what remained unchecked. A failed pass keeps what
 // the parts found, as a failed later pass of a part does.
 func (b *Bot) integrationPass(ctx context.Context, st settings.Settings, pr *store.PR, lc modelClient, many bool,
-	p plan, in reviewInputs, all []finding, ps *reviewPass, raw *strings.Builder, take func(modelOutput) int) {
+	p plan, in reviewInputs, all []finding, ps *reviewPass, raw *strings.Builder, take func(modelOutput, bool) int) {
 	label := fmt.Sprintf("how the %d parts fit together", len(p.batches))
 	if many {
 		label = lc.Label() + ", " + label
@@ -1402,7 +1606,7 @@ func (b *Bot) integrationPass(ctx context.Context, st settings.Settings, pr *sto
 		b.logf("warn", pr.Repo, pr.Number, "the review of how the parts fit together by %s failed, so the review has only what the parts found: %v", lc.Label(), err)
 		return
 	}
-	take(out)
+	take(out, false)
 }
 
 // reviewEvent picks the review's event from the open findings: blocking at
@@ -1563,7 +1767,7 @@ func normFinding(p plan, f finding) (finding, bool) {
 	// A model's path may be loosely written; a held finding's (it has Seen)
 	// is a real file's name, and stays it even if the PR no longer shows
 	// that file: it's posted as a note rather than moved to a similar name.
-	if f.Seen == "" {
+	if f.Seen == "" && !f.Repo {
 		f.Path = matchPath(p.files, f.Path)
 	}
 	return f, f.Title != "" || f.Body != ""
@@ -1635,6 +1839,10 @@ func prepareFindings(st settings.Settings, p plan, all []finding, mine []github.
 		kept = kept[:limit]
 	}
 	for _, f := range kept {
+		if f.Note {
+			notes = append(notes, f)
+			continue
+		}
 		if df := p.files[f.Path]; df != nil {
 			if df.Valid(f.Line) {
 				inline = append(inline, f)

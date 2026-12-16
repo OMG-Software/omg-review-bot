@@ -167,8 +167,9 @@ func TestNoteRepliesSeesFixNote(t *testing.T) {
 }
 
 // A re-review raises new findings only on the code changed since the last
-// review, says so in the prompt and the review, and edits the PR's one
-// review notice instead of posting another.
+// review, apart from a serious one elsewhere, which goes in its body; it says
+// so in the prompt and the review, and edits the PR's one review notice
+// instead of posting another.
 func TestReReviewOnlyOnChangedLines(t *testing.T) {
 	e := newReviewEnv(t, reviewOf(divFinding), noApproval)
 	e.b.pollOnce(e.ctx)
@@ -179,8 +180,9 @@ func TestReReviewOnlyOnChangedLines(t *testing.T) {
 
 	const added = "@@ -18,3 +20,4 @@ func other() {\n \tx := 0\n+\ty := 2\n \tz := 3"
 	oldCode := `{"path":"main.go","line":12,"severity":"P2","title":"Printing the result","body":"Was there before."}`
+	oldMinor := `{"path":"main.go","line":14,"severity":"P3","title":"The loop bound is off by one","body":"Also there before."}`
 	newCode := `{"path":"main.go","line":21,"severity":"P2","title":"y is never used","body":"Remove it."}`
-	e.push("ccc333", e.gh.patch+"\n"+added, strings.Repeat("// line\n", 30), reviewOf(oldCode, newCode), "2026-01-01T00:10:00Z")
+	e.push("ccc333", e.gh.patch+"\n"+added, strings.Repeat("// line\n", 30), reviewOf(oldCode, oldMinor, newCode), "2026-01-01T00:10:00Z")
 	e.gh.mu.Lock()
 	e.gh.compareFiles = []any{map[string]any{"filename": "main.go", "status": "modified", "patch": added}}
 	e.gh.mu.Unlock()
@@ -191,8 +193,14 @@ func TestReReviewOnlyOnChangedLines(t *testing.T) {
 		t.Fatalf("reviews = %d, want the push re-reviewed", len(e.gh.reviews))
 	}
 	rv := e.gh.reviews[1]
-	if len(rv.Comments) != 1 || rv.Comments[0].Line != 21 || strings.Contains(rv.Body, "Printing the result") {
+	if len(rv.Comments) != 1 || rv.Comments[0].Line != 21 {
 		t.Errorf("re-review comments = %+v; want only the finding on the changed line 21\n%s", rv.Comments, rv.Body)
+	}
+	// The serious finding on code that didn't change is in the body; the
+	// minor one is left out.
+	if !strings.Contains(rv.Body, "Findings not attached to a changed line (1)") || !strings.Contains(rv.Body, "Printing the result") ||
+		strings.Contains(rv.Body, "off by one") {
+		t.Errorf("re-review body should list only the serious finding outside the change:\n%s", rv.Body)
 	}
 	if !strings.Contains(rv.Body, "New findings are only on code changed since the last review (`aaa111`)") {
 		t.Errorf("re-review doesn't say what it covered:\n%s", rv.Body)
