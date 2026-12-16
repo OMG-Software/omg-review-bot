@@ -296,7 +296,9 @@ func TestReasoningExhaustedUnderLearnedCap(t *testing.T) {
 	if !errors.Is(err, llm.ErrReasoningExhausted) {
 		t.Fatalf("err = %v, want ErrReasoningExhausted kept", err)
 	}
-	if msg := err.Error(); strings.Contains(msg, "raise") || !strings.Contains(msg, "49152 output tokens") || !strings.Contains(msg, "1.5 times") || !strings.Contains(msg, "next model takes over") {
+	// No advice to raise the setting, and no promise of a next model: the
+	// job may have only this one.
+	if msg := err.Error(); strings.Contains(msg, "raise 'Max") || !strings.Contains(msg, "49152 output tokens") || !strings.Contains(msg, "won't help") || strings.Contains(msg, "next model") {
 		t.Errorf("message = %q", msg)
 	}
 }
@@ -351,6 +353,52 @@ func (hangingClient) Chat(ctx context.Context, _ llm.Request) (*llm.Response, er
 
 type answerClient struct{ llm.Client }
 
+// cutClient answers with a reply cut off at its output cap.
+type cutClient struct{ llm.Client }
+
+func (cutClient) Chat(_ context.Context, req llm.Request) (*llm.Response, error) {
+	return &llm.Response{Content: `{"comments": [`, CompletionTokens: req.MaxTokens, Truncated: true}, nil
+}
+
+// An answer cut off at the learned cap used the cap, not what it needed. Were
+// it learned from, one such answer among fewer than 1000 would be the 99.9th
+// percentile, raising the cap 1.5 times each time until it no longer applied.
+func TestCutOffAnswersAreNotLearnedFrom(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	b := New(st, t.TempDir(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	cfg := settings.LLM{ID: "a", Name: "beam", Provider: "p", Model: "beam", TimeoutSeconds: 600, MaxOutputTokens: 131072}
+	cut := modelUse{cfg: cfg, lc: cutClient{}, meter: b.meterCall}
+	cut.cutoffs = seeded(cut, modelCutoff{outputTokens: 49152, duration: time.Hour})
+	resp, err := (tuned{cut}).Chat(context.Background(), llm.Request{})
+	if err != nil || !resp.Truncated || resp.CompletionTokens != 49152 {
+		t.Fatalf("got %+v, %v; want an answer cut off at the learned cap", resp, err)
+	}
+	whole := modelUse{cfg: cfg, lc: answerClient{}, meter: b.meterCall}
+	if _, err := (tuned{whole}).Chat(context.Background(), llm.Request{}); err != nil {
+		t.Fatal(err)
+	}
+	// Both count as answered on the metrics pages...
+	us, err := st.ModelUsageSince(-1, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(us) != 1 || us[0].Failed != 0 {
+		t.Errorf("recorded calls = %+v", us)
+	}
+	// ...but only the whole answer is learned from.
+	stats, err := st.ModelCallStatsSince(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stats) != 1 || stats[0].Calls != 1 || stats[0].CompletionP999 != 0 {
+		t.Errorf("learned from %+v, want only the whole answer", stats)
+	}
+}
+
 func (answerClient) Chat(context.Context, llm.Request) (*llm.Response, error) {
 	return &llm.Response{Content: "from the second"}, nil
 }
@@ -376,7 +424,7 @@ func TestTimeCutoffFailsOver(t *testing.T) {
 		t.Fatalf("got %v, %v; want the second model's answer", resp, err)
 	}
 	var ce *cutoffError
-	if !errors.As(switched, &ce) || !strings.Contains(switched.Error(), "was stopped after 40ms, about twice as long as its slowest successful answers") {
+	if !errors.As(switched, &ce) || !strings.Contains(switched.Error(), "was stopped after 40ms, its time limit learned from") || strings.Contains(switched.Error(), "next model") {
 		t.Errorf("failover reason = %v", switched)
 	}
 	if isPause(switched) {

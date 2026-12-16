@@ -142,8 +142,9 @@ In **Settings → Models → Manage models**:
    and, with **Failover**, the next model takes over. The limits are read again every hour, and a
    limit is applied only if it is lower than your **Max output tokens** or **Timeout**. Limits are
    kept apart per server, so a model pointed at another server learns afresh. A **Sign in with
-   ChatGPT** model gets only the time limit, as its requests carry no output cap. The activity log
-   says when a model's limits first apply or change. **Test model** ignores them.
+   ChatGPT** model gets only the time limit, as its requests carry no output cap. An answer cut off
+   at its output cap isn't learned from: it shows only the cap, not what the answer needed. The
+   activity log says when a model's limits first apply or change. **Test model** ignores them.
 4. Click **Test model**, then **Save**.
 
 You can add more models (up to 8) and choose how they're used:
@@ -1119,7 +1120,7 @@ Notes:
 | Reviews post with zero findings | Open the review's **Raw model output**. An empty `"comments": []` means the model found nothing, which small models often do, so try a larger code model. If the raw output has comments that weren't posted, they were filtered as duplicates or below the comment level. |
 | Fixed findings aren't resolved, or the bot never approves | Read the error after "could not close the finding" or "could not resolve the thread" in the activity log. Only when it says "the GitHub App isn't allowed to resolve review threads" (GitHub's "Resource not accessible by integration") does the App need **Contents: Read and write**, accepted on the org's installation; any other error is not about permissions and granting it won't help. Thread states come from GitHub's GraphQL API. Check the activity log for "could not read review thread states". While they can't be read, every finding counts as open, so the bot doesn't approve. The model's fix checks are in the review's raw output under `fix check:`. |
 | "could not withdraw approval" or "could not withdraw change request" | The base branch's protection limits who can dismiss reviews. Allow the App to dismiss reviews, or dismiss the review by hand. |
-| "used all its output tokens on reasoning" | Reasoning model; raise **Max output tokens** or switch model. If the message says the call "was stopped at" a number of output tokens, the bot's learned limit stopped it (1.5 times the most the model's successful answers used), not your setting, so raising the setting won't help: the next model took over, and this is expected now and then. If it happens often, the model is unreliable for reviews; switch model. |
+| "used all its output tokens on reasoning" | Reasoning model; raise **Max output tokens** or switch model. If the message says the call "was stopped at" a number of output tokens, the bot's learned limit stopped it (worked out from what the model's successful answers used), not your setting, so raising the setting won't help. With **Failover** the next model took over, and this is expected now and then; with one model, the call failed. If it happens often, the model is unreliable for reviews; switch model. |
 | "model context … is too small" | Raise **Context tokens** (and the model's loaded context), or shorten the skill. |
 | "did not return valid JSON" | Turn on **Enforce JSON schema output**. If your server rejects it, use a stronger model. |
 | Forgot the admin password | Stop the bot and run `prbot -reset-password`. |

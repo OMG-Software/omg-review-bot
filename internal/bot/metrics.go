@@ -46,6 +46,7 @@ func (b *Bot) meterCall(ctx context.Context, u modelUse, resp *llm.Response, err
 	}
 	if resp != nil {
 		c.PromptTokens, c.CompletionTokens = resp.PromptTokens, resp.CompletionTokens
+		c.Truncated = resp.Truncated
 	}
 	if rerr := b.store.RecordModelCall(c); rerr != nil {
 		b.log.Warn("couldn't record a model call", "err", rerr)

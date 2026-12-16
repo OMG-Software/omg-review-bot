@@ -214,6 +214,9 @@ var addedColumns = []struct{ table, column, alter string }{
 	// what a model is learned to need (see ModelCallStatsSince) is kept apart
 	// per server. '' for calls from before it was recorded.
 	{"model_calls", "server", `ALTER TABLE model_calls ADD COLUMN server TEXT NOT NULL DEFAULT ''`},
+	// truncated: 1 for an answer cut off at its output cap, which
+	// ModelCallStatsSince leaves out. 0 for calls from before it was recorded.
+	{"model_calls", "truncated", `ALTER TABLE model_calls ADD COLUMN truncated INTEGER NOT NULL DEFAULT 0`},
 }
 
 // postMigrate indexes the added columns, so it runs after they exist.

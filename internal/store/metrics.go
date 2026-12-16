@@ -29,8 +29,11 @@ type ModelCall struct {
 	Provider string
 	Model    string
 	// Server is the model server the call went to (its normalized base URL).
-	Server           string
-	OK               bool
+	Server string
+	OK     bool
+	// Truncated: the answer was cut off at its output cap, so it says
+	// nothing about how much the model needs (see ModelCallStatsSince).
+	Truncated        bool
 	PromptTokens     int
 	CompletionTokens int
 	DurationMS       int64
@@ -50,9 +53,9 @@ func (s *Store) RecordModelCall(c ModelCall) error {
 		c.Kind = CallOther
 	}
 	_, err := s.db.Exec(`INSERT INTO model_calls(ts, account_id, review_id, kind, model_set, config_id, label, provider, model,
-  server, ok, prompt_tokens, completion_tokens, duration_ms) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+  server, ok, truncated, prompt_tokens, completion_tokens, duration_ms) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		c.TS, c.AccountID, c.ReviewID, c.Kind, c.ModelSet, c.ConfigID, c.Label, c.Provider, c.Model,
-		c.Server, b2i(c.OK), c.PromptTokens, c.CompletionTokens, c.DurationMS)
+		c.Server, b2i(c.OK), b2i(c.Truncated), c.PromptTokens, c.CompletionTokens, c.DurationMS)
 	if err == nil && s.calls.Add(1)%500 == 0 {
 		_, _ = s.db.Exec(`DELETE FROM model_calls WHERE ts<?`, time.Now().Add(-modelCallRetention).Unix())
 	}
@@ -76,11 +79,13 @@ type ModelCallStats struct {
 // ModelCallStatsSince returns, for each model (its set, configuration,
 // provider, server and model name), the figures of its successful calls at or after
 // since. Failed calls are left out: the figures are the yardstick a call that
-// ran away is measured by. The percentiles are worked out here, as SQLite
-// has none.
+// ran away is measured by. So are answers cut off at their output cap: they
+// used the cap, not what the answer needed, and counting them would raise
+// the yardstick towards the cap with each one. The percentiles are worked
+// out here, as SQLite has none.
 func (s *Store) ModelCallStatsSince(since int64) ([]ModelCallStats, error) {
 	rows, err := s.db.Query(`SELECT model_set, config_id, provider, server, model, completion_tokens, duration_ms
-FROM model_calls WHERE ok=1 AND ts>=?`, since)
+FROM model_calls WHERE ok=1 AND truncated=0 AND ts>=?`, since)
 	if err != nil {
 		return nil, err
 	}

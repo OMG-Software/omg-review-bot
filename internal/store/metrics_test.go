@@ -309,6 +309,8 @@ func TestModelCallStatsSince(t *testing.T) {
 		add(ModelCall{TS: now, ConfigID: "m1", Provider: "ollama", Model: "beam", OK: true, CompletionTokens: i, DurationMS: int64(i)})
 	}
 	add(ModelCall{TS: now, ConfigID: "m1", Provider: "ollama", Model: "beam", OK: false, CompletionTokens: 999999, DurationMS: 999999})
+	// An answer cut off at its cap says nothing about what the model needs.
+	add(ModelCall{TS: now, ConfigID: "m1", Provider: "ollama", Model: "beam", OK: true, Truncated: true, CompletionTokens: 49152, DurationMS: 777777})
 	add(ModelCall{TS: now - 100000, ConfigID: "m1", Provider: "ollama", Model: "beam", OK: true, CompletionTokens: 888888, DurationMS: 888888})
 	add(ModelCall{TS: now, ModelSet: 2, ConfigID: "m1", Provider: "ollama", Model: "beam", OK: true, CompletionTokens: 7, DurationMS: 70})
 	// The same configuration on another server is a model of its own.

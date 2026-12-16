@@ -21,10 +21,12 @@ import (
 
 const (
 	// cutoffWindow is how far back the successful calls learned from go.
-	cutoffWindow = 14 * 24 * time.Hour
+	cutoffWindowDays = 14
+	cutoffWindow     = cutoffWindowDays * 24 * time.Hour
 	// cutoffMinCalls is the fewest successful calls in the window that a
-	// cut-off is learned from. With fewer, the 99.9th percentile is just
-	// the largest call or two, which says little about what is normal.
+	// cut-off is learned from. Below 1000 calls the 99.9th percentile
+	// (nearest rank) is the largest call; with fewer than this, that one
+	// call says little about what is normal.
 	cutoffMinCalls = 200
 	// cutoffRefresh is how long learned cut-offs are kept before they are
 	// read again, and cutoffRetry the wait after a read that failed.
@@ -47,8 +49,9 @@ const (
 // modelCutoff is what a model's successful calls say a call may need.
 //
 // Once calls are capped, an answer that would have needed more than the cap
-// is stopped and recorded as a failed call, so later readings leave it out
-// along with the runaway calls. The two can't be told apart. Leaving out
+// is stopped, as a failed call or an answer cut off at the cap, and later
+// readings leave it out along with the runaway calls (see
+// store.ModelCallStatsSince). The two can't be told apart. Leaving out
 // the top of the successful answers can lower the 99.9th percentile, and
 // so the next cap, which stops more answers, and so on down. So the cache
 // never lowers or drops a model's learned cut-off while the bot runs (see
@@ -240,12 +243,14 @@ func describeCutoff(u modelUse, v modelCutoff) string {
 	if d := u.cutoffTimeout(v); d > 0 {
 		limits = append(limits, fmt.Sprintf("%s (set: %ds)", showDuration(d), u.cfg.TimeoutSeconds))
 	}
-	return fmt.Sprintf("model %s: calls are now stopped after %s, worked out from what its successful answers over the last %d days needed; the next model takes over",
-		u.cfg.Label(), strings.Join(limits, " or "), int(cutoffWindow/(24*time.Hour)))
+	return fmt.Sprintf("model %s: calls are now stopped after %s, worked out from what its successful answers over the last %d days needed; a stopped call counts as failed",
+		u.cfg.Label(), strings.Join(limits, " or "), cutoffWindowDays)
 }
 
 // cutoffError is a call stopped because it ran past the model's learned
-// time cut-off. The job isn't over, so a failover moves on to the next model.
+// time cut-off. The job isn't over, so a failover moves on to the next model;
+// with no failover the call fails. The message says neither: the failover
+// logs its switch, and a job with one model fails.
 type cutoffError struct {
 	label string
 	after time.Duration
@@ -253,7 +258,7 @@ type cutoffError struct {
 }
 
 func (e *cutoffError) Error() string {
-	return fmt.Sprintf("%s was stopped after %s, about twice as long as its slowest successful answers; the next model takes over", e.label, showDuration(e.after))
+	return fmt.Sprintf("%s was stopped after %s, its time limit learned from how long its successful answers over the last %d days took", e.label, showDuration(e.after), cutoffWindowDays)
 }
 
 func (e *cutoffError) Unwrap() error { return e.cause }
@@ -267,7 +272,7 @@ type outputCutoffError struct {
 }
 
 func (e *outputCutoffError) Error() string {
-	return fmt.Sprintf("the model used all its output tokens on reasoning and gave no answer: it was stopped at %d output tokens, 1.5 times the most its successful answers have used; the next model takes over", e.limit)
+	return fmt.Sprintf("the model used all its output tokens on reasoning and gave no answer: it was stopped at %d output tokens, its output limit learned from what its successful answers over the last %d days used, so raising 'Max output tokens' won't help", e.limit, cutoffWindowDays)
 }
 
 func (e *outputCutoffError) Unwrap() error { return e.cause }
