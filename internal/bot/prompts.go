@@ -153,8 +153,12 @@ func batchPrompt(header string, i, n int, bt batch, previous, found []string, pa
 // than the changed lines alone.
 const repeatPassAngles = `- If a later step fails after an earlier one succeeded, what is left behind (granted, recorded, started, withdrawn, locked), and can a retry finish the job or does it see "already done"? If the process stops between two steps, is the one written first the safe one: access recorded before it is widened, and removed before the record is?
 - Is anything kept for later use (a cache, a saved result, a summary, a journal entry, a replay) still allowed after the permission, grant, account or setting that allowed it was withdrawn, or replaced by a new one with the same name? Is it checked when it is used, not only when it was made, and tied to the item's identity rather than its name?
+- Is a result kept for later (a finding, a cache entry, an approval, a computed status) checked again when anything it was worked out from changes, not only its own file or key? A conclusion about a caller can be made wrong by a change to its callee alone.
+- When a call falls back, fails over, retries in a weaker mode or returns only part of what was asked (a listing cut short, a read through another backend, an answer given without the tools it was meant to use), does the code that uses the result know? Does it still treat the result as complete and act on it as it would on a full one?
 - Which other entry points reach the same resource (add, change, remove, replay, recovery, import, the CLI, the UI)? Do they all enforce the checks this one does, in both directions of an overlap or conflict? Does recovery or replay accept anything the normal path would refuse?
 - What happens at the edges: empty, zero, the end of the input, exactly the limit, a value split across two chunks, a character that spans several bytes? Is a check skipped on the empty or short path that the normal one makes?
+- Where a value goes into a format that separates by newline, space, tab or NUL (a batch protocol, a header, a CSV row, a log line), what if the value contains that separator, or a lone "\r"? Does reading it back give the same value, and do two readers of the same data treat "\r\n", a bare "\r" and a missing final newline alike?
+- Does the code, or a test, use a flag, option or feature of an external tool, runtime or library that the oldest version the project supports lacks? Where the project checks a minimum version, do the tests and every code path respect it too?
 - For settings and UI: every way each option can change, including one turned off while another that depends on it is on, and where the keyboard focus is after the control redraws.
 - Where a doc, comment or message says "always", "never" or "strict", does the code have an exception? Do two docs disagree about the same fact?
 - Does the change follow the project's own rules for the kind of code it is, tests included?`
@@ -213,7 +217,8 @@ func integrationPrompt(header string, p plan, summaries, previous, found []strin
 Follow what the change does across the parts. For each main flow it adds or alters, read the code from where it starts to where it ends, in every file on the way, and ask whether the places still agree:
 - A state change, grant or permission that one place makes: does every other place that must undo it, recover it after a failure or a crash, replay it, list it or check it handle it, in the same order and under the same conditions?
 - Every entry point to the same resource: does each enforce the same checks, in both directions?
-- Data saved earlier and used later (caches, saved results, summaries, journals): is it still valid when it is used, after what allowed it was withdrawn or replaced?
+- Data saved earlier and used later (caches, saved results, summaries, journals): is it still valid when it is used, after what allowed it was withdrawn or replaced, or after code in another part that it was worked out from changed?
+- A result one part can produce in a weaker form (a fallback, a failover, a listing cut short, a call that lost its tools): does every part that uses it know, or does it treat the result as complete?
 - A callee whose arguments, errors, ordering or locking changed: does every caller still assume the right thing?
 - The docs and tests in other parts: do they describe what the code does?
 
