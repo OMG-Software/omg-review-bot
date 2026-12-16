@@ -43,6 +43,14 @@ const (
 	gitWaitDelay = 2 * time.Second
 )
 
+// maxLocalTreeFiles and maxLocalTreeBytes bound a clone's listing: as many
+// files as a search may cover, and their paths' total length. A larger
+// repository's listing is cut there, and said to be. Tests lower them.
+var (
+	maxLocalTreeFiles = maxLocalSearchFiles
+	maxLocalTreeBytes = 64 << 20
+)
+
 // maxLocalRead is the largest file read whole from a clone, as through the
 // API; a larger one is streamed for the lines asked (readRange). Tests lower it.
 var maxLocalRead = 64 << 20
@@ -621,14 +629,36 @@ type localRepo struct {
 func (l *localRepo) has(ref string) bool { return l != nil && l.shas[ref] }
 
 // tree lists the files of commit ref, with their sizes.
-func (l *localRepo) tree(ctx context.Context, ref string) ([]github.TreeFile, error) {
-	out, err := l.m.run(ctx, l.dir, nil, "ls-tree", "-r", "-l", "-z", "--full-tree", ref)
+func (l *localRepo) tree(ctx context.Context, ref string) (files []github.TreeFile, truncated bool, err error) {
+	ctx, cancel := context.WithTimeout(ctx, cloneGitTime)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, l.m.git, "--git-dir="+l.dir, "ls-tree", "-r", "-l", "-z", "--full-tree", ref)
+	cmd.WaitDelay = gitWaitDelay
+	cmd.Env = l.m.env(nil)
+	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	var files []github.TreeFile
-	for _, e := range strings.Split(out, "\x00") {
-		meta, path, ok := strings.Cut(e, "\t")
+	if err := cmd.Start(); err != nil {
+		return nil, false, err
+	}
+	// Streamed, and cut at what the tools can use (maxLocalTreeFiles, and
+	// maxLocalTreeBytes of paths), so a repository of millions of files
+	// can't take the bot's memory.
+	sc := bufio.NewScanner(stdout)
+	sc.Buffer(make([]byte, 64<<10), 64<<10)
+	sc.Split(func(data []byte, atEOF bool) (int, []byte, error) {
+		if i := bytes.IndexByte(data, 0); i >= 0 {
+			return i + 1, data[:i], nil
+		}
+		if atEOF && len(data) > 0 {
+			return len(data), data, nil
+		}
+		return 0, nil, nil
+	})
+	pathBytes := 0
+	for sc.Scan() {
+		meta, path, ok := strings.Cut(sc.Text(), "\t")
 		if !ok {
 			continue
 		}
@@ -636,10 +666,27 @@ func (l *localRepo) tree(ctx context.Context, ref string) ([]github.TreeFile, er
 		if len(f) != 4 || f[1] != "blob" {
 			continue
 		}
+		if len(files) == maxLocalTreeFiles || pathBytes+len(path) > maxLocalTreeBytes {
+			truncated = true
+			break
+		}
 		size, _ := strconv.Atoi(f[3])
 		files = append(files, github.TreeFile{Path: path, Size: size})
+		pathBytes += len(path)
 	}
-	return files, nil
+	scanErr := sc.Err()
+	if truncated {
+		cancel() // the rest isn't wanted: stop git rather than drain it
+		_ = cmd.Wait()
+		return files, true, nil
+	}
+	if err := cmd.Wait(); err != nil {
+		return nil, false, err
+	}
+	if scanErr != nil {
+		return nil, false, fmt.Errorf("git ls-tree: %w", scanErr)
+	}
+	return files, false, nil
 }
 
 // read returns one file of commit ref (errNoFile if there's none, errTooLarge

@@ -345,7 +345,7 @@ func (rt *repoTools) tree(ctx context.Context, ref string) toolTree {
 	var files []github.TreeFile
 	t.err = errNoFile
 	if rt.local.has(ref) {
-		files, t.err = rt.local.tree(ctx, ref)
+		files, t.truncated, t.err = rt.local.tree(ctx, ref)
 	}
 	if t.err != nil {
 		files, t.truncated, t.err = rt.cl.TreeFiles(ctx, rt.repo, ref)

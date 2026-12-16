@@ -2,8 +2,13 @@ package bot
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
+	"github.com/OMG-Software/omg-review-bot/internal/settings"
+	"github.com/OMG-Software/omg-review-bot/internal/store"
+	"io"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -122,9 +127,9 @@ func TestCloneReadsTheReviewsCommits(t *testing.T) {
 	if !lr.has(src.head) || !lr.has(src.base) || lr.has("0000000000000000000000000000000000000000") {
 		t.Errorf("has: head %v, base %v", lr.has(src.head), lr.has(src.base))
 	}
-	files, err := lr.tree(ctx, src.head)
-	if err != nil {
-		t.Fatal(err)
+	files, cut, err := lr.tree(ctx, src.head)
+	if err != nil || cut {
+		t.Fatal(cut, err)
 	}
 	var names []string
 	for _, f := range files {
@@ -690,5 +695,107 @@ func TestLargeFileLinesMatchAWholeRead(t *testing.T) {
 	}
 	if !strings.Contains(whole, "    4 | last\r\n") {
 		t.Errorf("the bare \\r at the end was lost: %q", whole)
+	}
+}
+
+// A clone's listing is cut at what the tools can use, by files or by the
+// length of their paths, and says so; the tools then treat it as incomplete.
+func TestCloneListingIsBounded(t *testing.T) {
+	ctx := context.Background()
+	extra := map[string]string{}
+	for i := 0; i < 30; i++ {
+		extra[fmt.Sprintf("many/f%02d.go", i)] = "package many\n"
+	}
+	src := newSrcRepo(t, extra, time.Time{})
+	m := testClones(t, src, nil)
+	lr, release, err := m.acquire(ctx, nil, "acme/web", 7, src.head, src.base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	oldFiles, oldBytes := maxLocalTreeFiles, maxLocalTreeBytes
+	t.Cleanup(func() { maxLocalTreeFiles, maxLocalTreeBytes = oldFiles, oldBytes })
+
+	maxLocalTreeFiles = 10
+	files, cut, err := lr.tree(ctx, src.head)
+	if err != nil || !cut || len(files) != 10 {
+		t.Errorf("cut by files: %d files, cut %v, %v", len(files), cut, err)
+	}
+	maxLocalTreeFiles, maxLocalTreeBytes = oldFiles, 50
+	files, cut, err = lr.tree(ctx, src.head)
+	total := 0
+	for _, f := range files {
+		total += len(f.Path)
+	}
+	if err != nil || !cut || total > 50 || len(files) == 0 {
+		t.Errorf("cut by path bytes: %d files, %d bytes, cut %v, %v", len(files), total, cut, err)
+	}
+	maxLocalTreeBytes = oldBytes
+	if files, cut, err = lr.tree(ctx, src.head); err != nil || cut || len(files) != 32 {
+		t.Errorf("whole: %d files, cut %v, %v", len(files), cut, err)
+	}
+
+	maxLocalTreeFiles = 10
+	rt := &repoTools{repo: "acme/web", head: src.head, base: src.base, local: lr,
+		cache: &toolCache{files: map[string]toolFile{}, trees: map[string]toolTree{}}}
+	if tr := rt.tree(ctx, src.head); tr.err != nil || !tr.truncated || len(tr.paths) != 10 {
+		t.Errorf("the tools' listing: %d paths, truncated %v, %v", len(tr.paths), tr.truncated, tr.err)
+	}
+}
+
+// A closed PR's clone goes only once the bot has saved that it's closed: if
+// saving fails, the next poll sees it closed again and the clone goes then.
+func TestCloneDroppedOnlyOnceTheCloseIsSaved(t *testing.T) {
+	ctx := context.Background()
+	src := newSrcRepo(t, nil, time.Time{})
+	dir := t.TempDir()
+	path := filepath.Join(dir, "t.db")
+	st, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	b := New(st, dir, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	b.clones = testClones(t, src, nil)
+	r := store.Repo{FullName: "acme/web", InstallationID: 1}
+	pull := func(state, updated string) *github.PullRequest {
+		p := &github.PullRequest{Number: 7, State: state, UpdatedAt: updated}
+		p.Head.SHA = src.head
+		return p
+	}
+	if _, err := b.applyPull(settings.Defaults(), r, pull("open", "2026-12-01T00:00:00Z"), false, 0); err != nil {
+		t.Fatal(err)
+	}
+	lr, release, err := b.clones.acquire(ctx, nil, "acme/web", 7, src.head, src.base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release()
+
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	if _, err := db.Exec(`CREATE TRIGGER no_save BEFORE INSERT ON pulls BEGIN SELECT RAISE(ABORT, 'disk full'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.applyPull(settings.Defaults(), r, pull("closed", "2026-12-02T00:00:00Z"), false, 0); err == nil {
+		t.Fatal("the save didn't fail")
+	}
+	time.Sleep(100 * time.Millisecond)
+	if !exists(lr.dir) {
+		t.Fatal("the clone went though the close wasn't saved")
+	}
+	if _, err := db.Exec(`DROP TRIGGER no_save`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.applyPull(settings.Defaults(), r, pull("closed", "2026-12-02T00:00:00Z"), false, 0); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(5 * time.Second); exists(lr.dir); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the clone of the closed PR wasn't removed")
+		}
 	}
 }

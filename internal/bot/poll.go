@@ -339,8 +339,10 @@ func (b *Bot) applyPull(st settings.Settings, r store.Repo, p *github.PullReques
 	u.pr = pr
 	err = b.store.SavePR(pr)
 	// A closed (or merged) PR's clone goes now; a push starts its clone's
-	// 24 hours again.
+	// 24 hours again. Only once that's saved: if it isn't, the next poll
+	// sees the change again and acts on it then.
 	switch {
+	case err != nil:
 	case !pr.Open:
 		go b.clones.drop(pr.Repo, pr.Number) // off the poll's lock: a large clone takes a while to delete
 	case u.pushed:
