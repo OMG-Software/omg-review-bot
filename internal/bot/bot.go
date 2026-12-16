@@ -223,6 +223,8 @@ type Bot struct {
 	roundRobin map[int64]int
 	// outClamps are the output caps model servers refused as too high.
 	outClamps outputClamps
+	// cutoffs are the call cut-offs learned from each model's successful calls.
+	cutoffs *cutoffCache
 	// orgBusy counts the workers running each organization's jobs, and
 	// orgHeld holds jobs taken off the queue while their organization had
 	// its share of the workers (see claimPR), oldest first.
@@ -243,10 +245,13 @@ type Bot struct {
 
 func New(st *store.Store, dataDir string, log *slog.Logger) *Bot {
 	b := &Bot{
-		store:           st,
-		dataDir:         dataDir,
-		log:             log,
-		pauses:          newPauseSet(),
+		store:   st,
+		dataDir: dataDir,
+		log:     log,
+		pauses:  newPauseSet(),
+		cutoffs: &cutoffCache{load: st.ModelCallStatsSince, warn: func(err error) {
+			log.Warn("couldn't read the model calls to learn cut-offs from; keeping the old ones", "err", err)
+		}},
 		queued:          map[string]bool{},
 		queuedFor:       map[string]int64{},
 		upgrades:        map[string]job{},

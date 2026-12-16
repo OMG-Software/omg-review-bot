@@ -41,10 +41,12 @@ func (b *Bot) meterCall(ctx context.Context, u modelUse, resp *llm.Response, err
 	c := store.ModelCall{
 		AccountID: t.accountID, ReviewID: t.reviewID, Kind: t.kind,
 		ModelSet: u.set, ConfigID: u.cfg.ID, Label: u.cfg.Label(), Provider: u.cfg.Provider, Model: u.cfg.Model,
-		OK: err == nil, DurationMS: took.Milliseconds(),
+		Server: normBaseURL(u.cfg.BaseURL),
+		OK:     err == nil, DurationMS: took.Milliseconds(),
 	}
 	if resp != nil {
 		c.PromptTokens, c.CompletionTokens = resp.PromptTokens, resp.CompletionTokens
+		c.Truncated = resp.Truncated
 	}
 	if rerr := b.store.RecordModelCall(c); rerr != nil {
 		b.log.Warn("couldn't record a model call", "err", rerr)
