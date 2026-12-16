@@ -688,9 +688,14 @@ event checks it for replies, so polling only catches anything missed.
    out what the change alters that other code relies on (a function's meaning, which id, owner or
    account a lookup now resolves to, a format, an error code) and searches the whole repository
    for the callers and the other places that do the same job, to find those left as they were. Its
-   findings may be on any file; one outside the diff is posted in the review's body, and one on a
-   file the repository doesn't have is dropped. Held for a later review, such a finding stays
-   while its file is in the repository, and is checked again if the file has changed. On an automatic re-review, the model is told
+   findings may be on any file; one outside the diff is posted in the review's body under the path
+   the repository has. One on a file the repository doesn't have is dropped, unless its path is a
+   loosely written path of a file in the diff (`src/foo.go` for `foo.go`); if the repository's
+   listing is incomplete, a path is kept as written and never matched by suffix onto a diff file.
+   If the model refuses the tools partway through that pass, its answer is left out. Held for a
+   later review, such a finding stays while its file is in the repository; since it follows from
+   code elsewhere, it's checked again, with the tools and the list of files changed, whenever
+   anything has changed since, even if its own file hasn't. On an automatic re-review, the model is told
    which lines changed since the bot's last posted review, and only findings on those lines (or
    within 3 lines of them) are kept, apart from `[P1]` and `[P2]` findings, which are posted in the
    review's body wherever they are (on a file outside the diff, as the repository names it; one

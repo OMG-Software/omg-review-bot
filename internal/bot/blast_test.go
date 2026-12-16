@@ -2,6 +2,7 @@ package bot
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -54,6 +55,30 @@ func TestBlastPassReportsOnCodeOutsideTheDiff(t *testing.T) {
 	}
 	if strings.Contains(rv.Body, "Invented file") {
 		t.Errorf("a finding on a file the repository doesn't have was posted:\n%s", rv.Body)
+	}
+}
+
+// A pass over the code the change didn't change that ends up answered
+// without the repository tools (the model refused them partway) adds no
+// findings: its answer never read the repository.
+func TestBlastFindingsNeedTheTools(t *testing.T) {
+	e := newReviewEnv(t, reviewOf(), noApproval)
+	e.gh.extraFiles = []any{addedFile("big.go", linesFor(secondLookChars+5_000))}
+	e.gh.extraDocs = map[string]string{"pkg/caller.go": "package pkg\n\nfunc Caller() { Owner(1) }\n"}
+	caller := `{"path":"pkg/caller.go","line":3,"severity":"P2","title":"Caller still passes the child's id","body":"x"}`
+	e.lm.reviews = []string{reviewOf(), reviewOf(), reviewOf(caller), reviewOf(caller)}
+	e.lm.refuseFrom = 3
+	e.b.pollOnce(e.ctx)
+	drain(e.ctx, e.b)
+	prompts := e.lm.prompts["code_review"]
+	if len(prompts) < 3 || !strings.Contains(prompts[len(prompts)-1], blastMarker) {
+		t.Fatalf("the pass wasn't asked again without tools: %d prompts", len(prompts))
+	}
+	if len(e.gh.reviews) != 1 {
+		t.Fatalf("reviews = %d, want 1", len(e.gh.reviews))
+	}
+	if body := e.gh.reviews[0].Body; strings.Contains(body, "Caller still passes the child's id") {
+		t.Errorf("a finding answered without the tools was posted:\n%s", body)
 	}
 }
 
@@ -115,6 +140,24 @@ func TestBlastPathsAreTheRepositorys(t *testing.T) {
 	if _, ok := got["no such path, and no diff file ends so"]; ok || len(got) != len(want) {
 		t.Errorf("kept %v", got)
 	}
+	// Without a whole listing a path may be there, so it stays as written
+	// rather than being matched by suffix onto the diff; a diff's own "b/"
+	// prefix still comes off.
+	part := cachedTools(map[string]string{"foo.go": "a\nb\n"}, nil, true)
+	got = map[string]string{}
+	for _, f := range (&Bot{}).existingPaths(ctx, part, p, []finding{
+		{Path: "pkg/foo.go", Line: 1, Title: "listed beyond the cut"},
+		{Path: "src/foo.go", Line: 1, Title: "unknown"},
+		{Path: "b/foo.go", Line: 2, Title: "diff prefix"},
+	}, &raw) {
+		got[f.Title] = f.Path
+	}
+	want = map[string]string{"listed beyond the cut": "pkg/foo.go", "unknown": "src/foo.go", "diff prefix": "foo.go"}
+	for title, path := range want {
+		if got[title] != path {
+			t.Errorf("incomplete listing, %s: path %q, want %q", title, got[title], path)
+		}
+	}
 	// Later steps don't match it onto the diff's foo.go either.
 	if f, _ := normFinding(p, finding{Path: "pkg/foo.go", Line: 1, Title: "t", Repo: true}); f.Path != "pkg/foo.go" {
 		t.Errorf("normFinding moved a repository finding to %s", f.Path)
@@ -133,10 +176,11 @@ func TestBlastPathsAreTheRepositorys(t *testing.T) {
 }
 
 // A held finding from the pass over the code the change didn't change stays
-// while its file is in the repository, though the PR doesn't change it: it's
-// checked again if the file changed since, and kept as it is if not. One
-// whose file is gone goes, as does an ordinary finding on a file the PR no
-// longer changes.
+// while its file is in the repository, though the PR doesn't change it. As
+// it follows from code elsewhere, it's checked again whenever anything
+// changed since, with the tools and the files that changed, even if its own
+// file didn't: a change to the callee can fix it. One whose file is gone
+// goes, as does an ordinary finding on a file the PR no longer changes.
 func TestHeldRepositoryFindingsAreCheckedAgainstTheRepository(t *testing.T) {
 	e := newReviewEnv(t, reviewOf(), noApproval)
 	seedHeld(t, e, "zzz000",
@@ -151,26 +195,54 @@ func TestHeldRepositoryFindingsAreCheckedAgainstTheRepository(t *testing.T) {
 		map[string]any{"filename": "pkg/plain.go"},
 	}
 	e.gh.missingFiles = map[string]bool{"pkg/gone.go": true}
-	e.lm.held = `{"results":[{"id":1,"present":true,"line":4}]}`
+	// pkg/caller.go's problem is still there, now at line 4; pkg/still.go
+	// didn't change, but the change to main.go fixed its problem.
+	e.lm.helds = []string{`{"results":[{"id":1,"present":true,"line":4}]}`, `{"results":[{"id":1,"present":false,"line":0}]}`}
 	e.b.pollOnce(e.ctx)
 	drain(e.ctx, e.b)
 	if len(e.gh.reviews) != 1 {
 		t.Fatalf("want 1 review, got %d", len(e.gh.reviews))
 	}
 	body := e.gh.reviews[0].Body
-	for _, want := range []string{"Caller still passes the child's id", "`pkg/caller.go:4`", "Refresh misses the parent's account", "`pkg/still.go:5`"} {
+	for _, want := range []string{"Caller still passes the child's id", "`pkg/caller.go:4`"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("review body lacks %q:\n%s", want, body)
 		}
 	}
-	for _, gone := range []string{"Withdrawn too early", "Ordinary finding the PR dropped"} {
+	for _, gone := range []string{"Refresh misses the parent's account", "Withdrawn too early", "Ordinary finding the PR dropped"} {
 		if strings.Contains(body, gone) {
 			t.Errorf("review body still has %q:\n%s", gone, body)
 		}
 	}
-	checks := e.lm.prompts["held_check"]
-	if len(checks) != 1 || !strings.Contains(checks[0], "File: pkg/caller.go") {
-		t.Errorf("held checks = %q, want one, of pkg/caller.go", checks)
+	checks, systems := e.lm.prompts["held_check"], e.lm.systems["held_check"]
+	if len(checks) != 2 || !strings.Contains(checks[0], "File: pkg/caller.go") || !strings.Contains(checks[1], "File: pkg/still.go") {
+		t.Fatalf("held checks = %q, want pkg/caller.go then pkg/still.go", checks)
+	}
+	for i, c := range checks {
+		for _, want := range []string{"(follows from code in other files)", "Files changed since these problems were found:\n- main.go\n"} {
+			if !strings.Contains(c, want) {
+				t.Errorf("held check %d lacks %q:\n%s", i+1, want, c)
+			}
+		}
+		if !strings.Contains(systems[i], "use read_file and search_code on the files changed since") {
+			t.Errorf("held check %d wasn't offered the tools: %s", i+1, systems[i])
+		}
+	}
+}
+
+// A held ordinary finding on a file that didn't change since is kept without
+// a check, as before: only one that follows from code elsewhere needs one.
+func TestHeldOrdinaryFindingOnAnUnchangedFileIsKept(t *testing.T) {
+	e := newReviewEnv(t, reviewOf(), noApproval)
+	seedHeld(t, e, "zzz000", finding{Path: "main.go", Line: 11, Severity: "P2", Title: "Division by zero panics", Body: "x"})
+	e.gh.compareFiles = []any{map[string]any{"filename": "other.go"}}
+	e.b.pollOnce(e.ctx)
+	drain(e.ctx, e.b)
+	if n := len(e.lm.prompts["held_check"]); n != 0 {
+		t.Errorf("held checks = %d, want none", n)
+	}
+	if len(e.gh.reviews) != 1 || !strings.Contains(e.gh.reviews[0].Body+fmt.Sprint(e.gh.reviews[0].Comments), "Division by zero panics") {
+		t.Errorf("the held finding wasn't kept: %+v", e.gh.reviews)
 	}
 }
 

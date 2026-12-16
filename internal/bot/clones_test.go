@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -51,8 +52,12 @@ func gitIn(t *testing.T, dir string, env []string, args ...string) string {
 // committed at headDate (zero: now).
 func newSrcRepo(t *testing.T, extra map[string]string, headDate time.Time) srcRepo {
 	t.Helper()
-	if _, err := exec.LookPath("git"); err != nil {
+	git, err := exec.LookPath("git")
+	if err != nil {
 		t.Skip("no git program")
+	}
+	if !gitVersionOK(git) {
+		t.Skip("git is older than the bot's clones need")
 	}
 	dir := t.TempDir()
 	gitIn(t, dir, nil, "init", "--quiet", "--initial-branch=main", ".")
@@ -619,5 +624,71 @@ func TestLeftoverScanSparesClonesBeingMade(t *testing.T) {
 	close(errs)
 	for e := range errs {
 		t.Error(e)
+	}
+}
+
+// A path with a newline in it, which git allows, is read on its own rather
+// than through the batch, which takes one request a line: it's neither taken
+// as missing nor read as another file.
+func TestCloneReadsAPathWithANewline(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows file names can't hold a newline")
+	}
+	ctx := context.Background()
+	odd := "odd\nname.go"
+	src := newSrcRepo(t, map[string]string{odd: "package odd\n", "odd": "not this one\n"}, time.Time{})
+	m := testClones(t, src, nil)
+	lr, release, err := m.acquire(ctx, nil, "acme/web", 7, src.head, src.base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	got := map[int]string{}
+	errs := map[int]error{}
+	if err := lr.readEach(ctx, src.head, []string{"main.go", odd, "missing\nfile.go", "odd"}, maxLocalRead, func(i int, c string, err error) {
+		got[i], errs[i] = c, err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if errs[1] != nil || got[1] != "package odd\n" {
+		t.Errorf("the newline path: %q, %v", got[1], errs[1])
+	}
+	if !errors.Is(errs[2], errNoFile) {
+		t.Errorf("a missing newline path: %v, want errNoFile", errs[2])
+	}
+	if errs[0] != nil || !strings.HasPrefix(got[0], "package main") || errs[3] != nil || got[3] != "not this one\n" {
+		t.Errorf("the batch around it: %q %v, %q %v", got[0], errs[0], got[3], errs[3])
+	}
+	if kept, total, _, err := lr.readRange(ctx, src.head, odd, 1, 0, 1000); err != nil || total != 1 || len(kept) != 1 || kept[0] != "package odd" {
+		t.Errorf("a range of the newline path: %q of %d, %v", kept, total, err)
+	}
+}
+
+// A file too large to read whole shows the same lines as one read whole:
+// "\r\n" ends a line, and a bare "\r" at the end stays part of the last.
+func TestLargeFileLinesMatchAWholeRead(t *testing.T) {
+	ctx := context.Background()
+	text := "one\r\ntwo\r\nmid\rline\nlast\r"
+	src := newSrcRepo(t, map[string]string{"crlf.txt": text}, time.Time{})
+	m := testClones(t, src, nil)
+	lr, release, err := m.acquire(ctx, nil, "acme/web", 7, src.head, src.base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	read := func() string {
+		rt := &repoTools{repo: "acme/web", head: src.head, base: src.base, local: lr,
+			cache: &toolCache{files: map[string]toolFile{}, trees: map[string]toolTree{}}}
+		return rt.readFile(ctx, src.head, "crlf.txt", 1, 0, 20000)
+	}
+	whole := read()
+	old := maxLocalRead
+	maxLocalRead = 4
+	t.Cleanup(func() { maxLocalRead = old })
+	if streamed := read(); streamed != whole {
+		t.Errorf("streamed:\n%q\nread whole:\n%q", streamed, whole)
+	}
+	if !strings.Contains(whole, "    4 | last\r\n") {
+		t.Errorf("the bare \\r at the end was lost: %q", whole)
 	}
 }

@@ -348,10 +348,11 @@ func (f *fakeGitHub) handler(t *testing.T) http.Handler {
 type fakeLLM struct {
 	mu      sync.Mutex
 	calls   int
-	review  string // code_review reply
-	verify  string // fix_check reply
-	held    string // held_check reply
-	thread  string // thread_reply reply; "" = one that keeps the thread open
+	review  string   // code_review reply
+	verify  string   // fix_check reply
+	held    string   // held_check reply
+	helds   []string // if set, the held checks' answers in turn, before held
+	thread  string   // thread_reply reply; "" = one that keeps the thread open
 	prompts map[string][]string
 	systems map[string][]string
 	lasts   map[string][]string // each request's last message (a retry's hint), by kind
@@ -363,6 +364,7 @@ type fakeLLM struct {
 	toolResults []string         // "tool" messages the bot sent back
 	toolOffers  int              // requests that offered tools
 	refuseTools bool             // reject requests offering tools, as a server without tool support does
+	refuseFrom  int              // if > 0: reject them from this tool offer on (1 = the first)
 	failOffer   int              // the Nth request offering tools fails with a 500 (0: none)
 	quotaOffer  int              // the Nth request offering tools is refused with 429, with retryAfter (0: none)
 	prose       int              // tool-offering requests answered in prose instead of JSON
@@ -418,6 +420,9 @@ func (l *fakeLLM) handler(t *testing.T) http.Handler {
 		}
 		if len(req.Tools) > 0 {
 			kind = "code_review"
+			if len(req.Messages) > 0 && strings.HasPrefix(req.Messages[0].Content, "An earlier automated review") {
+				kind = "held_check"
+			}
 			l.toolOffers++
 			if l.failOffer > 0 && l.toolOffers == l.failOffer {
 				w.WriteHeader(http.StatusInternalServerError)
@@ -432,7 +437,7 @@ func (l *fakeLLM) handler(t *testing.T) http.Handler {
 				_, _ = io.WriteString(w, `{"error":"you (someone) have reached your session usage limit, upgrade for higher limits"}`)
 				return
 			}
-			if l.refuseTools {
+			if l.refuseTools || (l.refuseFrom > 0 && l.toolOffers >= l.refuseFrom) {
 				w.WriteHeader(http.StatusBadRequest)
 				_, _ = io.WriteString(w, `{"error":"model does not support tools"}`)
 				return
@@ -508,6 +513,9 @@ func (l *fakeLLM) handler(t *testing.T) http.Handler {
 			content = l.verify
 		case "held_check":
 			content = l.held
+			if len(l.helds) > 0 {
+				content, l.helds = l.helds[0], l.helds[1:]
+			}
 		case "thread_reply":
 			content = `{"reply":"Good point. Dividing by a constant zero will panic at runtime, so please guard it.","resolved":false}`
 			if l.thread != "" {

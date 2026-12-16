@@ -663,8 +663,15 @@ func (l *localRepo) readEach(ctx context.Context, ref string, paths []string, ma
 	var requests []string // what was asked for each
 	var in strings.Builder
 	for i, p := range paths {
-		if p == "" || strings.ContainsAny(p, "\n\x00") || hasDotDot(p) {
+		if p == "" || strings.ContainsRune(p, 0) || hasDotDot(p) {
 			fn(i, "", errNoFile)
+			continue
+		}
+		if strings.Contains(p, "\n") {
+			// The batch takes one request a line: such a path is read on
+			// its own.
+			content, err := l.readOne(ctx, ref, p, maxBytes)
+			fn(i, content, err)
 			continue
 		}
 		asked = append(asked, i)
@@ -736,13 +743,43 @@ func (l *localRepo) readEach(ctx context.Context, ref string, paths []string, ma
 	return cmd.Wait()
 }
 
+// readOne reads one file of commit ref with commands of its own, for a path
+// the batch can't carry (one with a newline): errNoFile if ref has no such
+// file, errTooLarge if it's over maxBytes.
+func (l *localRepo) readOne(ctx context.Context, ref, path string, maxBytes int) (string, error) {
+	obj := ref + ":" + path
+	kind, err := l.m.run(ctx, l.dir, nil, "cat-file", "-t", obj)
+	if err != nil {
+		var ee *exec.ExitError
+		if errors.As(err, &ee) { // git found no such object
+			return "", errNoFile
+		}
+		return "", err
+	}
+	if strings.TrimSpace(kind) != "blob" {
+		return "", errNoFile
+	}
+	size, err := l.m.run(ctx, l.dir, nil, "cat-file", "-s", obj)
+	if err != nil {
+		return "", err
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(size))
+	if err != nil || n < 0 {
+		return "", fmt.Errorf("git cat-file: unexpected size %q", strings.TrimSpace(size))
+	}
+	if n > maxBytes {
+		return "", errTooLarge
+	}
+	return l.m.run(ctx, l.dir, nil, "cat-file", "blob", obj)
+}
+
 // readRange streams one file of commit ref, for a file too large to read
 // whole (see maxLocalRead): it keeps lines from..to (1-based; to 0 or less
 // for the end), each cut to budget bytes, while those kept come to at most
 // about budget, and counts every line, as fileLines would. binary is whether
 // the file holds a NUL byte.
 func (l *localRepo) readRange(ctx context.Context, ref, path string, from, to, budget int) (kept []string, total int, binary bool, err error) {
-	if path == "" || strings.ContainsAny(path, "\n\x00") || hasDotDot(path) {
+	if path == "" || strings.ContainsRune(path, 0) || hasDotDot(path) {
 		return nil, 0, false, errNoFile
 	}
 	ctx, cancel := context.WithTimeout(ctx, cloneGitTime)
@@ -776,7 +813,12 @@ func (l *localRepo) readRange(ctx context.Context, ref, path string, from, to, b
 		if ended := len(chunk) > 0 && chunk[len(chunk)-1] == '\n'; ended || (rerr != nil && partial) {
 			total++
 			if total >= from && (to <= 0 || total <= to) && used < budget {
-				line := strings.TrimSuffix(strings.TrimSuffix(string(cur), "\n"), "\r")
+				line := string(cur)
+				if strings.HasSuffix(line, "\n") {
+					// "\r\n" ends a line as "\n" does (see fileLines); a
+					// bare "\r" is part of it.
+					line = strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r")
+				}
 				kept = append(kept, line)
 				used += len(line) + 10 // and its number
 			}

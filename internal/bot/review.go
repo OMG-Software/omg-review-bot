@@ -1430,6 +1430,13 @@ func (b *Bot) blastPass(ctx context.Context, st settings.Settings, pr *store.PR,
 		b.logf("warn", pr.Repo, pr.Number, "the review of the code that relies on the change by %s failed, so the review has what the earlier passes found: %v", lc.Label(), err)
 		return
 	}
+	if !in.rt.on() {
+		// The tools were turned off during this call (a model it failed
+		// over to refused them), so its answer never read the repository.
+		fmt.Fprintf(raw, "findings of the review of the code that relies on the change left out: it was answered without the repository tools\n")
+		b.logf("warn", pr.Repo, pr.Number, "the review of the code that relies on the change was answered without the repository tools, so its findings are left out")
+		return
+	}
 	out.Comments = b.existingPaths(ctx, in.rt, p, out.Comments, raw)
 	take(out, true)
 }
@@ -1475,11 +1482,27 @@ func placeRepoPath(have map[string]bool, whole bool, p plan, f finding) (_ findi
 		f.Path = exact
 		return f, true
 	}
-	if f.Path = matchPath(p.files, f.Path); p.files[f.Path] != nil {
+	// A path written as a diff names it ("a/foo.go", "b/foo.go").
+	for _, pre := range []string{"a/", "b/"} {
+		if q := strings.TrimPrefix(exact, pre); q != exact && (p.files[q] != nil || have[q]) {
+			f.Path = q
+			return f, true
+		}
+	}
+	if !whole {
+		// Without a whole listing the file may well be there: it stays as
+		// written, never matched by suffix onto another file of the diff.
+		f.Path = exact
+		return f, true
+	}
+	// The repository has no such file: one loosely written path of a diff
+	// file ("src/foo.go" for foo.go) is that file, and anything else goes.
+	if m := matchPath(p.files, f.Path); p.files[m] != nil {
+		f.Path = m
 		return f, true
 	}
 	f.Path = exact
-	return f, !whole // only a whole listing can say the file is missing
+	return f, false
 }
 
 // reReviewPath places the path of a re-review's finding, as the model wrote
