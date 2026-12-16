@@ -818,7 +818,7 @@ func TestReviewResolveAndApproveEndToEnd(t *testing.T) {
 		t.Fatalf("notice edits = %q, want started then posted", gh.editLog)
 	}
 	for _, want := range []string{"**Review started** on `aaa111`", "- **Model:** `test-model`",
-		"- **Review skill:** `default-code-review`", time.Now().UTC().Format("2006-01-02 "), " UTC\n", "<!-- prbot:review-started sha=aaa111 -->"} {
+		"- **Review skill:** `code-change-review-bot`", time.Now().UTC().Format("2006-01-02 "), " UTC\n", "<!-- prbot:review-started sha=aaa111 -->"} {
 		if !strings.Contains(gh.editLog[0], want) {
 			t.Errorf("review-started notice missing %q:\n%s", want, gh.editLog[0])
 		}

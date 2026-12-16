@@ -1083,6 +1083,20 @@ func TestSmallContextReviewsWithoutTools(t *testing.T) {
 	}
 }
 
+// The built-in skill is cut down on a small context rather than leaving the
+// diff no room: an 8192-token model with half of it for output still reviews.
+func TestSmallContextCutsSkillForDiff(t *testing.T) {
+	e := newReviewEnv(t, reviewOf(), func(cfg *settings.Settings) {
+		noApproval(cfg)
+		cfg.LLM.ContextTokens, cfg.LLM.MaxOutputTokens = 8192, 4096
+	})
+	e.b.pollOnce(e.ctx)
+	drain(e.ctx, e.b)
+	if len(e.gh.reviews) != 1 {
+		t.Fatalf("reviews posted = %d, want 1: the skill left the diff no room", len(e.gh.reviews))
+	}
+}
+
 // An excerpt near the end of a file ends at its last line, as the diff does.
 func TestNumberedExcerptEndsAtLastLine(t *testing.T) {
 	if got := numberedExcerpt("a\nb\n", 2, 5); got != "      1 | a\n>     2 | b\n" {

@@ -12,6 +12,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -44,41 +45,60 @@ var refExts = map[string]bool{".md": true, ".markdown": true, ".txt": true}
 
 // Load reads the skill in dir.
 func Load(dir string) (*Skill, error) {
-	file, err := findSkillFile(dir)
+	s, err := loadFS(os.DirFS(dir))
 	if err != nil {
+		// os.DirFS names paths relative to dir; name the real one.
+		var pe *fs.PathError
+		if errors.As(err, &pe) {
+			pe.Path = filepath.Join(dir, filepath.FromSlash(pe.Path))
+		}
+		if errors.Is(err, errNoSkillFile) {
+			return nil, fmt.Errorf("no %s in %s", skillFileName, dir)
+		}
 		return nil, err
 	}
-	data, err := os.ReadFile(file)
-	if err != nil {
-		return nil, err
-	}
-	s := Parse(string(data))
 	s.Dir = dir
 	if s.Name == "" {
 		s.Name = filepath.Base(dir)
 	}
-	_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+	return s, nil
+}
+
+var errNoSkillFile = errors.New("no " + skillFileName)
+
+// loadFS reads the skill at the root of fsys: SKILL.md plus every reference
+// file (.md, .markdown, .txt) outside hidden folders, up to maxRefFile each.
+func loadFS(fsys fs.FS) (*Skill, error) {
+	file, err := findSkillFile(fsys)
+	if err != nil {
+		return nil, err
+	}
+	data, err := fs.ReadFile(fsys, file)
+	if err != nil {
+		return nil, err
+	}
+	s := Parse(string(data))
+	_ = fs.WalkDir(fsys, ".", func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
 		}
 		if d.IsDir() {
-			if p != dir && strings.HasPrefix(d.Name(), ".") {
-				return filepath.SkipDir
+			if p != "." && strings.HasPrefix(d.Name(), ".") {
+				return fs.SkipDir
 			}
 			return nil
 		}
-		if p == file || !refExts[strings.ToLower(filepath.Ext(p))] {
+		if p == file || !refExts[strings.ToLower(path.Ext(p))] {
 			return nil
 		}
 		if info, err := d.Info(); err != nil || info.Size() > maxRefFile {
 			return nil
 		}
-		b, err := os.ReadFile(p)
+		b, err := fs.ReadFile(fsys, p)
 		if err != nil {
 			return nil
 		}
-		rel, _ := filepath.Rel(dir, p)
-		s.References = append(s.References, File{Path: filepath.ToSlash(rel), Content: normalize(string(b))})
+		s.References = append(s.References, File{Path: p, Content: normalize(string(b))})
 		return nil
 	})
 	sort.Slice(s.References, func(i, j int) bool { return s.References[i].Path < s.References[j].Path })
@@ -87,25 +107,33 @@ func Load(dir string) (*Skill, error) {
 
 // ReadRaw returns the raw SKILL.md text in dir.
 func ReadRaw(dir string) (string, error) {
-	file, err := findSkillFile(dir)
+	file, err := findSkillFile(os.DirFS(dir))
 	if err != nil {
 		return "", err
 	}
-	b, err := os.ReadFile(file)
+	b, err := os.ReadFile(filepath.Join(dir, file))
 	return string(b), err
 }
 
-func findSkillFile(dir string) (string, error) {
-	entries, err := os.ReadDir(dir)
+// HasSkillFile reports whether dir holds a SKILL.md.
+func HasSkillFile(dir string) bool {
+	_, err := findSkillFile(os.DirFS(dir))
+	return err == nil
+}
+
+// findSkillFile returns the name of SKILL.md at the root of fsys, matched
+// case-insensitively.
+func findSkillFile(fsys fs.FS) (string, error) {
+	entries, err := fs.ReadDir(fsys, ".")
 	if err != nil {
 		return "", err
 	}
 	for _, e := range entries {
 		if !e.IsDir() && strings.EqualFold(e.Name(), skillFileName) {
-			return filepath.Join(dir, e.Name()), nil
+			return e.Name(), nil
 		}
 	}
-	return "", fmt.Errorf("no %s in %s", skillFileName, dir)
+	return "", errNoSkillFile
 }
 
 func normalize(s string) string {
@@ -166,24 +194,30 @@ func rawScalar(frontmatter, key, parsed string) string {
 // can't, so references are inlined. General references are always included;
 // those under a languages/ folder only when one of paths (the files being
 // reviewed) is in that language. A nil paths includes every reference.
-// References that don't fit the budget are skipped.
+// References that don't fit the budget are skipped, filled in this order:
+// general references, then the languages', then those under an axes/ folder,
+// which apply only to some kinds of code and so give way first.
 func (s *Skill) Prompt(paths []string, maxChars int) (text string, included []string, truncated bool) {
 	var tokens map[string]bool
 	if paths != nil {
 		tokens = LanguageTokens(paths)
 	}
-	var general, langs []File
+	var general, langs, axes []File
 	for _, r := range s.References {
 		switch {
-		case !IsLanguageRef(r.Path):
+		case IsLanguageRef(r.Path):
+			if tokens == nil || refMatches(r.Path, tokens) {
+				langs = append(langs, r)
+			}
+		case IsAxisRef(r.Path):
+			axes = append(axes, r)
+		default:
 			general = append(general, r)
-		case tokens == nil || refMatches(r.Path, tokens):
-			langs = append(langs, r)
 		}
 	}
 	var sb strings.Builder
 	sb.WriteString(s.Body)
-	for _, r := range append(general, langs...) {
+	for _, r := range slices.Concat(general, langs, axes) {
 		chunk := "\n\n---\n## Reference: " + r.Path + "\n\n" + strings.TrimSpace(r.Content)
 		if maxChars > 0 && sb.Len()+len(chunk) > maxChars {
 			truncated = true
@@ -234,8 +268,8 @@ func WriteSkillFile(dir, content string) error {
 		return err
 	}
 	target := filepath.Join(dir, skillFileName)
-	if existing, err := findSkillFile(dir); err == nil {
-		target = existing
+	if existing, err := findSkillFile(os.DirFS(dir)); err == nil {
+		target = filepath.Join(dir, existing)
 	}
 	return os.WriteFile(target, []byte(normalize(content)), 0o644)
 }
@@ -359,34 +393,3 @@ func swapDir(tmp, dest string) error {
 	_ = os.RemoveAll(old)
 	return nil
 }
-
-// Default is used until a skill has been installed.
-func Default() *Skill {
-	s := Parse(defaultSkill)
-	s.Builtin = true
-	return s
-}
-
-// DefaultText is the built-in SKILL.md, shown as a starting point in the editor.
-func DefaultText() string { return defaultSkill }
-
-const defaultSkill = `---
-name: default-code-review
-description: Built-in general-purpose code review guidelines (used until you install your own skill).
----
-
-# Code review guidelines
-
-Review the change like a careful senior engineer on this team. Focus on what matters:
-
-1. **Correctness**: logic errors, off-by-one, nil/null handling, wrong conditions, broken edge cases, race conditions.
-2. **Security**: injection (SQL, shell, path), missing authz/authn checks, secrets in code, unsafe deserialization, SSRF, XSS.
-3. **Reliability**: unhandled errors, resource leaks (files, connections, goroutines), missing timeouts, retries without backoff.
-4. **Performance**: N+1 queries, work inside hot loops, unbounded memory growth, needless allocations on hot paths.
-5. **API & compatibility**: breaking changes to public interfaces, schema or config changes without migration.
-6. **Tests**: new behaviour without tests, tests that don't actually assert anything.
-
-Do not comment on formatting or style that a linter or formatter would handle.
-Prefer fewer, high-confidence comments over many speculative ones.
-When you suggest a fix, show the corrected code.
-`

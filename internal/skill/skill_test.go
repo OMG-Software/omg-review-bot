@@ -170,3 +170,24 @@ func TestZipSkillRoot(t *testing.T) {
 		t.Error("zip without SKILL.md accepted")
 	}
 }
+
+// Axes go after the general and language references, so on a tight budget
+// they give way and the core guidance is still sent.
+func TestAxesGiveWayToCoreReferences(t *testing.T) {
+	s := &Skill{Body: "rules", References: []File{
+		{Path: "references/axes/web.md", Content: strings.Repeat("w", 400)},
+		{Path: "references/languages/go.md", Content: "GO"},
+		{Path: "references/verification.md", Content: "VERIFY"},
+	}}
+	_, sent, _ := s.Prompt([]string{"main.go"}, 0)
+	if strings.Join(sent, ",") != "references/verification.md,references/languages/go.md,references/axes/web.md" {
+		t.Errorf("order = %v, want general, then language, then axes", sent)
+	}
+	_, sent, truncated := s.Prompt([]string{"main.go"}, 200)
+	if !truncated || strings.Join(sent, ",") != "references/verification.md,references/languages/go.md" {
+		t.Errorf("on a tight budget sent %v (truncated %v), want the axis left out", sent, truncated)
+	}
+	if !IsAxisRef("references/axes/web.md") || IsAxisRef("references/review-angles.md") || IsAxisRef("axes.md") {
+		t.Error("IsAxisRef")
+	}
+}
