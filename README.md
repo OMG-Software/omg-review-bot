@@ -649,7 +649,8 @@ event checks it for replies, so polling only catches anything missed.
    is installed and GitHub is served over HTTPS, they read a **local clone**: each PR gets its own,
    in a directory of its own (made unique when it's created) under the data directory's `clones`
    folder, holding only the commits its reviews asked for (a shallow fetch of each head and its
-   base, with the installation's token, passed to `git` in its environment). From a clone,
+   base, with the installation's token, passed to `git` in its environment). A review whose
+   model can't use the tools takes no clone. From a clone,
    `search_code` searches every file of the repository and reads nothing through the API. A
    clone is removed when its PR is closed (merged or not), or once its branch has had no new
    commit for 24 hours (counted from the head commit's date, and from each push the bot sees),
@@ -692,7 +693,8 @@ event checks it for replies, so polling only catches anything missed.
    while its file is in the repository, and is checked again if the file has changed. On an automatic re-review, the model is told
    which lines changed since the bot's last posted review, and only findings on those lines (or
    within 3 lines of them) are kept, apart from `[P1]` and `[P2]` findings, which are posted in the
-   review's body wherever they are: the rest of the PR was reviewed then, which is why the first
+   review's body wherever they are (on a file outside the diff, as the repository names it; one
+   on a file the repository doesn't have is dropped): the rest of the PR was reviewed then, which is why the first
    review is the one that gets the second look, the cross-part pass and the pass over the code
    the PR didn't change, and a re-review gets none of them. Parts with no such changes aren't sent to the model again. A review asked for with
    **Review now**, or the first one the bot posts on a PR, covers everything. The bot

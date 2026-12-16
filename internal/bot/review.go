@@ -830,9 +830,11 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 		return nil, fmt.Errorf("model context (%d tokens) is too small for the skill and PR description; raise 'Context tokens' in Settings or shorten the skill", st.LLM.ContextTokens)
 	}
 	p := buildPlan(st, files, budget)
-	if len(p.batches) > 0 {
+	if len(p.batches) > 0 && rt.on() {
 		// A local clone lets the tools read and search the whole repository
-		// (see clones.go); without one they read through the API.
+		// (see clones.go); without one they read through the API. Without
+		// the tools a review reads only a few files, which isn't worth
+		// fetching the repository for.
 		b.noteDoing(ctx, "fetching the repository")
 		began := time.Now()
 		lr, release, err := b.clones.acquire(ctx, cl, pr.Repo, pr.Number, head, gp.Base.SHA)
@@ -1260,11 +1262,18 @@ func (b *Bot) reviewPass(ctx context.Context, st settings.Settings, pr *store.PR
 		for _, f := range out.Comments {
 			f.Seen, f.SeenPath, f.Note = "", "", false // set by the bot, not by the model
 			f.Repo = wide && f.Repo
+			written := f.Path
 			f, ok := normFinding(p, f)
 			if !ok {
 				continue
 			}
 			said = true // even if posted before or off the changes: the model did review
+			if !wide && in.scope != nil {
+				f.Path = written // normFinding matched it onto the diff
+				if f, ok = reReviewPath(ctx, in.rt, p, f, &raw); !ok {
+					continue
+				}
+			}
 			if isDuplicate(f, in.mine) {
 				continue
 			}
@@ -1432,29 +1441,65 @@ func (b *Bot) blastPass(ctx context.Context, st settings.Settings, pr *store.PR,
 // changed foo.go. Only a path found in neither is matched by suffix onto a
 // file of the diff.
 func (b *Bot) existingPaths(ctx context.Context, rt *repoTools, p plan, fs []finding, raw *strings.Builder) []finding {
-	t := rt.tree(ctx, rt.head)
-	have := make(map[string]bool, len(t.paths))
-	for _, path := range t.paths {
-		have[path] = true
-	}
+	have, whole := repoListing(rt.tree(ctx, rt.head))
 	var kept []finding
 	for _, f := range fs {
-		exact := cleanRepoPath(strings.Trim(strings.TrimSpace(f.Path), "`"))
-		if _, inDiff := p.files[exact]; inDiff || have[exact] {
-			f.Path = exact
-		} else if f.Path = matchPath(p.files, f.Path); p.files[f.Path] == nil {
-			f.Path = exact
-			// A listing that failed or was cut short can't say a file is
-			// missing, so the finding stays.
-			if t.err == nil && !t.truncated {
-				fmt.Fprintf(raw, "finding on %s left out: the repository has no such file\n", textutil.Truncate(f.Path, 200))
-				continue
-			}
+		f, ok := placeRepoPath(have, whole, p, f)
+		if !ok {
+			fmt.Fprintf(raw, "finding on %s left out: the repository has no such file\n", textutil.Truncate(f.Path, 200))
+			continue
 		}
 		f.Repo = true
 		kept = append(kept, f)
 	}
 	return kept
+}
+
+// repoListing is the set of a listing's paths, and whether it's whole: a
+// listing that failed or was cut short can't say a file is missing.
+func repoListing(t toolTree) (have map[string]bool, whole bool) {
+	have = make(map[string]bool, len(t.paths))
+	for _, path := range t.paths {
+		have[path] = true
+	}
+	return have, t.err == nil && !t.truncated
+}
+
+// placeRepoPath writes a finding's path as the diff or the repository (the
+// paths it has at head, and whether that listing is whole) has it: exactly
+// if either has it, else matched by suffix onto a file of the diff (see
+// existingPaths). ok is false when neither has the file.
+func placeRepoPath(have map[string]bool, whole bool, p plan, f finding) (_ finding, ok bool) {
+	exact := cleanRepoPath(strings.Trim(strings.TrimSpace(f.Path), "`"))
+	if _, inDiff := p.files[exact]; inDiff || have[exact] {
+		f.Path = exact
+		return f, true
+	}
+	if f.Path = matchPath(p.files, f.Path); p.files[f.Path] != nil {
+		return f, true
+	}
+	f.Path = exact
+	return f, !whole // only a whole listing can say the file is missing
+}
+
+// reReviewPath places the path of a re-review's finding, as the model wrote
+// it. A serious finding is kept wherever it is (as a note: see
+// keepOutsideRank), so a path the diff doesn't have is placed as blastPass
+// places its findings: one the repository has stays as it is, marked Repo,
+// rather than matched by suffix onto a file of the diff, and one on a file
+// the repository doesn't have is left out (ok false).
+func reReviewPath(ctx context.Context, rt *repoTools, p plan, f finding, raw *strings.Builder) (_ finding, ok bool) {
+	if exact := cleanRepoPath(strings.Trim(strings.TrimSpace(f.Path), "`")); p.files[exact] != nil {
+		f.Path = exact
+		return f, true
+	}
+	have, whole := repoListing(rt.tree(ctx, rt.head))
+	if f, ok = placeRepoPath(have, whole, p, f); !ok {
+		fmt.Fprintf(raw, "finding on %s left out: the repository has no such file\n", textutil.Truncate(f.Path, 200))
+		return f, false
+	}
+	f.Repo = p.files[f.Path] == nil
+	return f, true
 }
 
 // touchedParts is how many of the plan's parts the review looks at: all, or

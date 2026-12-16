@@ -105,8 +105,11 @@ func (b *Bot) recheckHeld(ctx context.Context, st settings.Settings, lc llm.Clie
 			continue
 		case !inPR && changed == nil:
 			// On a file outside the PR (see blastPass), and with no way to
-			// tell whether it changed since: kept unchecked.
-			kept = append(kept, f)
+			// tell whether it changed since: kept unchecked, unless the PR
+			// now deletes the file.
+			if keep {
+				kept = append(kept, f)
+			}
 			continue
 		}
 		// Here a finding on a file outside the PR is checked like one in it:

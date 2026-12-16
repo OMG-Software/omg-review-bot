@@ -3,9 +3,11 @@ package bot
 import (
 	"context"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/OMG-Software/omg-review-bot/internal/diff"
+	"github.com/OMG-Software/omg-review-bot/internal/github"
 	"github.com/OMG-Software/omg-review-bot/internal/settings"
 )
 
@@ -186,5 +188,100 @@ func TestSystemPromptAllowsAWiderScopeWhenAsked(t *testing.T) {
 		if !strings.Contains(sys, want) {
 			t.Errorf("system prompt lacks %q", want)
 		}
+	}
+}
+
+// A re-review's serious finding outside the code changed since is placed as
+// the pass over the rest of the repository places its own: a file the
+// repository has keeps its path, rather than being matched by suffix onto a
+// file of the diff, and one on a file it doesn't have is left out, so it
+// can't request changes over code that isn't there.
+func TestReReviewNotesArePlacedInTheRepository(t *testing.T) {
+	e := newReviewEnv(t, reviewOf(divFinding), noApproval)
+	e.gh.extraDocs = map[string]string{"pkg/caller.go": "package pkg\n\nfunc Caller() {}\n", "pkg/main.go": "package pkg\n\nvar x = 1\n"}
+	e.b.pollOnce(e.ctx)
+	drain(e.ctx, e.b)
+	if len(e.gh.reviews) != 1 {
+		t.Fatalf("first review: %d reviews", len(e.gh.reviews))
+	}
+
+	const added = "@@ -18,3 +20,4 @@ func other() {\n \tx := 0\n+\ty := 2\n \tz := 3"
+	caller := `{"path":"pkg/caller.go","line":3,"severity":"P2","title":"Caller still passes the old id","body":"x"}`
+	twin := `{"path":"pkg/main.go","line":3,"severity":"P2","title":"The other main keeps the old default","body":"x"}`
+	missing := `{"path":"pkg/nowhere.go","line":3,"severity":"P1","title":"Invented file","body":"x"}`
+	e.push("ccc333", e.gh.patch+"\n"+added, strings.Repeat("// line\n", 30), reviewOf(caller, twin, missing), "2026-01-01T00:10:00Z")
+	e.gh.mu.Lock()
+	e.gh.compareFiles = []any{map[string]any{"filename": "main.go", "status": "modified", "patch": added}}
+	e.gh.mu.Unlock()
+	e.b.pollOnce(e.ctx)
+	drain(e.ctx, e.b)
+
+	if len(e.gh.reviews) != 2 {
+		t.Fatalf("reviews = %d, want the push re-reviewed", len(e.gh.reviews))
+	}
+	rv := e.gh.reviews[1]
+	if len(rv.Comments) != 0 {
+		t.Errorf("re-review comments = %+v, want none: every finding is outside the change", rv.Comments)
+	}
+	for _, want := range []string{"`pkg/caller.go:3`", "Caller still passes the old id", "`pkg/main.go:3`", "The other main keeps the old default"} {
+		if !strings.Contains(rv.Body, want) {
+			t.Errorf("re-review body lacks %q:\n%s", want, rv.Body)
+		}
+	}
+	if strings.Contains(rv.Body, "Invented file") || strings.Contains(rv.Body, "`main.go:3`") {
+		t.Errorf("re-review body has a finding on a file that isn't there, or moved onto main.go:\n%s", rv.Body)
+	}
+}
+
+// A held finding from the pass over the rest of the repository, on a file
+// the PR now deletes, goes even when the comparison since it was held fails
+// (a force-push): it would be posted, and count, against code that's gone.
+func TestHeldRepositoryFindingOnADeletedFileGoesWithoutACompare(t *testing.T) {
+	e := newReviewEnv(t, reviewOf(), noApproval)
+	seedHeld(t, e, "zzz000",
+		finding{Path: "pkg/gone.go", Line: 2, Severity: "P2", Title: "Withdrawn too early", Body: "x", Repo: true},
+		finding{Path: "pkg/still.go", Line: 5, Severity: "P2", Title: "Refresh misses the parent's account", Body: "x", Repo: true})
+	e.gh.compareGone = true
+	e.gh.extraFiles = []any{map[string]any{"filename": "pkg/gone.go", "status": "removed", "additions": 0, "deletions": 2,
+		"changes": 2, "patch": "@@ -1,2 +0,0 @@\n-package pkg\n-var x = 1"}}
+	e.b.pollOnce(e.ctx)
+	drain(e.ctx, e.b)
+	if len(e.gh.reviews) != 1 {
+		t.Fatalf("want 1 review, got %d", len(e.gh.reviews))
+	}
+	body := e.gh.reviews[0].Body
+	if strings.Contains(body, "Withdrawn too early") {
+		t.Errorf("the finding on the deleted file was kept:\n%s", body)
+	}
+	if !strings.Contains(body, "Refresh misses the parent's account") {
+		t.Errorf("the finding on a file still there was dropped:\n%s", body)
+	}
+}
+
+// A review whose model can't use the repository tools takes no clone: it
+// reads only a few files, which isn't worth fetching the repository for.
+func TestNoCloneWithoutTheTools(t *testing.T) {
+	asked := func(tune func(*settings.Settings)) int {
+		e := newReviewEnv(t, reviewOf(), func(cfg *settings.Settings) { noApproval(cfg); tune(cfg) })
+		if !e.b.clones.on() {
+			t.Skip("no git program")
+		}
+		var n atomic.Int32
+		e.b.clones.remote = func(context.Context, *github.Client, string) (string, string, error) {
+			n.Add(1)
+			return "", "", errClonesOff
+		}
+		e.b.pollOnce(e.ctx)
+		drain(e.ctx, e.b)
+		if len(e.gh.reviews) != 1 {
+			t.Fatalf("want 1 review, got %d", len(e.gh.reviews))
+		}
+		return int(n.Load())
+	}
+	if n := asked(func(cfg *settings.Settings) { cfg.LLM.NoTools = true }); n != 0 {
+		t.Errorf("a review without the tools asked for a clone %d time(s)", n)
+	}
+	if n := asked(func(*settings.Settings) {}); n == 0 {
+		t.Error("a review with the tools didn't ask for a clone")
 	}
 }
