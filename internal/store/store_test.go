@@ -114,9 +114,9 @@ func TestFilters(t *testing.T) {
 		}
 	}
 	for _, p := range []PR{
-		{Repo: "acme/web", Number: 1, AccountID: 500, Open: true, Status: "pending"},
-		{Repo: "acme/web", Number: 2, AccountID: 500, Open: false, Status: "closed"},
-		{Repo: "globex/core", Number: 1, AccountID: 600, Open: true, Status: "reviewed"},
+		{Repo: "acme/web", Number: 1, AccountID: 500, Open: true, Status: "pending", Author: "zoe"},
+		{Repo: "acme/web", Number: 2, AccountID: 500, Open: false, Status: "closed", Author: "Bob"},
+		{Repo: "globex/core", Number: 1, AccountID: 600, Open: true, Status: "reviewed", Author: "bob"},
 	} {
 		if err := st.SavePR(&p); err != nil {
 			t.Fatal(err)
@@ -158,14 +158,51 @@ func TestFilters(t *testing.T) {
 		}
 	}
 
-	if prs, _ := st.ListPRs(500, false, 10); len(prs) != 1 {
+	if prs, _ := st.ListPRs(PRFilter{AccountID: 500, Limit: 10}); len(prs) != 1 {
 		t.Errorf("open acme PRs = %d, want 1", len(prs))
 	}
-	if prs, _ := st.ListPRs(500, true, 10); len(prs) != 2 {
+	if prs, _ := st.ListPRs(PRFilter{AccountID: 500, IncludeClosed: true, Limit: 10}); len(prs) != 2 {
 		t.Errorf("all acme PRs = %d, want 2", len(prs))
 	}
-	if prs, _ := st.ListPRs(AllAccounts, true, 10); len(prs) != 3 {
+	if prs, _ := st.ListPRs(PRFilter{AccountID: AllAccounts, IncludeClosed: true, Limit: 10}); len(prs) != 3 {
 		t.Errorf("all PRs = %d, want 3", len(prs))
+	}
+	for _, c := range []struct {
+		f    PRFilter
+		want int
+	}{
+		{PRFilter{AccountID: AllAccounts, Status: "pending"}, 1},
+		{PRFilter{AccountID: AllAccounts, Status: "closed"}, 0}, // closed ones aren't included
+		{PRFilter{AccountID: AllAccounts, Author: "BOB"}, 1},
+		{PRFilter{AccountID: AllAccounts, Author: "bob", IncludeClosed: true}, 2},
+		{PRFilter{AccountID: AllAccounts, Author: "bob", Status: "reviewed", IncludeClosed: true}, 1},
+		{PRFilter{AccountID: AllAccounts, Author: "zoe", Status: "reviewed"}, 0},
+		{PRFilter{AccountID: 500, Author: "bob", Status: "reviewed", IncludeClosed: true}, 0},
+	} {
+		c.f.Limit = 10
+		if prs, err := st.ListPRs(c.f); err != nil || len(prs) != c.want {
+			t.Errorf("ListPRs(%+v) = %d PRs (%v), want %d", c.f, len(prs), err, c.want)
+		}
+	}
+	// The limit counts matching PRs only: the newest PR, zoe's, doesn't use
+	// it up. SavePR stamps whole seconds, so the order is set here.
+	for i, repo := range []string{"acme/web", "globex/core"} {
+		if _, err := st.db.Exec(`UPDATE pulls SET updated_at=? WHERE repo=? AND number=1`, now+int64(200-100*i), repo); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if prs, err := st.ListPRs(PRFilter{AccountID: AllAccounts, Author: "bob", IncludeClosed: true, Limit: 1}); err != nil ||
+		len(prs) != 1 || prs[0].Repo != "globex/core" {
+		t.Errorf("bob's latest PR = %+v (%v), want globex/core#1", prs, err)
+	}
+	for _, c := range []struct {
+		acct   int64
+		closed bool
+		want   string
+	}{{500, false, "zoe"}, {500, true, "Bob zoe"}, {AllAccounts, false, "bob zoe"}, {AllAccounts, true, "Bob zoe"}} {
+		if got, err := st.PRAuthors(c.acct, c.closed); err != nil || strings.Join(got, " ") != c.want {
+			t.Errorf("PRAuthors(%d, %v) = %q (%v), want %q", c.acct, c.closed, got, err, c.want)
+		}
 	}
 	if repos, _ := st.ListRepos(500); len(repos) != 2 || repos[0].FullName != "acme/api" {
 		t.Errorf("acme repos = %+v", repos)
@@ -422,6 +459,18 @@ func TestRepoRenameAndRemoval(t *testing.T) {
 	}
 	if p := pr("beta/site", 8); p == nil || p.Open {
 		t.Errorf("PR of a removed repository = %+v; want it closed", p)
+	}
+	// Its stored status is still "pending", but it's shown and found as closed.
+	for status, want := range map[string]int{"closed": 1, "pending": 0} {
+		prs, err := st.ListPRs(PRFilter{AccountID: 600, IncludeClosed: true, Status: status, Limit: 10})
+		if err != nil || len(prs) != want {
+			t.Errorf("removed repository's PRs with status %s = %+v (%v), want %d", status, prs, err, want)
+		}
+		for _, p := range prs {
+			if p.ShownStatus() != "closed" {
+				t.Errorf("shown status = %s, want closed", p.ShownStatus())
+			}
+		}
 	}
 }
 

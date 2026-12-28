@@ -717,6 +717,15 @@ type PR struct {
 	HeldAt int64
 }
 
+// ShownStatus is the PR's status as people are shown it. A PR closed because
+// its repository was removed or moved (closePRs) keeps the status it had.
+func (p PR) ShownStatus() string {
+	if !p.Open {
+		return "closed"
+	}
+	return p.Status
+}
+
 type scanner interface{ Scan(dest ...any) error }
 
 func scanPR(sc scanner) (*PR, error) {
@@ -775,10 +784,41 @@ func (s *Store) SavePR(p *PR) error {
 	return err
 }
 
-// ListPRs lists one organization's PRs (or all, with AllAccounts), most recently updated first.
-func (s *Store) ListPRs(accountID int64, includeClosed bool, limit int) ([]PR, error) {
-	return s.queryPRs(`SELECT * FROM pulls_v WHERE (?=-1 OR account_id=?) AND (?=1 OR open=1) ORDER BY updated_at DESC LIMIT ?`,
-		accountID, accountID, b2i(includeClosed), limit)
+// PRFilter narrows ListPRs. Only an empty Status or Author means "any":
+// PRFilter{} matches nothing, as Limit must be set.
+type PRFilter struct {
+	AccountID     int64  // AllAccounts for every organization; 0 for PRs not linked to one
+	IncludeClosed bool   // false leaves closed PRs out
+	Status        string // as ShownStatus gives it; "" for any
+	Author        string // a GitHub login, in any case; "" for any
+	Limit         int    // the most PRs to return, counted after filtering; 0 returns none
+}
+
+// ListPRs lists the PRs f matches, most recently updated first.
+func (s *Store) ListPRs(f PRFilter) ([]PR, error) {
+	return s.queryPRs(`SELECT * FROM pulls_v WHERE (?=-1 OR account_id=?) AND (?=1 OR open=1)
+  AND (?='' OR CASE WHEN open=1 THEN status ELSE 'closed' END=?) AND (?='' OR author=? COLLATE NOCASE) ORDER BY updated_at DESC LIMIT ?`,
+		f.AccountID, f.AccountID, b2i(f.IncludeClosed), f.Status, f.Status, f.Author, f.Author, f.Limit)
+}
+
+// PRAuthors lists who wrote one organization's PRs (or all, with
+// AllAccounts), in alphabetical order.
+func (s *Store) PRAuthors(accountID int64, includeClosed bool) ([]string, error) {
+	rows, err := s.db.Query(`SELECT MIN(author) FROM pulls WHERE (?=-1 OR account_id=?) AND (?=1 OR open=1) AND author<>''
+  GROUP BY author COLLATE NOCASE ORDER BY author COLLATE NOCASE`, accountID, accountID, b2i(includeClosed))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var a string
+		if err := rows.Scan(&a); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
 }
 
 func (s *Store) OpenPRs(repo string) ([]PR, error) {

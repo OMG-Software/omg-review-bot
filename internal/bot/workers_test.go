@@ -161,6 +161,24 @@ func TestFourJobsRunAtOnce(t *testing.T) {
 	}
 }
 
+// The queue's length is split by kind of job, and a PR waiting for both a
+// review and a reply check counts once in each.
+func TestQueueSplitByKind(t *testing.T) {
+	b := newProgressBot(t) // no workers run, so everything stays queued
+	for _, j := range []job{
+		{kind: jobReview, repo: "acme/web", number: 1},
+		{kind: jobReview, repo: "acme/web", number: 2, force: true},
+		replies("acme/web", 1),
+	} {
+		if !b.enqueue(j) {
+			t.Fatalf("%s not queued", j.key())
+		}
+	}
+	if s := b.Status(); s.QueueLen != 3 || s.QueueReviews != 2 || s.QueueReplies != 1 {
+		t.Errorf("queue = %d (%d reviews, %d reply checks), want 3 (2, 1)", s.QueueLen, s.QueueReviews, s.QueueReplies)
+	}
+}
+
 // A PR's jobs never overlap: one taken off the queue while another worker
 // is busy with the same PR runs after it, in order, and the free worker goes
 // on to other PRs meanwhile.

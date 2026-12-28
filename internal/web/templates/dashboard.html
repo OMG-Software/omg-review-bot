@@ -26,7 +26,8 @@
     <ol class="slots">{{range .Slots}}<li>{{if not .What}}<span class="muted">Idle</span>{{else if .Repo}}<a href="/prs/{{.Repo}}/{{.Number}}" title="{{.What}}">{{if .Title}}{{.Title}}{{else}}{{.Repo}}#{{.Number}}{{end}}</a>
       <span class="sub muted">{{.What}} · {{agoT .Since}}</span>{{else}}{{.What}} <span class="sub muted">{{agoT .Since}}</span>{{end}}</li>{{end}}</ol>
     {{if not .Stopped}}<form method="post" action="/reviews/stop" title="Let the reviews and replies under way finish, but start no more: for example before upgrading or restarting the bot. A restart starts them again."><button class="small">Stop reviews</button> <span class="sub muted">to upgrade or restart safely</span></form>{{end}}</div>
-  <div class="stat"><span class="label">Queue</span><span class="value">{{.QueueLen}}</span></div>
+  <div class="stat"><span class="label">Queue</span><span class="value">{{.QueueLen}}</span>
+    <span class="sub muted" title="Jobs waiting for a free review slot, across all organizations. A pull request can have one of each waiting.">{{.QueueReviews}} {{if eq .QueueReviews 1}}review{{else}}reviews{{end}} · {{.QueueReplies}} reply {{if eq .QueueReplies 1}}check{{else}}checks{{end}}</span></div>
   <div class="stat"><span class="label">GitHub API calls left</span><span class="value">{{if ge .RateRemaining 0}}{{.RateRemaining}}{{else}}—{{end}}</span></div>
 </div>
 {{end}}

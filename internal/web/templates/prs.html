@@ -1,6 +1,17 @@
 {{define "content"}}
 <h1>Pull requests</h1>
-<p>{{if .D.All}}<a href="{{.D.Base}}">Show open only</a>{{else}}<a href="{{.D.Base}}?all=1">Include closed</a>{{end}}</p>
+<form method="get" action="{{.D.Base}}" class="row filters">
+  <label>Status
+    <select name="status"><option value="">Any status</option>
+      {{range .D.Statuses}}<option value="{{.}}" {{if eq . $.D.Status}}selected{{end}}>{{.}}</option>{{end}}
+    </select></label>
+  <label>Author
+    <select name="author"><option value="">Any author</option>
+      {{range .D.Authors}}<option value="{{.}}" {{if eq . $.D.Author}}selected{{end}}>@{{.}}</option>{{end}}
+    </select></label>
+  <div class="actions end"><label class="check"><input type="checkbox" name="all" value="1" {{if .D.All}}checked{{end}}> Include closed</label>
+    <button>Filter</button>{{if or .D.Status .D.Author .D.All}} <a href="{{.D.Base}}">Clear</a>{{end}}</div>
+</form>
 <div class="card">
 {{if .D.PRs}}
 <table>
@@ -11,7 +22,7 @@
     <td><a href="/prs/{{.Repo}}/{{.Number}}">{{.Repo}}#{{.Number}}</a></td>
     <td class="title">{{.Title}}{{if .Draft}} <span class="pill">draft</span>{{end}}</td>
     <td>@{{.Author}}</td>
-    <td><span class="pill s-{{.Status}}" {{if .LastError}}title="{{.LastError}}"{{end}}>{{.Status}}</span></td>
+    <td><span class="pill s-{{.ShownStatus}}" {{if .LastError}}title="{{.LastError}}"{{end}}>{{.ShownStatus}}</span></td>
     <td><code>{{short .HeadSHA}}</code></td>
     <td><code>{{short .ReviewedSHA}}</code></td>
     <td>{{ago .UpdatedAt}}</td>
@@ -22,6 +33,8 @@
   {{end}}
   </tbody>
 </table>
+{{else if or .D.Status .D.Author}}
+<p class="muted">No pull requests match.</p>
 {{else}}
 <p class="muted">No pull requests tracked yet. Open PRs appear here once repositories are watched and the bot has checked them.</p>
 {{end}}

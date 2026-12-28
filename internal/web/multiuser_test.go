@@ -19,6 +19,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1352,6 +1353,83 @@ func TestHomeRedirectEscaped(t *testing.T) {
 	code, _, hdr := s.get("/")
 	if want := "/orgs/" + url.PathEscape(old.Login); code != http.StatusSeeOther || hdr.Get("Location") != want {
 		t.Errorf("/ = %d to %q, want %q", code, hdr.Get("Location"), want)
+	}
+}
+
+// TestPRListFilters: the pull request list can be narrowed by status, author
+// or both, and an organization's list offers and shows only its own PRs.
+func TestPRListFilters(t *testing.T) {
+	s := newTestSite(t)
+	s.seedOrgs()
+	for _, p := range []store.PR{
+		{Repo: "acme/web", Number: 11, AccountID: acmeID, Title: "Pending by zoe", Author: "zoe", Open: true, Status: "pending"},
+		{Repo: "acme/web", Number: 12, AccountID: acmeID, Title: "Failed by zoe", Author: "zoe", Open: true, Status: "error"},
+		{Repo: "acme/web", Number: 13, AccountID: acmeID, Title: "Pending by bob", Author: "bob", Open: true, Status: "pending"},
+		{Repo: "acme/web", Number: 14, AccountID: acmeID, Title: "Closed by carol", Author: "carol", Status: "closed"},
+		// Closed with its repository's removal, so it kept its status.
+		{Repo: "acme/gone", Number: 16, AccountID: acmeID, Title: "Gone by dave", Author: "dave", Status: "pending"},
+		{Repo: "other/secret", Number: 15, AccountID: otherID, Title: "Pending elsewhere", Author: "mallory", Open: true, Status: "pending"},
+	} {
+		if err := s.st.SavePR(&p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.signIn()
+	titles := []string{"Acme change", "Pending by zoe", "Failed by zoe", "Pending by bob", "Closed by carol", "Gone by dave"}
+	for _, c := range []struct {
+		query string
+		want  []string // titles listed
+		has   string   // also on the page
+	}{
+		{"", titles[:4], `<option value="bob" >@bob</option>`},
+		{"?status=pending", []string{"Pending by zoe", "Pending by bob"}, `<option value="pending" selected>`},
+		{"?author=zoe", []string{"Pending by zoe", "Failed by zoe"}, `<option value="zoe" selected>`},
+		{"?author=ZOE&status=error", []string{"Failed by zoe"}, `<option value="zoe" selected>`},
+		{"?all=1", titles, `value="1" checked`},
+		{"?status=closed", []string{"Closed by carol", "Gone by dave"}, `value="1" checked`},
+		{"?status=pending&all=1", []string{"Pending by zoe", "Pending by bob"}, `value="1" checked`},
+		{"?author=dave&all=1", []string{"Gone by dave"}, `<span class="pill s-closed" >closed</span>`},
+		{"?author=carol", nil, "No pull requests match."},
+		{"?author=carol&all=1", []string{"Closed by carol"}, `<option value="carol" selected>`},
+		{"?author=mallory", nil, "No pull requests match."},
+		{"?status=nonsense", titles[:4], `<option value="">Any status</option>`},
+	} {
+		code, body, _ := s.get("/orgs/acme/prs" + c.query)
+		if code != http.StatusOK || !strings.Contains(body, c.has) {
+			t.Errorf("%q: %d, lacks %q", c.query, code, c.has)
+		}
+		for _, title := range titles {
+			if got, want := strings.Contains(body, title), slices.Contains(c.want, title); got != want {
+				t.Errorf("%q: lists %q = %v, want %v", c.query, title, got, want)
+			}
+		}
+		if strings.Contains(body, "Pending elsewhere") || (c.query != "?author=mallory" && strings.Contains(body, "mallory")) {
+			t.Errorf("%q: shows another organization's PR or author", c.query)
+		}
+	}
+}
+
+// TestQueueSplitAdminOnly: the split of the queue, which counts every
+// organization's jobs, is given to administrators only.
+func TestQueueSplitAdminOnly(t *testing.T) {
+	full := bot.Status{QueueLen: 3, QueueReviews: 2, QueueReplies: 1}
+	member := &viewer{ID: aliceID, Orgs: []store.Member{{OrgID: acmeID, Role: store.RoleMember}}}
+	for _, c := range []struct {
+		name string
+		v    *viewer
+		want bool
+	}{{"administrator", &viewer{Admin: true}, true}, {"member", member, false}, {"no viewer", nil, false}} {
+		out, err := json.Marshal(visibleStatus(full, c.v))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := string(out)
+		if strings.Contains(got, `"QueueReviews":2`) != c.want || strings.Contains(got, "QueueReplies") != c.want {
+			t.Errorf("%s: %s, want the split shown = %v", c.name, got, c.want)
+		}
+		if !strings.Contains(got, `"QueueLen":3`) {
+			t.Errorf("%s: %s, want the total", c.name, got)
+		}
 	}
 }
 
