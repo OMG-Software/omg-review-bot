@@ -619,7 +619,9 @@ event checks it for replies, so polling only catches anything missed.
 1. When a PR's head commit changes, the PR becomes `pending`. After the *wait after push*
    delay, it's queued. Every push, seen by the poll or a webhook, restarts that wait. Up to four jobs (reviews or replies) run at once, each on a different PR, so
    the model never gets more than four requests at a time. A PR's own jobs run one after another.
-   The dashboard shows the four review slots, each with the PR it's working on or `Idle`. A PR's own
+   The dashboard shows the four review slots, each with the PR it's working on or `Idle`, and how many
+   jobs are waiting for one, split into reviews and reply checks (looking through a PR's comments for
+   replies and mentions to answer). A PR can have one of each waiting. A PR's own
    page shows a progress card while the bot has work for it: `Queued` while it waits for a slot, then
    what the bot is doing, how long that step and the whole job have taken, and, in a review, a cell
    for each part of the diff (done, being reviewed, waiting; up to 24 parts, past which the part is
@@ -802,7 +804,7 @@ event checks it for replies, so polling only catches anything missed.
    limit, under **Organizations → *org* → Settings → Daily review limit** (1 to 100,000, or back
    to the default). Raising it lets held PRs through as soon as it's saved.
 
-**PR statuses** on the Pull requests page:
+**PR statuses** on the Pull requests page, which can be filtered by status, author or both:
 
 | Status | Meaning |
 |---|---|

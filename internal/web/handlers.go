@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -207,14 +208,45 @@ func (s *Server) dashboardData() map[string]any {
 
 // ---------- pull requests and reviews ----------
 
-func (s *Server) prsPage(w http.ResponseWriter, r *http.Request) {
-	all := r.URL.Query().Get("all") == "1"
-	prs, err := s.store.ListPRs(store.AllAccounts, all, 500)
+// prStatuses are the PR statuses the pull request list can be filtered by.
+var prStatuses = []string{"pending", "reviewing", "reviewed", "baseline", "draft", "skipped", "error", "limit", "daily", "closed"}
+
+// prList renders the pull requests of one organization (or all of them),
+// filtered by the query's status and author.
+func (s *Server) prList(w http.ResponseWriter, r *http.Request, p page, accountID int64, base string) {
+	q := r.URL.Query()
+	f := store.PRFilter{AccountID: accountID, IncludeClosed: q.Get("all") == "1", Author: q.Get("author"), Limit: 500}
+	if st := q.Get("status"); slices.Contains(prStatuses, st) {
+		f.Status = st
+	}
+	if f.Status == "closed" {
+		f.IncludeClosed = true // or nothing could match
+	}
+	authors, err := s.store.PRAuthors(accountID, f.IncludeClosed)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	s.render(w, r, "prs.html", page{Title: "Pull requests", Nav: "prs", D: map[string]any{"PRs": prs, "All": all, "Base": "/prs"}})
+	if f.Author != "" {
+		// The form shows the author filtered by, even one with no PRs listed.
+		if i := slices.IndexFunc(authors, func(a string) bool { return strings.EqualFold(a, f.Author) }); i >= 0 {
+			f.Author = authors[i]
+		} else {
+			authors = append(authors, f.Author)
+		}
+	}
+	prs, err := s.store.ListPRs(f)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	p.D = map[string]any{"PRs": prs, "All": f.IncludeClosed, "Status": f.Status, "Author": f.Author,
+		"Statuses": prStatuses, "Authors": authors, "Base": base}
+	s.render(w, r, "prs.html", p)
+}
+
+func (s *Server) prsPage(w http.ResponseWriter, r *http.Request) {
+	s.prList(w, r, page{Title: "Pull requests", Nav: "prs"}, store.AllAccounts, "/prs")
 }
 
 func prKey(r *http.Request) (string, int, error) {

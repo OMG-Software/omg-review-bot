@@ -39,7 +39,11 @@ type Status struct {
 	// Slots has one entry per worker, in worker order; an idle worker's
 	// entry has no What.
 	Slots    []Activity
-	QueueLen int
+	QueueLen int // jobs waiting for a worker: QueueReviews + QueueReplies
+	// QueueReviews and QueueReplies split QueueLen by kind of job: reviews,
+	// and checks of a PR for replies and mentions to answer.
+	QueueReviews int
+	QueueReplies int
 	// Stopped: an administrator stopped new work (StopReviews); the jobs in
 	// Working still run to the end.
 	Stopped       bool
@@ -426,6 +430,12 @@ func (b *Bot) Status() Status {
 	}
 	sort.SliceStable(s.Working, func(i, j int) bool { return s.Working[i].Started.Before(s.Working[j].Started) })
 	s.QueueLen = len(b.queued)
+	for k := range b.queued {
+		if strings.HasPrefix(k, string(jobReview)+":") { // see job.key
+			s.QueueReviews++
+		}
+	}
+	s.QueueReplies = s.QueueLen - s.QueueReviews
 	s.Stopped = b.Stopped()
 	if b.app != nil {
 		s.RateRemaining = b.app.RateRemaining()

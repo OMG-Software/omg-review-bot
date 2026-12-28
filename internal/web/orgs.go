@@ -104,14 +104,7 @@ func (s *Server) orgPRs(w http.ResponseWriter, r *http.Request) {
 	if org == nil {
 		return
 	}
-	all := r.URL.Query().Get("all") == "1"
-	prs, err := s.store.ListPRs(org.ID, all, 500)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	s.render(w, r, "prs.html", page{Title: org.Login + " · Pull requests", Nav: "orgs", Org: org, Tab: "prs",
-		D: map[string]any{"PRs": prs, "All": all, "Base": orgBase(org) + "/prs"}})
+	s.prList(w, r, page{Title: org.Login + " · Pull requests", Nav: "orgs", Org: org, Tab: "prs"}, org.ID, orgBase(org)+"/prs")
 }
 
 func (s *Server) orgReviews(w http.ResponseWriter, r *http.Request) {
