@@ -775,13 +775,14 @@ func (s *Store) SavePR(p *PR) error {
 	return err
 }
 
-// PRFilter narrows ListPRs. Zero values mean "any".
+// PRFilter narrows ListPRs. Only an empty Status or Author means "any":
+// PRFilter{} matches nothing, as Limit must be set.
 type PRFilter struct {
-	AccountID     int64 // AllAccounts for every organization
-	IncludeClosed bool
-	Status        string
-	Author        string // a GitHub login, in any case
-	Limit         int
+	AccountID     int64  // AllAccounts for every organization; 0 for PRs not linked to one
+	IncludeClosed bool   // false leaves closed PRs out
+	Status        string // "" for any
+	Author        string // a GitHub login, in any case; "" for any
+	Limit         int    // the most PRs to return, counted after filtering; 0 returns none
 }
 
 // ListPRs lists the PRs f matches, most recently updated first.

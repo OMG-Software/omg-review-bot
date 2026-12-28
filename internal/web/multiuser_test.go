@@ -1405,6 +1405,30 @@ func TestPRListFilters(t *testing.T) {
 	}
 }
 
+// TestQueueSplitAdminOnly: the split of the queue, which counts every
+// organization's jobs, is given to administrators only.
+func TestQueueSplitAdminOnly(t *testing.T) {
+	full := bot.Status{QueueLen: 3, QueueReviews: 2, QueueReplies: 1}
+	member := &viewer{ID: aliceID, Orgs: []store.Member{{OrgID: acmeID, Role: store.RoleMember}}}
+	for _, c := range []struct {
+		name string
+		v    *viewer
+		want bool
+	}{{"administrator", &viewer{Admin: true}, true}, {"member", member, false}, {"no viewer", nil, false}} {
+		out, err := json.Marshal(visibleStatus(full, c.v))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := string(out)
+		if strings.Contains(got, `"QueueReviews":2`) != c.want || strings.Contains(got, "QueueReplies") != c.want {
+			t.Errorf("%s: %s, want the split shown = %v", c.name, got, c.want)
+		}
+		if !strings.Contains(got, `"QueueLen":3`) {
+			t.Errorf("%s: %s, want the total", c.name, got)
+		}
+	}
+}
+
 // TestRunningJobShownByAccount: each running job is shown to members of the
 // account it was started for, whoever has the repository's name now.
 func TestRunningJobShownByAccount(t *testing.T) {

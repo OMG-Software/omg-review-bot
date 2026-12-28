@@ -575,8 +575,9 @@ func (s *Server) apiStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 // statusFor is the bot's status as v may see it: anyone but an administrator
-// sees neither another organization's repository nor the instance's
-// configuration problems and poll errors (which can name any repository).
+// sees neither another organization's repository, nor the instance's
+// configuration problems and poll errors (which can name any repository), nor
+// what kinds of job the instance's queue holds.
 func (s *Server) statusFor(v *viewer) bot.Status { return visibleStatus(s.bot.Status(), v) }
 
 // visibleStatus is the part of the bot's status v may see. A running job is
@@ -587,6 +588,7 @@ func visibleStatus(st bot.Status, v *viewer) bot.Status {
 	}
 	st.Working, st.Slots = visibleJobs(st.Working, v), visibleJobs(st.Slots, v)
 	st.ConfigIssues, st.LastPollErr = nil, ""
+	st.QueueReviews, st.QueueReplies = 0, 0 // they count every organization's jobs
 	return st
 }
 

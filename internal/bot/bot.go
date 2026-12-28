@@ -41,9 +41,10 @@ type Status struct {
 	Slots    []Activity
 	QueueLen int // jobs waiting for a worker: QueueReviews + QueueReplies
 	// QueueReviews and QueueReplies split QueueLen by kind of job: reviews,
-	// and checks of a PR for replies and mentions to answer.
-	QueueReviews int
-	QueueReplies int
+	// and checks of a PR for replies and mentions to answer. Only
+	// administrators are given them, so they're left out of JSON when 0.
+	QueueReviews int `json:",omitempty"`
+	QueueReplies int `json:",omitempty"`
 	// Stopped: an administrator stopped new work (StopReviews); the jobs in
 	// Working still run to the end.
 	Stopped       bool

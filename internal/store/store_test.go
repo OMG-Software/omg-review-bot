@@ -184,6 +184,17 @@ func TestFilters(t *testing.T) {
 			t.Errorf("ListPRs(%+v) = %d PRs (%v), want %d", c.f, len(prs), err, c.want)
 		}
 	}
+	// The limit counts matching PRs only: the newest PR, zoe's, doesn't use
+	// it up. SavePR stamps whole seconds, so the order is set here.
+	for i, repo := range []string{"acme/web", "globex/core"} {
+		if _, err := st.db.Exec(`UPDATE pulls SET updated_at=? WHERE repo=? AND number=1`, now+int64(200-100*i), repo); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if prs, err := st.ListPRs(PRFilter{AccountID: AllAccounts, Author: "bob", IncludeClosed: true, Limit: 1}); err != nil ||
+		len(prs) != 1 || prs[0].Repo != "globex/core" {
+		t.Errorf("bob's latest PR = %+v (%v), want globex/core#1", prs, err)
+	}
 	for _, c := range []struct {
 		acct   int64
 		closed bool
