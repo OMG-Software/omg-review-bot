@@ -43,7 +43,7 @@ func TestPRWork(t *testing.T) {
 	// Queued, whichever kind of job and however the repository's name is cased.
 	key := job{kind: jobReplies, repo: "Acme/Web", number: 7}.key()
 	b.mu.Lock()
-	b.queued[key] = false
+	b.queued[key] = job{}
 	b.mu.Unlock()
 	if _, working, queued := b.PRWork("acme/web", 7, 3); working || !queued {
 		t.Errorf("a queued job: working=%v queued=%v, want queued only", working, queued)

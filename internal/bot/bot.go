@@ -39,7 +39,7 @@ type Status struct {
 	// Slots has one entry per worker, in worker order; an idle worker's
 	// entry has no What.
 	Slots    []Activity
-	QueueLen int // jobs waiting for a worker: QueueReviews + QueueReplies
+	QueueLen int // jobs waiting for a worker
 	// QueueReviews and QueueReplies split QueueLen by kind of job: reviews,
 	// and checks of a PR for replies and mentions to answer. Only
 	// administrators are given them, so they're left out of JSON when 0.
@@ -157,7 +157,7 @@ type Bot struct {
 	dailyWake   time.Time
 	lastPoll    time.Time
 	lastWebhook time.Time
-	queued      map[string]bool // key → whether the queued job is a manual review
+	queued      map[string]job // the queued jobs by key; force is set once one is to run as a manual review
 	// queuedFor holds the account each queued job (by key) is for, if known,
 	// so PRWork doesn't show it against another account's PR of that name.
 	queuedFor map[string]int64
@@ -257,7 +257,7 @@ func New(st *store.Store, dataDir string, log *slog.Logger) *Bot {
 		cutoffs: &cutoffCache{load: st.ModelCallStatsSince, warn: func(err error) {
 			log.Warn("couldn't read the model calls to learn cut-offs from; keeping the old ones", "err", err)
 		}},
-		queued:          map[string]bool{},
+		queued:          map[string]job{},
 		queuedFor:       map[string]int64{},
 		upgrades:        map[string]job{},
 		notices:         map[string]*queuedNotice{},
@@ -431,12 +431,14 @@ func (b *Bot) Status() Status {
 	}
 	sort.SliceStable(s.Working, func(i, j int) bool { return s.Working[i].Started.Before(s.Working[j].Started) })
 	s.QueueLen = len(b.queued)
-	for k := range b.queued {
-		if strings.HasPrefix(k, string(jobReview)+":") { // see job.key
+	for _, j := range b.queued {
+		switch j.kind {
+		case jobReview:
 			s.QueueReviews++
+		case jobReplies:
+			s.QueueReplies++
 		}
 	}
-	s.QueueReplies = s.QueueLen - s.QueueReviews
 	s.Stopped = b.Stopped()
 	if b.app != nil {
 		s.RateRemaining = b.app.RateRemaining()
@@ -588,19 +590,19 @@ func (b *Bot) push(j job) pushResult {
 		}
 		return pushed
 	}
-	if manual, ok := b.queued[j.key()]; ok {
-		if j.force && !manual {
+	if q, ok := b.queued[j.key()]; ok {
+		if j.force && !q.force {
 			// An automatic review of this PR is queued: it runs as this
 			// manual one instead, so the request isn't lost to it.
 			b.upgrades[j.key()] = j
-			b.queued[j.key()] = true
+			b.queued[j.key()] = j
 			return pushed
 		}
 		return alreadyQueued
 	}
 	select {
 	case b.jobs <- j:
-		b.queued[j.key()] = j.force
+		b.queued[j.key()] = j
 		if j.org != 0 {
 			b.queuedFor[j.key()] = j.org
 		}

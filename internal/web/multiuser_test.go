@@ -1366,6 +1366,8 @@ func TestPRListFilters(t *testing.T) {
 		{Repo: "acme/web", Number: 12, AccountID: acmeID, Title: "Failed by zoe", Author: "zoe", Open: true, Status: "error"},
 		{Repo: "acme/web", Number: 13, AccountID: acmeID, Title: "Pending by bob", Author: "bob", Open: true, Status: "pending"},
 		{Repo: "acme/web", Number: 14, AccountID: acmeID, Title: "Closed by carol", Author: "carol", Status: "closed"},
+		// Closed with its repository's removal, so it kept its status.
+		{Repo: "acme/gone", Number: 16, AccountID: acmeID, Title: "Gone by dave", Author: "dave", Status: "pending"},
 		{Repo: "other/secret", Number: 15, AccountID: otherID, Title: "Pending elsewhere", Author: "mallory", Open: true, Status: "pending"},
 	} {
 		if err := s.st.SavePR(&p); err != nil {
@@ -1373,7 +1375,7 @@ func TestPRListFilters(t *testing.T) {
 		}
 	}
 	s.signIn()
-	titles := []string{"Acme change", "Pending by zoe", "Failed by zoe", "Pending by bob", "Closed by carol"}
+	titles := []string{"Acme change", "Pending by zoe", "Failed by zoe", "Pending by bob", "Closed by carol", "Gone by dave"}
 	for _, c := range []struct {
 		query string
 		want  []string // titles listed
@@ -1384,7 +1386,9 @@ func TestPRListFilters(t *testing.T) {
 		{"?author=zoe", []string{"Pending by zoe", "Failed by zoe"}, `<option value="zoe" selected>`},
 		{"?author=ZOE&status=error", []string{"Failed by zoe"}, `<option value="zoe" selected>`},
 		{"?all=1", titles, `value="1" checked`},
-		{"?status=closed", []string{"Closed by carol"}, `value="1" checked`},
+		{"?status=closed", []string{"Closed by carol", "Gone by dave"}, `value="1" checked`},
+		{"?status=pending&all=1", []string{"Pending by zoe", "Pending by bob"}, `value="1" checked`},
+		{"?author=dave&all=1", []string{"Gone by dave"}, `<span class="pill s-closed" >closed</span>`},
 		{"?author=carol", nil, "No pull requests match."},
 		{"?author=carol&all=1", []string{"Closed by carol"}, `<option value="carol" selected>`},
 		{"?author=mallory", nil, "No pull requests match."},

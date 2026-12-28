@@ -1,6 +1,6 @@
 {{define "content"}}
 {{with .D.PR}}
-<h1>{{.Repo}}#{{.Number}} <span class="pill s-{{.Status}}">{{.Status}}</span></h1>
+<h1>{{.Repo}}#{{.Number}} <span class="pill s-{{.ShownStatus}}">{{.ShownStatus}}</span></h1>
 <p class="lead">{{.Title}}</p>
 <div class="card">
   <dl class="kv">

@@ -460,6 +460,18 @@ func TestRepoRenameAndRemoval(t *testing.T) {
 	if p := pr("beta/site", 8); p == nil || p.Open {
 		t.Errorf("PR of a removed repository = %+v; want it closed", p)
 	}
+	// Its stored status is still "pending", but it's shown and found as closed.
+	for status, want := range map[string]int{"closed": 1, "pending": 0} {
+		prs, err := st.ListPRs(PRFilter{AccountID: 600, IncludeClosed: true, Status: status, Limit: 10})
+		if err != nil || len(prs) != want {
+			t.Errorf("removed repository's PRs with status %s = %+v (%v), want %d", status, prs, err, want)
+		}
+		for _, p := range prs {
+			if p.ShownStatus() != "closed" {
+				t.Errorf("shown status = %s, want closed", p.ShownStatus())
+			}
+		}
+	}
 }
 
 // TestOrgSummaries: the per-organization counts, gathered with one query per

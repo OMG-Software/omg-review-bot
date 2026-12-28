@@ -22,7 +22,7 @@
     <td><a href="/prs/{{.Repo}}/{{.Number}}">{{.Repo}}#{{.Number}}</a></td>
     <td class="title">{{.Title}}{{if .Draft}} <span class="pill">draft</span>{{end}}</td>
     <td>@{{.Author}}</td>
-    <td><span class="pill s-{{.Status}}" {{if .LastError}}title="{{.LastError}}"{{end}}>{{.Status}}</span></td>
+    <td><span class="pill s-{{.ShownStatus}}" {{if .LastError}}title="{{.LastError}}"{{end}}>{{.ShownStatus}}</span></td>
     <td><code>{{short .HeadSHA}}</code></td>
     <td><code>{{short .ReviewedSHA}}</code></td>
     <td>{{ago .UpdatedAt}}</td>

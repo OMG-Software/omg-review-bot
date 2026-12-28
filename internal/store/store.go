@@ -717,6 +717,15 @@ type PR struct {
 	HeldAt int64
 }
 
+// ShownStatus is the PR's status as people are shown it. A PR closed because
+// its repository was removed or moved (closePRs) keeps the status it had.
+func (p PR) ShownStatus() string {
+	if !p.Open {
+		return "closed"
+	}
+	return p.Status
+}
+
 type scanner interface{ Scan(dest ...any) error }
 
 func scanPR(sc scanner) (*PR, error) {
@@ -780,7 +789,7 @@ func (s *Store) SavePR(p *PR) error {
 type PRFilter struct {
 	AccountID     int64  // AllAccounts for every organization; 0 for PRs not linked to one
 	IncludeClosed bool   // false leaves closed PRs out
-	Status        string // "" for any
+	Status        string // as ShownStatus gives it; "" for any
 	Author        string // a GitHub login, in any case; "" for any
 	Limit         int    // the most PRs to return, counted after filtering; 0 returns none
 }
@@ -788,7 +797,7 @@ type PRFilter struct {
 // ListPRs lists the PRs f matches, most recently updated first.
 func (s *Store) ListPRs(f PRFilter) ([]PR, error) {
 	return s.queryPRs(`SELECT * FROM pulls_v WHERE (?=-1 OR account_id=?) AND (?=1 OR open=1)
-  AND (?='' OR status=?) AND (?='' OR author=? COLLATE NOCASE) ORDER BY updated_at DESC LIMIT ?`,
+  AND (?='' OR CASE WHEN open=1 THEN status ELSE 'closed' END=?) AND (?='' OR author=? COLLATE NOCASE) ORDER BY updated_at DESC LIMIT ?`,
 		f.AccountID, f.AccountID, b2i(f.IncludeClosed), f.Status, f.Status, f.Author, f.Author, f.Limit)
 }
 
