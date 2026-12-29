@@ -2,6 +2,7 @@ package bot
 
 import (
 	"os/exec"
+	"path/filepath"
 	"strconv"
 
 	"golang.org/x/sys/windows"
@@ -24,7 +25,10 @@ func diskFreeNow(dir string) (int64, error) {
 // processes it started, which could otherwise go on writing.
 func stopWithChildren(cmd *exec.Cmd) {
 	cmd.Cancel = func() error {
-		_ = exec.Command("taskkill", "/T", "/F", "/PID", strconv.Itoa(cmd.Process.Pid)).Run()
+		// Windows' own taskkill, not whichever the search path has first.
+		if dir, err := windows.GetSystemDirectory(); err == nil {
+			_ = exec.Command(filepath.Join(dir, "taskkill.exe"), "/T", "/F", "/PID", strconv.Itoa(cmd.Process.Pid)).Run()
+		}
 		return cmd.Process.Kill() // in case taskkill couldn't
 	}
 }

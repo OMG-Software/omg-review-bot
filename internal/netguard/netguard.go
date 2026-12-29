@@ -89,10 +89,9 @@ func WithoutUser(raw string) string {
 	if at < 0 {
 		return raw
 	}
-	for _, scheme := range []string{"https://", "http://"} {
-		if strings.HasPrefix(raw, scheme) {
-			return scheme + raw[at+1:]
-		}
+	// Only a scheme that is one is kept: "name:pass://word@host" has none.
+	if scheme, _, ok := strings.Cut(raw[:at], "://"); ok && (scheme == "https" || scheme == "http") {
+		return scheme + "://" + raw[at+1:]
 	}
 	return raw[at+1:]
 }

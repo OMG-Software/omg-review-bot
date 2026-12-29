@@ -200,7 +200,7 @@ CREATE TABLE IF NOT EXISTS bot_verdicts (
   event      TEXT NOT NULL,
   withdrawn  INTEGER NOT NULL DEFAULT 0
 );
-` + recoverySchema
+`
 
 // addedColumns were added after the first release. Opening an older database
 // adds them with ALTER TABLE.
@@ -335,6 +335,9 @@ func Open(path string) (*Store, error) {
 
 func migrate(db *sql.DB) error {
 	if _, err := db.Exec(schema); err != nil {
+		return err
+	}
+	if _, err := db.Exec(recoverySchema); err != nil {
 		return err
 	}
 	for _, c := range addedColumns {
