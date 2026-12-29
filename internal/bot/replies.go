@@ -255,6 +255,7 @@ func (b *Bot) replyThreads(ctx context.Context, st settings.Settings, mc *jobCli
 			if outcome == resolveDone {
 				b.reopenThread(ctx, cl, pr, root, threadID)
 			}
+			b.failTry(ctx, try, err)
 			return err
 		}
 		if outcome == resolveDone {

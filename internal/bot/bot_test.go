@@ -83,6 +83,7 @@ type fakeGitHub struct {
 	unresolves    []string          // thread IDs opened again through GraphQL
 	failReplies   bool              // posting a thread reply fails with a 502
 	failUnresolve bool              // opening a thread again fails with a GraphQL error
+	onFailReply   func()            // runs as posting a thread reply fails
 }
 
 // projectDocs are the repository's guideline files in the fake.
@@ -209,6 +210,9 @@ func (f *fakeGitHub) handler(t *testing.T) http.Handler {
 			send(map[string]any{"id": rid})
 		case strings.HasPrefix(p, "/repos/acme/web/pulls/7/comments/") && strings.HasSuffix(p, "/replies"):
 			if f.failReplies {
+				if f.onFailReply != nil {
+					f.onFailReply()
+				}
 				w.WriteHeader(http.StatusBadGateway)
 				return
 			}

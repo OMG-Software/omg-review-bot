@@ -11,7 +11,9 @@
 {{if .Stopped}}
 <div class="card warn" id="stopped">
   <h3>New reviews are stopped</h3>
-  {{if .Working}}<p>{{len .Working}} {{if eq (len .Working) 1}}job is{{else}}jobs are{{end}} still running and will finish. Due reviews and replies wait meanwhile. Restart the bot once every review slot below is idle, then resume reviews. <a href="/">Refresh</a></p>
+  {{if .StopUnsaved}}<p><b>This couldn't be recorded, so reviews would start again at a restart.</b> Check the disk the bot's data is on, then try again before restarting.</p>
+  <form method="post" action="/reviews/stop"><button>Try again</button></form>
+  {{else if .Working}}<p>{{len .Working}} {{if eq (len .Working) 1}}job is{{else}}jobs are{{end}} still running and will finish. Due reviews and replies wait meanwhile. Restart the bot once every review slot below is idle, then resume reviews. <a href="/">Refresh</a></p>
   {{else}}<p><b>Nothing is running: it's safe to upgrade and restart the bot.</b> Due reviews and replies are waiting, and start when you resume, not at the restart.</p>{{end}}
   <form method="post" action="/reviews/resume"><button>Resume reviews</button></form>
 </div>

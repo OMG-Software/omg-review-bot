@@ -48,7 +48,8 @@ type Server struct {
 	// hosts are the further names the bot may be reached under (AllowHosts).
 	hosts map[string]bool
 	// webhookReads holds a place for each webhook body being read.
-	webhookReads chan struct{}
+	webhookReads  chan struct{}
+	webhookShares webhookShares
 	// active counts the requests being answered (see Close).
 	active    atomic.Int64
 	closeWait time.Duration // how long Close waits for them (tests shorten it)

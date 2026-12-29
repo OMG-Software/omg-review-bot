@@ -229,7 +229,8 @@ type client struct {
 // on this computer or a private network, and only its last entry, the one
 // that proxy added. Someone who can still make it up only gets out of their
 // own wait, not the limit on all requests together; and as the proxy is part
-// of the key, they can't make a direct visitor wait.
+// of the key, they can't make a direct visitor wait. Such an address without
+// the header may be a proxy that doesn't say who it passes on, so it's shared.
 func clientOf(r *http.Request) client {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
@@ -240,12 +241,13 @@ func clientOf(r *http.Request) client {
 		return client{key: "unknown", shared: true, name: "an unknown address"}
 	}
 	addr = addr.Unmap().WithZone("")
-	if addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() {
+	proxy := addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() // or it may be one
+	if proxy {
 		if via, ok := forwardedFor(r); ok {
 			return client{key: addr.String() + "|" + network(via), name: fmt.Sprintf("%s (through the proxy at %s)", via, addr)}
 		}
 	}
-	return client{key: network(addr), shared: addr.IsLoopback(), name: addr.String()}
+	return client{key: network(addr), shared: proxy, name: addr.String()}
 }
 
 func forwardedFor(r *http.Request) (netip.Addr, bool) {

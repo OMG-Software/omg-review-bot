@@ -1,0 +1,386 @@
+package bot
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/OMG-Software/omg-review-bot/internal/settings"
+	"github.com/OMG-Software/omg-review-bot/internal/store"
+)
+
+// restart is a start of the bot after its last run ended, with every wait over.
+func (e *reviewEnv) restart(t *testing.T) {
+	t.Helper()
+	e.b = newTestBot(t, e.st, e.b.dataDir)
+	e.b.recoverInterrupted()
+	e.nowDue(t)
+}
+
+func (e *reviewEnv) nowDue(t *testing.T) *store.PR {
+	t.Helper()
+	pr, err := e.st.GetPR("acme/web", 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pr.NotBefore = 0
+	if err := e.st.SavePR(pr); err != nil {
+		t.Fatal(err)
+	}
+	return pr
+}
+
+// A review whose request broke off once GitHub had it is looked for there, not
+// made and posted again.
+func TestReviewPostedThoughTheAnswerWasLost(t *testing.T) {
+	e := newReviewEnv(t, reviewOf(seriousNote), approvals)
+	e.github(func(gh *fakeGitHub) { gh.onReview = func() { panic(http.ErrAbortHandler) } })
+	e.run()
+	if r := lastReview(t, e.st); r.Status != store.ReviewUnconfirmed || len(e.gh.reviews) != 1 {
+		t.Fatalf("record = %s after %d reviews, want it unconfirmed", r.Status, len(e.gh.reviews))
+	}
+	if data, _, _ := e.st.HeldFindings(500, "acme/web", 7); !strings.Contains(data, "The lock is never released") {
+		t.Errorf("held = %q, want the note that was posted", data)
+	}
+	calls := e.lm.count()
+	e.nowDue(t)
+	e.again()
+	pr, _ := e.st.GetPR("acme/web", 7)
+	if len(e.gh.reviews) != 1 || e.lm.count() != calls || pr.Status != "reviewed" {
+		t.Fatalf("%d reviews, %d more model calls, PR %+v; want the posted review taken", len(e.gh.reviews), e.lm.count()-calls, pr)
+	}
+
+	// GitHub refusing it is a plain failure.
+	e = newReviewEnv(t, cleanReview, noApproval)
+	e.gh.failReview = true
+	e.run()
+	if r := lastReview(t, e.st); r.Status != "error" {
+		t.Errorf("a refused review is recorded as %s", r.Status)
+	}
+}
+
+// Even if the records of an earlier run couldn't be closed at start.
+func TestPostedReviewFoundThoughItsRecordIsStillOpen(t *testing.T) {
+	e := newReviewEnv(t, cleanReview, noApproval)
+	e.run()
+	r := lastReview(t, e.st)
+	r.Status, r.GHReviewID = store.ReviewPosting, 0
+	if err := e.st.UpdateReview(&r); err != nil {
+		t.Fatal(err)
+	}
+	pr, _ := e.st.GetPR("acme/web", 7)
+	pr.Status, pr.ReviewedSHA = "reviewing", ""
+	if err := e.st.SavePR(pr); err != nil {
+		t.Fatal(err)
+	}
+	work := e.failWrites(t, "UPDATE ON reviews", "")
+	e.restart(t)
+	work()
+	e.again()
+	if r := lastReview(t, e.st); len(e.gh.reviews) != 1 || r.Status != "posted" {
+		t.Errorf("%d reviews, the record is %s; want the one posted", len(e.gh.reviews), r.Status)
+	}
+}
+
+// An approval the bot gave between reviews isn't the review that's looked for.
+func TestApprovalIsNotTakenForAReview(t *testing.T) {
+	e := newReviewEnv(t, cleanReview, noApproval)
+	e.run()
+	r := lastReview(t, e.st)
+	r.Status, r.GHReviewID = store.ReviewUnconfirmed, 0
+	if err := e.st.UpdateReview(&r); err != nil {
+		t.Fatal(err)
+	}
+	e.github(func(gh *fakeGitHub) {
+		gh.reviewLog[0]["id"], gh.reviewLog[0]["body"] = int64(900), "Approved\n<!-- prbot:approval -->"
+	})
+	pr, _ := e.st.GetPR("acme/web", 7)
+	if covered, err := e.b.confirmPosted(e.ctx, e.cfg, pr); covered || err != nil {
+		t.Errorf("covered = %v, %v; want the review found missing", covered, err)
+	}
+	if r := lastReview(t, e.st); r.Status != "error" {
+		t.Errorf("record = %s", r.Status)
+	}
+}
+
+// A review against another base branch doesn't cover the PR after a crash.
+func TestRecoveryComparesTheBaseBranch(t *testing.T) {
+	for _, status := range []string{"posted", store.ReviewPosting} {
+		e := newReviewEnv(t, cleanReview, noApproval)
+		e.run()
+		r := lastReview(t, e.st)
+		r.Status = status
+		if status != "posted" {
+			r.GHReviewID = 0
+		}
+		if err := e.st.UpdateReview(&r); err != nil {
+			t.Fatal(err)
+		}
+		e.github(func(gh *fakeGitHub) { gh.base, gh.updatedAt = "release", "2026-01-01T00:10:00Z" })
+		pr, _ := e.st.GetPR("acme/web", 7)
+		pr.BaseRef, pr.ReviewedSHA, pr.Status = "release", "", "reviewing"
+		if err := e.st.SavePR(pr); err != nil {
+			t.Fatal(err)
+		}
+		e.restart(t)
+		e.again()
+		if pr, _ := e.st.GetPR("acme/web", 7); len(e.gh.reviews) != 2 || pr.Status != "reviewed" {
+			t.Errorf("%s: %d reviews, PR %+v; want one against the new base", status, len(e.gh.reviews), pr)
+		}
+		if rv, err := e.st.LatestPostedReview(500, "acme/web", 7); err != nil || rv.BaseRef != "release" {
+			t.Errorf("%s: latest review = %+v, %v", status, rv, err)
+		}
+	}
+}
+
+// A review asked for by hand of a commit reviewed before is still wanted after
+// a crash or a stop, until it's posted.
+func TestReviewAskedForByHandSurvivesAStop(t *testing.T) {
+	for _, how := range []string{"crash", "stop", "crash once posted"} {
+		t.Run(how, func(t *testing.T) {
+			e := newReviewEnv(t, cleanReview, noApproval)
+			e.run()
+			j := job{kind: jobReview, repo: "acme/web", number: 7, force: true, account: 500, org: 500}
+			if r, _ := e.b.startReview(e.ctx, j, nil); r == nil {
+				t.Fatal("the review didn't start")
+			}
+			want := 2
+			switch how {
+			case "stop":
+				e.b.Shutdown(0)
+			case "crash once posted":
+				if _, err := e.st.CreateReview(&store.Review{Repo: "acme/web", Number: 7, AccountID: 500, HeadSHA: "aaa111", Status: "posted", BaseRef: "main"}); err != nil {
+					t.Fatal(err)
+				}
+				want = 1
+			}
+			e.restart(t)
+			e.again()
+			if pr, _ := e.st.GetPR("acme/web", 7); len(e.gh.reviews) != want || pr.Status != "reviewed" || pr.ForceRetry {
+				t.Errorf("%d reviews, want %d; PR %+v", len(e.gh.reviews), want, pr)
+			}
+		})
+	}
+}
+
+// Stopping cleanly doesn't put back a review that has ended, though its result
+// isn't recorded yet.
+func TestShutdownKeepsAPostedReview(t *testing.T) {
+	for _, healed := range []bool{true, false} {
+		e := newReviewEnv(t, cleanReview, noApproval)
+		work := e.failWrites(t, "INSERT ON pulls", "WHEN NEW.status='reviewed'")
+		e.run()
+		if healed {
+			work()
+		}
+		e.b.Shutdown(0)
+		if pr, _ := e.st.GetPR("acme/web", 7); (pr.Status == "reviewed") != healed || pr.Status == "pending" {
+			t.Errorf("healed %v: PR is %s after stopping", healed, pr.Status)
+		}
+		if !healed {
+			work()
+		}
+		e.restart(t)
+		e.again()
+		if len(e.gh.reviews) != 1 {
+			t.Errorf("healed %v: %d reviews, want 1", healed, len(e.gh.reviews))
+		}
+	}
+}
+
+// A resolved finding whose comment wasn't read is still recorded as resolved,
+// so deleting the comment doesn't open it again.
+func TestResolutionRecordedWithoutTheComment(t *testing.T) {
+	e := newReviewEnv(t, reviewOf(seriousFinding), approvals)
+	e.run()
+	e.check(t)
+	e.github(func(gh *fakeGitHub) {
+		gh.resolved[firstFinding], gh.resolvers = true, map[int64]string{firstFinding: "maintainer"}
+		gh.hidden = map[int64]int{firstFinding: 100}
+	})
+	e.check(t)
+	e.wantEvents(t, "resolved", "REQUEST_CHANGES", "APPROVE")
+	e.github(func(gh *fakeGitHub) { gh.comments = nil })
+	e.check(t)
+	if len(e.gh.dismissed) != 0 {
+		t.Errorf("deleting the resolved comment withdrew %v", e.gh.dismissed)
+	}
+}
+
+// After a force push that can't be compared, a finding's file that isn't
+// listed may have another name, unless it's there or nothing was added.
+func TestFindingKeptWhenItsFileMayBeRenamed(t *testing.T) {
+	for name, c := range map[string]struct {
+		gone, added bool
+		kept        bool
+	}{
+		"renamed":               {gone: true, added: true, kept: true},
+		"there, not changed":    {added: true},
+		"gone, and no new file": {gone: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newReviewEnv(t, reviewOf(seriousFinding), approvals)
+			e.run()
+			status := "modified"
+			if c.added {
+				status = "added"
+			}
+			e.github(func(gh *fakeGitHub) {
+				gh.compareGone, gh.noMain = true, true
+				gh.missingFiles = map[string]bool{"main.go": c.gone}
+				gh.extraFiles = []any{map[string]any{"filename": "other.go", "status": status, "additions": 1, "patch": "@@ -0,0 +1 @@\n+package other"}}
+			})
+			e.push("ccc333", e.gh.patch, e.gh.content, reviewOf(), "2026-01-01T00:10:00Z")
+			e.run()
+			if kept := len(e.gh.resolves) == 0; kept != c.kept {
+				t.Errorf("resolved %v, want the finding kept: %v", e.gh.resolves, c.kept)
+			}
+		})
+	}
+}
+
+// A review asked for by hand doesn't drop a finding on a file it left out.
+func TestNoteOnAFileLeftOutIsKept(t *testing.T) {
+	e := newReviewEnv(t, reviewOf(strings.Replace(seriousNote, "main.go", "late.go", 1)), approvals)
+	e.gh.extraFiles = []any{map[string]any{"filename": "late.go", "status": "added", "additions": 1, "patch": "@@ -0,0 +1 @@\n+package late"}}
+	e.run()
+	e.wantEvents(t, "a note", "REQUEST_CHANGES")
+	e.cfg.Review.MaxFiles = 1
+	if err := settings.Save(e.st, e.cfg); err != nil {
+		t.Fatal(err)
+	}
+	e.model(func(lm *fakeLLM) { lm.review = reviewOf() })
+	if err := e.b.ReviewNow("acme/web", 7, 500); err != nil {
+		t.Fatal(err)
+	}
+	drain(e.ctx, e.b)
+	e.wantEvents(t, "its file left out", "REQUEST_CHANGES", "REQUEST_CHANGES")
+	if len(e.gh.dismissed) != 0 {
+		t.Errorf("lifted %v", e.gh.dismissed)
+	}
+}
+
+// A held finding whose line is an earlier commit's keeps the code it had there.
+func TestUncheckedHeldFindingKeepsItsCode(t *testing.T) {
+	e := newReviewEnv(t, reviewOf(divFinding), func(cfg *settings.Settings) {
+		cfg.Review.MaxComments = 1
+		noApproval(cfg)
+	})
+	seedHeld(t, e, "zzz000", finding{Path: "main.go", Line: 12, Severity: "P3", Title: "Closed twice", Body: "Once is enough.", Code: "f.Close()"})
+	e.lm.held = "not JSON" // the check fails
+	e.run()
+	data, _, _ := e.st.HeldFindings(500, "acme/web", 7)
+	var held []finding
+	_ = json.Unmarshal([]byte(data), &held)
+	if len(held) != 1 || held[0].Code != "f.Close()" {
+		t.Errorf("held = %s, want the code it was found on", data)
+	}
+}
+
+// A job of an organization with none running gets the next free slot also when
+// others' backlog has been taken off the queue before it came.
+func TestNewOrgGoesAheadOfAHeldBacklog(t *testing.T) {
+	e := newWorkerEnv(t)
+	e.setSlots(4, 50)
+	of := func(org int64, n int) job {
+		return job{kind: jobReview, repo: fmt.Sprintf("org%d/web", org), number: n, org: org}
+	}
+	var running []job
+	for n := range 2 {
+		e.enqueue(of(1, n), of(2, n))
+		running = append(running, e.next(), e.next())
+	}
+	for n := range 5 {
+		e.enqueue(of(1, 10+n), of(2, 10+n))
+	}
+	e.finish(running[0])
+	held := e.next() // and the rest of the backlog is held now
+	third := of(3, 1)
+	e.enqueue(third)
+	e.finish(held)
+	if j := e.next(); j.key() != third.key() {
+		t.Errorf("%s took the free slot, want %s", j.key(), third.key())
+	}
+}
+
+// Mentions checked at the same time don't go past the limit together.
+func TestMentionLimitHoldsForConcurrentMentions(t *testing.T) {
+	e := newMentionEnv(t)
+	max := outsiderMentions.org
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	started := 0
+	for n := range max * 4 {
+		wg.Go(func() {
+			author := fmt.Sprintf("reader%d", n)
+			w := &writers{repo: "acme/web", known: map[string]bool{author: false}}
+			ok, _, err := e.b.startMention(context.Background(), e.cfg, w,
+				&store.ReplyTry{CommentID: int64(100 + n), Kind: "mention", AccountID: 500, Repo: "acme/web", Number: 100 + n, Author: author})
+			if err != nil {
+				t.Error(err)
+			}
+			if ok {
+				mu.Lock()
+				started++
+				mu.Unlock()
+			}
+		})
+	}
+	wg.Wait()
+	if started != max {
+		t.Errorf("%d mentions asked of the model, want the limit of %d", started, max)
+	}
+}
+
+// A thread reply that the bot's stopping cut short isn't counted as a try.
+func TestThreadReplyCutShortIsNotCounted(t *testing.T) {
+	e := newReviewEnv(t, reviewOf(divFinding), noApproval)
+	e.run()
+	e.github(func(gh *fakeGitHub) {
+		gh.failReplies = true
+		gh.comments = append(gh.comments, map[string]any{"id": int64(901), "in_reply_to_id": firstFinding,
+			"user": map[string]any{"login": "alice", "type": "User"}, "body": "Why?",
+			"path": "main.go", "line": 11, "created_at": time.Now().Add(time.Minute).Format(time.RFC3339)})
+	})
+	e.check(t)
+	if n, _, err := e.st.ReplyTries(901, "thread"); n != 1 || err != nil {
+		t.Fatalf("%d tries counted for a failure (%v), want 1", n, err)
+	}
+	shortReplyRetries(t)
+	ctx, cancel := context.WithCancel(e.ctx)
+	e.github(func(gh *fakeGitHub) { gh.onFailReply = cancel })
+	if err := e.b.CheckReplies("acme/web", 7, 500); err != nil {
+		t.Fatal(err)
+	}
+	drain(ctx, e.b)
+	if n, _, err := e.st.ReplyTries(901, "thread"); n != 1 || err != nil {
+		t.Errorf("%d tries counted after one was cut short (%v), want 1", n, err)
+	}
+}
+
+// An installation that can't be listed is tried again soon, less often while
+// it goes on failing.
+func TestFailedListingIsRetriedSoon(t *testing.T) {
+	e := newSyncEnv(t, map[int][]string{1: {"org1/web"}, 2: {"org2/web"}})
+	e.b.syncGap = 20 * time.Millisecond
+	e.poll()
+	e.gh.refused[1] = http.StatusBadGateway
+	e.gh.repos[1] = append(e.gh.repos[1], "org1/new")
+	e.poll()
+	select {
+	case <-e.b.wake:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no sync asked for after a listing failed")
+	}
+	delete(e.gh.refused, 1)
+	e.b.pollOnce(context.Background())
+	if !slices.Contains(e.names(), "org1/new") {
+		t.Errorf("repositories = %v, want org1's listed again", e.names())
+	}
+}

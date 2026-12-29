@@ -140,6 +140,10 @@ func (b *Bot) startMention(ctx context.Context, st settings.Settings, w *writers
 	if t.Writer, err = w.has(ctx, t.Author); err != nil {
 		return false, "", err
 	}
+	// Checked and counted in one step: other pull requests' mentions, answered
+	// at the same time, count against the same limits.
+	b.mentionMu.Lock()
+	defer b.mentionMu.Unlock()
 	over, which, err := b.overMentionLimit(st, *t)
 	if err != nil {
 		return false, "", err

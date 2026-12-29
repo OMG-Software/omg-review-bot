@@ -246,7 +246,15 @@ func (b *Bot) startReview(ctx context.Context, j job, qn *queuedNotice) (r *star
 	pr.LastError = ""
 	pr.HeldAt = 0 // any place the daily limit kept for it is taken now
 	countAttempt(pr)
-	if err := b.store.SavePR(pr); err != nil {
+	// Recorded, so a review asked for by hand is still one if the bot stops.
+	pr.ForceRetry = force
+	if force {
+		pr.ReviewAfter, err = b.store.LastReviewID(pr.AccountID, pr.Repo, pr.Number)
+	}
+	if err == nil {
+		err = b.store.SavePR(pr)
+	}
+	if err != nil {
 		// Unrecorded, it would be reviewed again and again, each time at the
 		// model's cost. The stored PR is as it was, so it's still due.
 		b.storeFailed("review start", err)
@@ -301,7 +309,7 @@ func (b *Bot) settleReview(ctx context.Context, j job, r *startedReview, fetched
 		// The bot is stopping. Not a failure: the review starts again when the
 		// bot does, unless Shutdown has put it back already.
 		if cur.Status == "reviewing" {
-			b.putBack(cur, force)
+			b.putBack(cur)
 			b.saveOutcome(cur)
 		}
 		return
@@ -851,6 +859,7 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 		noticeID, qn.claimed = qn.id, true // from here on, the deferred edit below keeps it current
 	}
 	var raw strings.Builder
+	unheard := false // posting it broke off, so GitHub may have it or not
 	defer func() {
 		// The job's context says whether a push stopped it. ctx, the model
 		// work's, may have reached its own deadline (see leaveReserve) before
@@ -907,6 +916,9 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 		switch {
 		case part != nil:
 			// rec is the posted review, its error and files set above.
+		case unheard:
+			// The next review of the PR looks for it on GitHub first.
+			rec.Status, rec.Error = store.ReviewUnconfirmed, "It isn't known yet whether GitHub took this review: "+err.Error()
 		case errors.Is(err, errSkip):
 			rec.Status = "skipped"
 		case errors.Is(err, errSuperseded):
@@ -1217,8 +1229,10 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 	if partial != nil {
 		partial.followUp = followUpLine(force, round, st.Review.MaxRounds)
 	}
-	if partial != nil {
-		carried = append(carried, leftToReview...) // it may not have got to them
+	for _, f := range leftToReview {
+		if partial != nil || p.unseen(files, f.Path) { // it may not have got to it, or it didn't look there
+			carried = append(carried, f)
+		}
 	}
 	still, all := stillOpen(p, carried, collateFindings(p, lists))
 	inline, notes, held, dropped := prepareFindings(st, p, all, mine, limit)
@@ -1327,9 +1341,7 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 			keep = append(keep, f)
 		}
 	}
-	for i := range keep {
-		keep[i].Code = codeAt(p, keep[i])
-	}
+	noteCode(p, head, keep)
 	if err := b.saveHeld(pr, head, keep); err != nil {
 		return nil, fmt.Errorf("keep %d finding(s) for the next review: %w", len(held), err)
 	}
@@ -1347,6 +1359,10 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 		b.logf("warn", pr.Repo, pr.Number, "GitHub refused %s (%v); posting the review as a comment", what, err)
 		event = "COMMENT"
 		rv, drafts, err = post(ri, event)
+	}
+	if unheard = mayBePosted(err); unheard {
+		// What it posts stays saved, as if the bot had stopped here.
+		return nil, fmt.Errorf("post review: %w", err)
 	}
 	if err != nil {
 		if rerr := b.store.SetHeldFindings(pr.AccountID, pr.Repo, pr.Number, prevHead, prevHeld); rerr != nil {
@@ -1368,9 +1384,7 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 			keep = append(keep, f)
 		}
 	}
-	for i := range keep {
-		keep[i].Code = codeAt(p, keep[i])
-	}
+	noteCode(p, head, keep)
 	if err := b.saveHeld(pr, head, keep); err != nil {
 		b.logf("warn", pr.Repo, pr.Number, "could not drop the held findings this review posted, so the next review checks them again: %v", err)
 	}
@@ -1473,6 +1487,31 @@ func stillOpen(p plan, carried, found []finding) (still, all []finding) {
 		}
 	}
 	return still, all
+}
+
+// unseen reports whether the review leaves out the file at path (its name now
+// or before), though nobody chose that, or can't tell as the list is cut short.
+func (p plan) unseen(files []github.PRFile, path string) bool {
+	listed := false
+	for _, f := range files {
+		if f.Filename == path || path != "" && f.PreviousFilename == path {
+			listed = true
+			if slices.Contains(p.left, store.SkippedFile{Path: f.Filename, Holds: true}) {
+				return true
+			}
+		}
+	}
+	return !listed && github.FilesCut(files)
+}
+
+// noteCode notes the code each finding is on. The line of one last seen on an
+// earlier commit needn't be the same line of head, so it keeps what it has.
+func noteCode(p plan, head string, fs []finding) {
+	for i := range fs {
+		if fs[i].Seen == "" || fs[i].Seen == head {
+			fs[i].Code = codeAt(p, fs[i])
+		}
+	}
 }
 
 // codeAt is the line of the diff that f is on, or what f has already.

@@ -39,8 +39,8 @@ CREATE INDEX IF NOT EXISTS idx_reply_tries_account ON reply_tries(account_id, ki
 `
 
 // A review is ReviewPosting while its request to GitHub is under way, and
-// ReviewUnconfirmed when the bot stopped before it heard back: GitHub may have
-// the review or not.
+// ReviewUnconfirmed when the bot didn't hear back, as it stopped or the request
+// broke off: GitHub may have the review or not.
 const (
 	ReviewPosting     = "posting"
 	ReviewUnconfirmed = "unconfirmed"
@@ -64,14 +64,22 @@ func (s *Store) EndInterruptedReviews() error {
 }
 
 // UnconfirmedReview returns the PR's latest review that may or may not have
-// reached GitHub, or nil.
+// reached GitHub, or nil. It's asked while no review of the PR is being posted,
+// so one still recorded as that is one whose end couldn't be recorded.
 func (s *Store) UnconfirmedReview(accountID int64, repo string, number int) (*Review, error) {
-	r, err := scanReview(s.db.QueryRow(`SELECT * FROM reviews_v WHERE account_id=? AND repo=? AND number=? AND status='unconfirmed' ORDER BY id DESC LIMIT 1`,
+	r, err := scanReview(s.db.QueryRow(`SELECT * FROM reviews_v WHERE account_id=? AND repo=? AND number=? AND status IN ('unconfirmed','posting') ORDER BY id DESC LIMIT 1`,
 		accountID, repo, number))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	return r, err
+}
+
+// LastReviewID returns the ID of the PR's latest review record, posted or not
+// (0 if it has none).
+func (s *Store) LastReviewID(accountID int64, repo string, number int) (id int64, err error) {
+	err = s.db.QueryRow(`SELECT COALESCE(MAX(id), 0) FROM reviews WHERE account_id=? AND repo=? AND number=?`, accountID, repo, number).Scan(&id)
+	return id, err
 }
 
 // HasGitHubReview reports whether a review with GitHub's ID ghID is recorded.

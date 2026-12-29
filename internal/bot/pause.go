@@ -45,11 +45,15 @@ const pauseTimeFormat = "2006-01-02 15:04:05 UTC"
 
 // accountKey names a provider account without holding its credential: the
 // provider, the server's address and a digest of the key (or, for a ChatGPT
-// plan, of the sign-in). Models that share all three share a limit.
+// plan, of the sign-in), with the user and password if the address has them.
+// Models that share all three share a limit.
 func accountKey(cfg settings.LLM) string {
 	cred := cfg.APIKey
 	if cfg.Provider == settings.ProviderChatGPT {
 		cred = "signin:" + cfg.Account
+	}
+	if u, err := url.Parse(strings.TrimSpace(cfg.BaseURL)); err == nil && u.User != nil {
+		cred += "\x00" + u.User.String()
 	}
 	sum := sha256.Sum256([]byte(cred))
 	return strings.ToLower(cfg.Provider) + "|" + normBaseURL(cfg.BaseURL) + "|" + hex.EncodeToString(sum[:8])

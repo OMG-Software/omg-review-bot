@@ -229,6 +229,8 @@ var addedColumns = []struct{ table, column, alter string }{
 	// held_at: when the daily review limit held the PR, so held PRs are let
 	// through in the order they were held (updated_at moves on every save).
 	{"pulls", "held_at", `ALTER TABLE pulls ADD COLUMN held_at INTEGER NOT NULL DEFAULT 0`},
+	// review_after: see PR.ReviewAfter.
+	{"pulls", "review_after", `ALTER TABLE pulls ADD COLUMN review_after INTEGER NOT NULL DEFAULT 0`},
 	// models: the organization's own model configurations (bring your own
 	// key), sealed; '' = it uses the instance's.
 	{"orgs", "models", `ALTER TABLE orgs ADD COLUMN models TEXT NOT NULL DEFAULT ''`},
@@ -282,7 +284,7 @@ CREATE VIEW repos_v AS SELECT id, installation_id, account_id, full_name, enable
 DROP VIEW IF EXISTS pulls_v;
 CREATE VIEW pulls_v AS SELECT repo, number, installation_id, title, author, url, base_ref, head_ref, draft, open, labels,
   head_sha, reviewed_sha, attempt_sha, attempts, gh_updated_at, comments_seen, status, last_error, skip,
-  not_before, tracked_at, updated_at, account_id, force_retry, held_at FROM pulls;
+  not_before, tracked_at, updated_at, account_id, force_retry, held_at, review_after FROM pulls;
 DROP VIEW IF EXISTS reviews_v;
 CREATE VIEW reviews_v AS SELECT id, repo, number, head_sha, gh_review_id, url, summary, comments, notes, model, skill,
   status, error, raw, batches, prompt_tokens, completion_tokens, started_at, finished_at,
@@ -579,14 +581,8 @@ func (s *Store) ParkRenamedRepos(current map[int64]RepoTarget) (err error) {
 		if _, err = tx.Exec(`UPDATE repos SET full_name=? WHERE id=?`, to, r.id); err != nil {
 			return err
 		}
-		for _, q := range []string{
-			`UPDATE pulls SET repo=? WHERE repo=? AND (account_id=? OR account_id=0)`,
-			`UPDATE reviews SET repo=? WHERE repo=? AND (account_id=? OR account_id=0)`,
-			`UPDATE activity SET repo=? WHERE repo=? AND (account_id=? OR account_id=0)`,
-		} {
-			if _, err = tx.Exec(q, to, r.name, r.account); err != nil {
-				return err
-			}
+		if err = moveRecords(tx, r.name, to, r.account, true); err != nil {
+			return err
 		}
 	}
 	return tx.Commit()
@@ -626,28 +622,17 @@ ON CONFLICT(id) DO UPDATE SET installation_id=excluded.installation_id, account_
 			// A name belongs to one repository at a time, so PRs still stored
 			// under the new one are left over from an earlier repository that
 			// had it. They give way, so each PR moves together with its reviews.
-			// That repository's reviews and activity stay as history, under a
-			// name of their own, so they aren't taken for the renamed
-			// repository's PRs, which reuse the numbers.
+			// That repository's other records stay as history, under a name
+			// of their own, so they aren't taken for the renamed repository's
+			// PRs, which reuse the numbers.
 			if _, err = tx.Exec(`DELETE FROM pulls WHERE repo=?`, fullName); err != nil {
 				return err
 			}
-			for _, q := range []string{
-				`UPDATE reviews SET repo=? WHERE repo=? AND (account_id=? OR account_id=0)`,
-				`UPDATE activity SET repo=? WHERE repo=? AND (account_id=? OR account_id=0)`,
-			} {
-				if _, err = tx.Exec(q, fullName+EarlierRepoSuffix, fullName, accountID); err != nil {
-					return err
-				}
+			if err = moveRecords(tx, fullName, fullName+EarlierRepoSuffix, accountID, false); err != nil {
+				return err
 			}
-			for _, q := range []string{
-				`UPDATE pulls SET repo=? WHERE repo=? AND (account_id=? OR account_id=0)`,
-				`UPDATE reviews SET repo=? WHERE repo=? AND (account_id=? OR account_id=0)`,
-				`UPDATE activity SET repo=? WHERE repo=? AND (account_id=? OR account_id=0)`,
-			} {
-				if _, err = tx.Exec(q, fullName, oldName, oldAccount); err != nil {
-					return err
-				}
+			if err = moveRecords(tx, oldName, fullName, oldAccount, true); err != nil {
+				return err
 			}
 		}
 		// Whatever is left under the old name (all of it after a move to
@@ -657,6 +642,31 @@ ON CONFLICT(id) DO UPDATE SET installation_id=excluded.installation_id, account_
 		}
 	}
 	return tx.Commit()
+}
+
+// moveRecords gives what an account's repository from has stored to the name
+// to: its PRs (if pulls is set), their reviews, the findings and verdicts of
+// those, the answers tried on them, and the activity.
+func moveRecords(tx *sql.Tx, from, to string, accountID int64, pulls bool) error {
+	qs := []string{
+		`UPDATE reviews SET repo=? WHERE repo=? AND (account_id=? OR account_id=0)`,
+		`UPDATE activity SET repo=? WHERE repo=? AND (account_id=? OR account_id=0)`,
+		`UPDATE posted_findings SET repo=? WHERE repo=? AND (account_id=? OR account_id=0)`,
+		`UPDATE bot_verdicts SET repo=? WHERE repo=? AND (account_id=? OR account_id=0)`,
+		`UPDATE reply_tries SET repo=? WHERE repo=? AND (account_id=? OR account_id=0)`,
+		// One row per PR: of two repositories that had the name before, the
+		// later one's is kept.
+		`UPDATE OR REPLACE held_findings SET repo=? WHERE repo=? AND (account_id=? OR account_id=0)`,
+	}
+	if pulls {
+		qs = append(qs, `UPDATE pulls SET repo=? WHERE repo=? AND (account_id=? OR account_id=0)`)
+	}
+	for _, q := range qs {
+		if _, err := tx.Exec(q, to, from, accountID); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // closePRs marks a repository's open PRs closed, so none stays due.
@@ -790,7 +800,12 @@ type PR struct {
 	TrackedAt      int64
 	UpdatedAt      int64
 	AccountID      int64
-	ForceRetry     bool // retry a failed manual review with its original authorization
+	// ForceRetry: the review due or under way was asked for by hand, so it
+	// runs, and is tried again, whatever the automatic reviews' rules say.
+	ForceRetry bool
+	// ReviewAfter is the PR's latest review record when the last review asked
+	// for by hand started: only a later one can be that review.
+	ReviewAfter int64
 	// HeldAt is when the daily review limit last held the PR (0 if it
 	// isn't held). Unlike UpdatedAt, later saves (pushes) don't move it.
 	HeldAt int64
@@ -813,7 +828,7 @@ func scanPR(sc scanner) (*PR, error) {
 	var labels string
 	err := sc.Scan(&p.Repo, &p.Number, &p.InstallationID, &p.Title, &p.Author, &p.URL, &p.BaseRef, &p.HeadRef,
 		&draft, &open, &labels, &p.HeadSHA, &p.ReviewedSHA, &p.AttemptSHA, &p.Attempts, &p.GHUpdatedAt,
-		&p.CommentsSeen, &p.Status, &p.LastError, &skip, &p.NotBefore, &p.TrackedAt, &p.UpdatedAt, &p.AccountID, &forceRetry, &p.HeldAt)
+		&p.CommentsSeen, &p.Status, &p.LastError, &skip, &p.NotBefore, &p.TrackedAt, &p.UpdatedAt, &p.AccountID, &forceRetry, &p.HeldAt, &p.ReviewAfter)
 	if err != nil {
 		return nil, err
 	}
@@ -855,11 +870,11 @@ func (s *Store) SavePR(p *PR) error {
 	p.UpdatedAt = time.Now().Unix()
 	_, err := s.db.Exec(`INSERT OR REPLACE INTO pulls(repo, number, installation_id, title, author, url, base_ref, head_ref, draft, open, labels,
   head_sha, reviewed_sha, attempt_sha, attempts, gh_updated_at, comments_seen, status, last_error, skip,
-  not_before, tracked_at, updated_at, account_id, force_retry, held_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+  not_before, tracked_at, updated_at, account_id, force_retry, held_at, review_after) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		p.Repo, p.Number, p.InstallationID, p.Title, p.Author, p.URL, p.BaseRef, p.HeadRef,
 		b2i(p.Draft), b2i(p.Open), strings.Join(p.Labels, "\n"), p.HeadSHA, p.ReviewedSHA, p.AttemptSHA,
 		p.Attempts, p.GHUpdatedAt, p.CommentsSeen, p.Status, p.LastError, b2i(p.Skip), p.NotBefore,
-		p.TrackedAt, p.UpdatedAt, p.AccountID, b2i(p.ForceRetry), p.HeldAt)
+		p.TrackedAt, p.UpdatedAt, p.AccountID, b2i(p.ForceRetry), p.HeldAt, p.ReviewAfter)
 	return err
 }
 

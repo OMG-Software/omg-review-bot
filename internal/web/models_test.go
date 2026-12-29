@@ -385,7 +385,23 @@ func TestModelProbesAreBounded(t *testing.T) {
 			t.Errorf("%s while others run = %d, want 429", action, code)
 		}
 	}
-	if code, _ := s.post("/orgs/other/models/test", form); code == http.StatusTooManyRequests {
-		t.Error("another organization was refused too")
+	if _, err := s.st.AddMember(otherID, aliceID, store.RoleOwner); err != nil {
+		t.Fatal(err)
+	}
+	// It gets its place, and only then is the address looked at and refused.
+	req, _ := http.NewRequest(http.MethodPost, s.ts.URL+"/orgs/other/models/test", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Origin", s.ts.URL)
+	resp, err := s.cl.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var res struct {
+		OK      bool
+		Message string
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil || resp.StatusCode != http.StatusOK || res.OK || !strings.Contains(res.Message, "public https address") {
+		t.Errorf("another organization's test = %d, %+v (%v); want it tried, and the address refused", resp.StatusCode, res, err)
 	}
 }

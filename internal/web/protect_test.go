@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/pbkdf2"
 	"crypto/sha256"
 	"encoding/base64"
@@ -255,6 +256,12 @@ func TestPasswordGuessesLimited(t *testing.T) {
 	if code := try(adminPW, "127.0.0.1", nil); code != http.StatusSeeOther {
 		t.Errorf("the right password through a shared proxy = %d", code)
 	}
+	for range freeGuesses + 1 { // the same for a proxy on another machine or in a container
+		try("wrong", "172.17.0.1", nil)
+	}
+	if code := try(adminPW, "172.17.0.1", nil); code != http.StatusSeeOther {
+		t.Errorf("the right password through a shared proxy on a private address = %d", code)
+	}
 	if code := try(adminPW, "127.0.0.1", func(r *http.Request) { r.Header.Set("X-Forwarded-For", "192.0.2.1") }); code != http.StatusTooManyRequests {
 		t.Errorf("a visitor behind the proxy who guessed wrong = %d, want 429", code)
 	}
@@ -420,6 +427,39 @@ func TestWebhookBodiesLimited(t *testing.T) {
 	<-s.srv.webhookReads
 	if code := <-done; code != http.StatusOK {
 		t.Errorf("delivery once there's room = %d", code)
+	}
+	for len(s.srv.webhookReads) > 0 {
+		<-s.srv.webhookReads
+	}
+
+	// One address that never sends its bodies leaves places for the others.
+	ctx, cancel := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	for range 2 * webhookReadsAtOnce {
+		wg.Go(func() {
+			pr, pw := io.Pipe()
+			defer pw.Close()
+			stop := context.AfterFunc(ctx, func() { _ = pw.CloseWithError(io.ErrUnexpectedEOF) })
+			defer stop()
+			r := httptest.NewRequest(http.MethodPost, "/webhooks/github", pr).WithContext(ctx)
+			r.RemoteAddr = "203.0.113.9:4000"
+			s.srv.ServeHTTP(httptest.NewRecorder(), r)
+		})
+	}
+	for end := time.Now().Add(5 * time.Second); len(s.srv.webhookReads) < webhookReadsPerAddress && time.Now().Before(end); {
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if n := len(s.srv.webhookReads); n != webhookReadsPerAddress {
+		t.Errorf("one address holds %d places, want %d", n, webhookReadsPerAddress)
+	}
+	if code := send(0).Code; code != http.StatusOK {
+		t.Errorf("a delivery meanwhile = %d", code)
+	}
+	cancel()
+	wg.Wait()
+	if n := len(s.srv.webhookShares.m); n != 0 {
+		t.Errorf("%d addresses remembered with nothing being read", n)
 	}
 }
 

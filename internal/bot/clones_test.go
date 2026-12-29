@@ -564,6 +564,33 @@ func TestLeftoversAreRetriedWithClonesOff(t *testing.T) {
 	}
 }
 
+// What an earlier run left counts in the room the clones take until it's gone.
+func TestLeftoversTakeUpRoom(t *testing.T) {
+	src := newSrcRepo(t, nil, time.Time{})
+	m := testClones(t, src, nil)
+	left := filepath.Join(m.root, "acme_web-7-123")
+	if err := os.MkdirAll(left, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(left, "pack"), make([]byte, 100<<10), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := maxClonesBytes
+	maxClonesBytes = 96 << 10
+	t.Cleanup(func() { maxClonesBytes = old })
+	m.rescan = true
+	m.findLeftovers() // as when it couldn't be removed at start
+	if _, _, err := m.acquire(context.Background(), nil, "acme/web", 8, src.head, src.base); !errors.Is(err, errClonesFull) {
+		t.Fatalf("a clone beside what was left: %v, want no room", err)
+	}
+	m.sweep()
+	if _, release, err := m.acquire(context.Background(), nil, "acme/web", 8, src.head, src.base); err != nil {
+		t.Errorf("once it's gone: %v", err)
+	} else {
+		release()
+	}
+}
+
 // A scan for leftovers running while reviews make their clones never takes a
 // new clone for one: none is queued for removal or removed under a review.
 func TestLeftoverScanSparesClonesBeingMade(t *testing.T) {

@@ -414,6 +414,20 @@ func TestRepoRenameAndRemoval(t *testing.T) {
 		t.Fatal(err)
 	}
 	st.Log("info", "acme/web", 7, "reviewed")
+	// What the bot keeps of the findings and approvals of each, and of one
+	// before them that had the new name too.
+	keep := func(repo, what string, verdict int64) {
+		t.Helper()
+		if err := errors.Join(
+			st.AddPostedFindings(500, repo, 7, []PostedFinding{{CommentID: verdict, Path: what, Body: what}}),
+			st.AddVerdict(500, repo, 7, verdict, "APPROVE"),
+			st.SetHeldFindings(500, repo, 7, "sha", what)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	keep("acme/web", "ours", 1)
+	keep("acme/site", "theirs", 2)
+	keep("acme/site"+EarlierRepoSuffix, "older", 3)
 	// Left over from an earlier repository that had the new name.
 	if err := st.SavePR(&PR{Repo: "acme/site", Number: 7, Open: true, Status: "pending", ReviewedSHA: "old", AccountID: 500}); err != nil {
 		t.Fatal(err)
@@ -443,6 +457,14 @@ func TestRepoRenameAndRemoval(t *testing.T) {
 	}
 	if acts, _ := st.RecentActivity(500, 10, "acme/site", 7); len(acts) != 1 {
 		t.Errorf("activity under the new name = %d entries, want 1", len(acts))
+	}
+	for repo, want := range map[string]string{"acme/web": "0 0 ", "acme/site": "1 1 ours", "acme/site" + EarlierRepoSuffix: "2 2 theirs"} {
+		fs, err1 := st.PostedFindings(500, repo, 7)
+		vs, err2 := st.Verdicts(500, repo, 7)
+		held, _, err3 := st.HeldFindings(500, repo, 7)
+		if got := fmt.Sprint(len(fs), " ", len(vs), " ", held); got != want || errors.Join(err1, err2, err3) != nil {
+			t.Errorf("findings, verdicts and held findings of %s = %q, want %q", repo, got, want)
+		}
 	}
 
 	if err := st.UpsertRepo(1, 20, 600, "beta/site", true); err != nil { // moved to another account
@@ -858,6 +880,8 @@ func TestRenameChainAndSwap(t *testing.T) {
 		id, err := st.CreateReview(&Review{Repo: p.Repo, Number: 1, AccountID: 500, Status: "posted", StartedAt: time.Now().Unix()})
 		must(err)
 		reviewOf[p.Title] = id
+		must(st.AddPostedFindings(500, p.Repo, 1, []PostedFinding{{Path: p.Title}}))
+		must(st.AddVerdict(500, p.Repo, 1, id, "APPROVE"))
 	}
 	check := func(when string, names map[string]string) {
 		t.Helper()
@@ -868,6 +892,12 @@ func TestRenameChainAndSwap(t *testing.T) {
 			rs, _, _ := st.QueryReviews(ReviewFilter{AccountID: 500, Repo: name, Limit: 10})
 			if len(rs) != 1 || rs[0].ID != reviewOf[title] {
 				t.Errorf("%s: reviews of %s = %+v, want %q's", when, name, rs, title)
+			}
+			if fs, _ := st.PostedFindings(500, name, 1); len(fs) != 1 || fs[0].Path != title {
+				t.Errorf("%s: findings of %s = %+v, want %q's", when, name, fs, title)
+			}
+			if vs, _ := st.Verdicts(500, name, 1); len(vs) != 1 || vs[reviewOf[title]].Event == "" {
+				t.Errorf("%s: verdicts of %s = %+v, want %q's", when, name, vs, title)
 			}
 		}
 	}

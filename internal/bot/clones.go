@@ -210,20 +210,38 @@ func versionAtLeast(out string, min [2]int) bool {
 // make. If root can't be listed, it's looked at again at the next sweep.
 func (m *cloneManager) findLeftovers() {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if !m.rescan {
+		m.mu.Unlock()
 		return
 	}
 	entries, err := os.ReadDir(m.root)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		m.mu.Unlock()
 		return
 	}
+	var left []string
 	for _, e := range entries {
 		if dir := filepath.Join(m.root, e.Name()); !m.mine[dir] {
 			m.undeleted[dir] = true
+			left = append(left, dir)
 		}
 	}
 	m.rescan = false
+	m.mu.Unlock()
+	for _, dir := range left {
+		m.measureUndeleted(dir)
+	}
+}
+
+// measureUndeleted counts what is left of dir, whose removal failed, in what
+// the clones take (see usedBytes), until it's gone.
+func (m *cloneManager) measureUndeleted(dir string) {
+	size := dirBytes(dir)
+	m.mu.Lock()
+	if m.undeleted[dir] {
+		m.sizes[dir] = size
+	}
+	m.mu.Unlock()
 }
 
 // gone records that dir was removed.
@@ -603,6 +621,8 @@ func (m *cloneManager) sweep() {
 	for _, dir := range retry {
 		if removeTree(dir) == nil {
 			m.gone(dir)
+		} else {
+			m.measureUndeleted(dir)
 		}
 	}
 	for _, g := range rm {

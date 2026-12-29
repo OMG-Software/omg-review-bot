@@ -112,6 +112,16 @@ func (b *Bot) loadThreads(ctx context.Context, cl *github.Client, pr *store.PR, 
 			byComment[posted[i].CommentID] = &posted[i]
 		}
 	}
+	// Whether or not its comment was read: once the comment is deleted, there's
+	// no thread left to say that it was resolved.
+	for id, rec := range byComment {
+		if g, ok := byRoot[id]; ok && rec.Resolved != g.IsResolved {
+			rec.Resolved = g.IsResolved
+			if err := b.store.UpdatePostedFinding(*rec); err != nil {
+				return nil, fmt.Errorf("record the state of a finding: %w", err)
+			}
+		}
+	}
 	roots := botRoots(t.comments, login)
 	seen := make(map[int64]bool, len(roots))
 	for i := range roots {
@@ -126,12 +136,6 @@ func (b *Bot) loadThreads(ctx context.Context, cl *github.Client, pr *store.PR, 
 			th.nodeID, th.resolved = g.ID, g.IsResolved
 			person := g.ResolvedBy != "" && !sameAccount(g.ResolvedBy, login)
 			th.byPerson = g.IsResolved && (person || rec != nil && rec.Settled)
-			if rec != nil && rec.Resolved != g.IsResolved {
-				rec.Resolved = g.IsResolved
-				if err := b.store.UpdatePostedFinding(*rec); err != nil {
-					return nil, fmt.Errorf("record the state of a finding: %w", err)
-				}
-			}
 		}
 		t.threads = append(t.threads, th)
 	}

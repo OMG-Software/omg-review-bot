@@ -49,6 +49,7 @@ type Status struct {
 	// Stopped: an administrator stopped new work (StopReviews); the jobs in
 	// Working still run to the end.
 	Stopped       bool
+	StopUnsaved   bool // that couldn't be recorded, so a restart would undo it
 	RateRemaining int64
 	LastWebhook   time.Time
 	// WebhooksActive: deliveries arrived recently, so polling has slowed to a safety net.
@@ -145,7 +146,11 @@ type Bot struct {
 	// be read is tried again (tests shorten it).
 	policyRetry time.Duration
 	syncTried   time.Time // the last repository sync started, successful or not
-	syncPending bool      // a repository sync is scheduled for when the minute since the last one ends
+	// syncFails counts the syncs in a row that couldn't list some
+	// installation's repositories, and syncRetry asks for the next one.
+	syncFails   int
+	syncRetry   *time.Timer
+	syncPending bool // a repository sync is scheduled for when the minute since the last one ends
 	lastSweep   time.Time
 	// dailyNotices holds the held PRs whose daily-limit comment couldn't be
 	// posted, with when to try again; dailyNoticeWait is the wait between
@@ -197,7 +202,9 @@ type Bot struct {
 	// saved, so work stays stopped over a restart until it's resumed.
 	stopMu  sync.Mutex
 	stopped bool
-	resumed chan struct{}
+	// stopUnsaved: the store doesn't have it that work is stopped.
+	stopUnsaved bool
+	resumed     chan struct{}
 
 	// pauses holds the model accounts paused for their usage limit.
 	pauses *pauseSet
@@ -266,6 +273,9 @@ type Bot struct {
 	// answered holds the mentions (by comment ID) whose answer is posted but
 	// not recorded, with the answer's ID (see markAnswered).
 	answered map[int64]int64
+	// mentionMu makes checking a mention against the limits and counting it
+	// one step (see startMention).
+	mentionMu sync.Mutex
 
 	// suspended holds the installations GitHub says are suspended, and
 	// instTrouble what was last logged about each that can't be read (see
@@ -497,7 +507,7 @@ func (b *Bot) Status() Status {
 			s.QueueReplies++
 		}
 	}
-	s.Stopped = b.Stopped()
+	s.Stopped, s.StopUnsaved = b.stopState()
 	if b.app != nil {
 		s.RateRemaining = b.app.RateRemaining()
 	}
@@ -738,39 +748,54 @@ func (b *Bot) loadStopped() {
 // StopReviews lets the jobs under way finish but starts no more, so the bot
 // can be upgraded or restarted without cutting a review short. Due reviews
 // aren't queued meanwhile; they stay pending, and are queued once work
-// resumes (ResumeReviews). A restart doesn't resume it.
-func (b *Bot) StopReviews() {
+// resumes (ResumeReviews). A restart doesn't resume it, unless there's an
+// error: then work is stopped, but that couldn't be recorded. Calling it again
+// tries to.
+func (b *Bot) StopReviews() error {
 	b.stopMu.Lock()
 	defer b.stopMu.Unlock()
 	if !b.stopped {
-		b.stopped, b.resumed = true, make(chan struct{})
+		b.stopped, b.stopUnsaved, b.resumed = true, true, make(chan struct{})
 		b.log.Info("new reviews stopped; the ones under way will finish")
+	}
+	if b.stopUnsaved {
 		if err := b.store.Set(stoppedKey, "1"); err != nil {
 			b.log.Warn("couldn't record that reviews are stopped; a restart would start them again", "err", err)
+			return fmt.Errorf("new reviews are stopped, but that couldn't be recorded, so a restart would start them again: %w", err)
 		}
+		b.stopUnsaved = false
 	}
+	return nil
 }
 
-// ResumeReviews undoes StopReviews.
-func (b *Bot) ResumeReviews() {
+// ResumeReviews undoes StopReviews. After an error, work goes on, but a
+// restart would stop it again.
+func (b *Bot) ResumeReviews() error {
+	defer b.kickDue()
 	b.stopMu.Lock()
+	defer b.stopMu.Unlock()
 	if b.stopped {
-		b.stopped = false
+		b.stopped, b.stopUnsaved = false, false
 		close(b.resumed)
 		b.log.Info("reviews resumed")
 		if err := b.store.Delete(stoppedKey); err != nil {
 			b.log.Warn("couldn't record that reviews are resumed; a restart would stop them again", "err", err)
+			return fmt.Errorf("reviews are resumed, but that couldn't be recorded, so a restart would stop them again: %w", err)
 		}
 	}
-	b.stopMu.Unlock()
-	b.kickDue()
+	return nil
 }
 
 // Stopped reports whether new work is stopped.
 func (b *Bot) Stopped() bool {
+	stopped, _ := b.stopState()
+	return stopped
+}
+
+func (b *Bot) stopState() (stopped, unsaved bool) {
 	b.stopMu.Lock()
 	defer b.stopMu.Unlock()
-	return b.stopped
+	return b.stopped, b.stopUnsaved
 }
 
 // waitResumed waits while new work is stopped. It's false if ctx ended first.
@@ -919,6 +944,13 @@ func (b *Bot) stampOrg(j *job) {
 func (b *Bot) holdAndTake(jobs []job) (job, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.hold(jobs)
+	return b.takeHeld()
+}
+
+// hold puts jobs, taken off the queue, with those held for their PR or their
+// organization. The caller holds takeMu and mu.
+func (b *Bot) hold(jobs []job) {
 	for _, j := range jobs {
 		if waiting, busy := b.active[prKey(j)]; busy {
 			b.active[prKey(j)] = append(waiting, j)
@@ -926,7 +958,6 @@ func (b *Bot) holdAndTake(jobs []job) (job, bool) {
 			b.orgHeld[j.org] = append(b.orgHeld[j.org], j)
 		}
 	}
-	return b.takeHeld()
 }
 
 // prKey names the PR a job is for, whatever its kind.
@@ -1024,8 +1055,17 @@ func (b *Bot) claimPR(j job, limit int) bool {
 // They count in the share of j.org, the account the PR was claimed for, even
 // if the PR has since moved to another account (a transferred repository).
 func (b *Bot) nextForPR(j job) (job, bool) {
+	// Jobs still on the queue have their turn too, or one of an organization
+	// with none running would wait there behind those held already. If another
+	// worker is taking a job, or waits for one, it sees to them.
+	var queued []job
+	if b.takeMu.TryLock() {
+		defer b.takeMu.Unlock() // once they're held, so they're taken in order
+		queued = b.queuedJobs()
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.hold(queued)
 	b.holdWaiting(j)
 	b.orgDone(j.org)
 	next, ok := b.takeHeld()

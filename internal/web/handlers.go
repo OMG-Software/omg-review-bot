@@ -491,12 +491,18 @@ func (s *Server) reposSync(w http.ResponseWriter, r *http.Request) {
 // reviewsStop lets the reviews under way finish but starts no more, so the
 // bot can be upgraded or restarted safely.
 func (s *Server) reviewsStop(w http.ResponseWriter, r *http.Request) {
-	s.bot.StopReviews()
+	if err := s.bot.StopReviews(); err != nil {
+		s.redirectErr(w, r, "/", err)
+		return
+	}
 	s.redirectMsg(w, r, "/", "New reviews are stopped. Restart the bot once every review slot is idle.")
 }
 
 func (s *Server) reviewsResume(w http.ResponseWriter, r *http.Request) {
-	s.bot.ResumeReviews()
+	if err := s.bot.ResumeReviews(); err != nil {
+		s.redirectErr(w, r, "/", err)
+		return
+	}
 	s.redirectMsg(w, r, "/", "Reviews resumed.")
 }
 

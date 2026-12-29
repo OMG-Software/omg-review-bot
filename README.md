@@ -1018,8 +1018,11 @@ console first, because both would use port 8080. To move an existing setup, copy
 its `data` folder into the new one after the `icacls` command and before starting the service.
 
 If you installed the service in `C:\prbot` as this page used to say, it runs as the system account
-from a folder other users may be able to change. Stop it, remove it with `sc.exe delete prbot`,
-follow the steps above, moving `C:\prbot\data` across, and then delete `C:\prbot`.
+from a folder other users may be able to change. Stop it, remove it with `sc.exe delete prbot`, and
+follow the steps above, moving `C:\prbot\data` across. If **Settings → Reviews → Skill folder** is in
+`C:\prbot` too (the clone of [Option A](#4-choose-your-skill-optional), say), move that folder as well, to one only
+administrators can change, and enter its new path there: a skill folder that's gone is replaced by
+the built-in skill. Then delete `C:\prbot`.
 
 **Linux (systemd).** The [Linux packages](#linux-packages) install and configure the service
 for you. For a manual install under `/opt`, see [deploy/prbot.service](deploy/prbot.service)

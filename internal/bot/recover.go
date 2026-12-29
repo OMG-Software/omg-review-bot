@@ -201,15 +201,25 @@ func (b *Bot) recoverInterrupted() {
 	b.mu.Unlock()
 }
 
-// reviewPosted reports whether a whole review of pr's head is recorded.
+// reviewPosted reports whether the review of pr that was under way is recorded
+// as posted: a whole one of its head, against its base branch. One asked for by
+// hand may repeat an earlier review of the same commit, which isn't it.
 func (b *Bot) reviewPosted(pr *store.PR) bool {
 	rv, err := b.store.LatestPostedReview(pr.AccountID, pr.Repo, pr.Number)
-	return err == nil && rv != nil && pr.HeadSHA != "" && rv.HeadSHA == pr.HeadSHA && len(rv.Unreviewed) == 0
+	return err == nil && rv != nil && pr.HeadSHA != "" && rv.HeadSHA == pr.HeadSHA && len(rv.Unreviewed) == 0 &&
+		sameBase(rv, pr) && (!pr.ForceRetry || rv.ID > pr.ReviewAfter)
+}
+
+// sameBase reports whether rv was made against pr's base branch, as far as
+// that was recorded.
+func sameBase(rv *store.Review, pr *store.PR) bool {
+	return rv.BaseRef == "" || pr.BaseRef == "" || rv.BaseRef == pr.BaseRef
 }
 
 // markReviewed settles pr as reviewed at its head.
 func (b *Bot) markReviewed(pr *store.PR) {
 	pr.ReviewedSHA, pr.Attempts, pr.LastError, pr.Status = pr.HeadSHA, 0, "", ""
+	pr.ForceRetry = false
 	b.recompute(pr, b.SettingsFor(pr.AccountID))
 }
 
@@ -257,11 +267,14 @@ func (b *Bot) clearInterrupted(pr *store.PR) {
 // Shutdown puts back the reviews under way as the bot stops. Run's context has
 // been cancelled, so they're ending already; Shutdown waits for that, up to
 // wait, and then puts back any that hasn't ended. They count as no attempt,
-// and start again at the next start.
+// and start again at the next start. One that has ended, but whose result
+// couldn't be recorded, is settled by that result instead. A PR that can't be
+// saved stays recorded as being reviewed, for recoverInterrupted to deal with.
 func (b *Bot) Shutdown(wait time.Duration) {
 	for end := time.Now().Add(wait); b.busy() && time.Now().Before(end); {
 		time.Sleep(20 * time.Millisecond)
 	}
+	b.flushReviews()
 	b.prMu.Lock()
 	defer b.prMu.Unlock()
 	prs, err := b.store.ReviewingPRs()
@@ -270,7 +283,9 @@ func (b *Bot) Shutdown(wait time.Duration) {
 		return
 	}
 	for i := range prs {
-		b.putBack(&prs[i], prs[i].ForceRetry)
+		if !b.settleEnded(&prs[i]) {
+			b.putBack(&prs[i])
+		}
 		if err := b.store.SavePR(&prs[i]); err != nil {
 			b.log.Warn("put back review", "repo", prs[i].Repo, "pr", prs[i].Number, "err", err)
 		}
@@ -278,10 +293,10 @@ func (b *Bot) Shutdown(wait time.Duration) {
 }
 
 // putBack makes pr, whose review was cut short by the bot stopping, due again.
-func (b *Bot) putBack(pr *store.PR, force bool) {
+// One asked for by hand still is (see PR.ForceRetry).
+func (b *Bot) putBack(pr *store.PR) {
 	uncountAttempt(pr)
 	pr.Status, pr.NotBefore = "", 0
-	pr.ForceRetry = force && pr.Open
 	b.recompute(pr, b.SettingsFor(pr.AccountID))
 }
 
@@ -303,13 +318,7 @@ func (b *Bot) busy() bool {
 // review ended is remembered, so it's recorded once the store takes it;
 // where that isn't known, the review counts as failed.
 func (b *Bot) settleLeftReviews() {
-	b.mu.Lock()
-	recs := b.unsavedReviews
-	b.unsavedReviews = nil
-	b.mu.Unlock()
-	for _, rec := range recs {
-		b.saveReview(rec)
-	}
+	b.flushReviews()
 	b.prMu.Lock()
 	defer b.prMu.Unlock()
 	prs, err := b.store.ReviewingPRs()
@@ -321,22 +330,11 @@ func (b *Bot) settleLeftReviews() {
 		k := prNumberKey(pr.Repo, pr.Number)
 		b.mu.Lock()
 		running := b.runs[k] != nil
-		end, known := b.unsaved[k]
 		b.mu.Unlock()
 		if running {
 			continue
 		}
-		if known && end.AccountID == pr.AccountID {
-			moved := end.HeadSHA != pr.HeadSHA
-			pr.ReviewedSHA, pr.AttemptSHA, pr.Attempts = end.ReviewedSHA, end.AttemptSHA, end.Attempts
-			pr.Status, pr.LastError, pr.NotBefore, pr.ForceRetry = end.Status, end.LastError, max(end.NotBefore, pr.NotBefore), end.ForceRetry
-			if moved || !pr.Open {
-				pr.Status = ""
-			}
-			b.recompute(pr, b.SettingsFor(pr.AccountID))
-		} else if b.reviewPosted(pr) {
-			b.markReviewed(pr)
-		} else if failAttempt(pr, pr.ForceRetry, "The review ended without its result being recorded.") {
+		if !b.settleEnded(pr) && failAttempt(pr, pr.ForceRetry, "The review ended without its result being recorded.") {
 			b.logAs(pr.AccountID, "warn", pr.Repo, pr.Number, "the review ended without its result being recorded (attempt %d/%d, will retry)", pr.Attempts, maxAttempts)
 		}
 		if err := b.store.SavePR(pr); err != nil {
@@ -348,6 +346,44 @@ func (b *Bot) settleLeftReviews() {
 		delete(b.unsaved, k)
 		b.mu.Unlock()
 	}
+}
+
+// flushReviews records the reviews whose end the store refused to take.
+func (b *Bot) flushReviews() {
+	b.mu.Lock()
+	recs := b.unsavedReviews
+	b.unsavedReviews = nil
+	b.mu.Unlock()
+	for _, rec := range recs {
+		b.saveReview(rec)
+	}
+}
+
+// settleEnded settles pr, recorded as being reviewed, by how its review ended:
+// as remembered where the store refused to take it, or as the review's own
+// record has it. It's false if neither says. The caller holds prMu.
+func (b *Bot) settleEnded(pr *store.PR) bool {
+	b.mu.Lock()
+	end, known := b.unsaved[prNumberKey(pr.Repo, pr.Number)]
+	b.mu.Unlock()
+	switch {
+	case known && end.AccountID == pr.AccountID:
+		rebased := end.BaseRef != pr.BaseRef
+		if !rebased { // against another base, what was reviewed doesn't count (see applyPull)
+			pr.ReviewedSHA, pr.AttemptSHA, pr.Attempts = end.ReviewedSHA, end.AttemptSHA, end.Attempts
+		}
+		moved := rebased || end.HeadSHA != pr.HeadSHA
+		pr.Status, pr.LastError, pr.NotBefore, pr.ForceRetry = end.Status, end.LastError, max(end.NotBefore, pr.NotBefore), end.ForceRetry
+		if moved || !pr.Open {
+			pr.Status = ""
+		}
+		b.recompute(pr, b.SettingsFor(pr.AccountID))
+	case b.reviewPosted(pr):
+		b.markReviewed(pr)
+	default:
+		return false
+	}
+	return true
 }
 
 // saveOutcome records pr, whose review has just ended. If it can't be, it's
@@ -397,11 +433,20 @@ func (b *Bot) markPosting(rec *store.Review, ri reviewInfo, event string) error 
 	return nil
 }
 
+// mayBePosted reports whether GitHub may have taken a review though posting it
+// ended with err: anything but its refusal.
+func mayBePosted(err error) bool {
+	var ae *github.APIError
+	return err != nil && (!errors.As(err, &ae) || ae.Status >= 500)
+}
+
 // confirmPosted finds out whether a review of pr that was being posted as the
-// bot stopped reached GitHub, and records it. pr's stored row is brought up to
-// date too, so a commit whose review did arrive isn't reviewed again. covered
-// reports that it's the commit due now.
+// bot stopped, or as the connection broke, reached GitHub, and records it. pr's
+// stored row is brought up to date too, so a commit whose review did arrive
+// isn't reviewed again. covered reports that it's the commit due now, against
+// the base branch it has now.
 func (b *Bot) confirmPosted(ctx context.Context, st settings.Settings, pr *store.PR) (covered bool, err error) {
+	b.flushReviews() // so none of them replaces what's recorded here
 	rec, err := b.store.UnconfirmedReview(pr.AccountID, pr.Repo, pr.Number)
 	if err != nil || rec == nil {
 		return false, err
@@ -417,8 +462,8 @@ func (b *Bot) confirmPosted(ctx context.Context, st settings.Settings, pr *store
 	var found *github.Review
 	for i := range posted {
 		rv := &posted[i]
-		if !strings.EqualFold(rv.User.Login, b.BotLogin()) || rv.CommitID != rec.HeadSHA {
-			continue
+		if !strings.EqualFold(rv.User.Login, b.BotLogin()) || rv.CommitID != rec.HeadSHA || strings.Contains(rv.Body, approvalMarker) {
+			continue // (an approval between reviews isn't one: see syncApproval)
 		}
 		known, err := b.store.HasGitHubReview(pr.AccountID, pr.Repo, pr.Number, rv.ID)
 		if err != nil {
@@ -429,7 +474,7 @@ func (b *Bot) confirmPosted(ctx context.Context, st settings.Settings, pr *store
 		}
 	}
 	if found == nil {
-		rec.Status, rec.Error = "error", "The bot stopped before this review was posted."
+		rec.Status, rec.Error = "error", "This review didn't reach GitHub."
 		return false, b.store.UpdateReview(rec)
 	}
 	rec.Status, rec.Error, rec.GHReviewID, rec.URL = "posted", "", found.ID, found.HTMLURL
@@ -437,9 +482,9 @@ func (b *Bot) confirmPosted(ctx context.Context, st settings.Settings, pr *store
 		return false, err
 	}
 	b.recordVerdict(pr, found.ID, rec.Event)
-	b.logf("info", pr.Repo, pr.Number, "the review of %s was posted just before the bot stopped", short(rec.HeadSHA))
-	if len(rec.Unreviewed) > 0 || rec.HeadSHA != pr.HeadSHA {
-		return false, nil // the rest, or the newer commit, is still due
+	b.logf("info", pr.Repo, pr.Number, "the review of %s had reached GitHub, though the bot didn't hear so then", short(rec.HeadSHA))
+	if len(rec.Unreviewed) > 0 || rec.HeadSHA != pr.HeadSHA || !sameBase(rec, pr) {
+		return false, nil // the rest, the newer commit or the change to the new base is still due
 	}
 	b.prMu.Lock()
 	defer b.prMu.Unlock()
@@ -448,6 +493,10 @@ func (b *Bot) confirmPosted(ctx context.Context, st settings.Settings, pr *store
 	if err != nil || cur == nil || cur.AccountID != pr.AccountID {
 		return true, err
 	}
+	if cur.HeadSHA != pr.HeadSHA || !sameBase(rec, cur) {
+		return true, nil // moved on since pr was read: that's due by itself
+	}
 	cur.ReviewedSHA = rec.HeadSHA
+	cur.ForceRetry = false // a review asked for by hand has been given
 	return true, b.store.SavePR(cur)
 }

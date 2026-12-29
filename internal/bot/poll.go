@@ -111,6 +111,7 @@ func (b *Bot) syncRepos(ctx context.Context, st settings.Settings, app *github.A
 	orgs = append(orgs, unknown.orgs...)
 	keep = append(keep, unknown.repos...)
 	suspended := map[int64]bool{}
+	failed := false // some installation's repositories couldn't be listed
 	current := map[int64]store.RepoTarget{}
 	for _, in := range insts {
 		keepStored := func() {
@@ -145,6 +146,7 @@ func (b *Bot) syncRepos(ctx context.Context, st settings.Settings, app *github.A
 			return 0, ctx.Err()
 		}
 		if err != nil {
+			failed = true
 			keepStored()
 			b.noteInstallation(in, "couldn't list the installation's repositories, so the ones known already are kept: "+err.Error())
 			continue
@@ -191,8 +193,29 @@ func (b *Bot) syncRepos(ctx context.Context, st settings.Settings, app *github.A
 	b.mu.Lock()
 	b.lastRepoSync, b.syncDone = time.Now(), asked
 	b.suspended = suspended
+	b.retrySync(failed, time.Duration(st.Poll.RepoRefreshMinutes)*time.Minute)
 	b.mu.Unlock()
 	return len(keep), nil
+}
+
+// retrySync asks for another sync soon after one that couldn't list some
+// installation's repositories: after syncGap, then twice as long each time it
+// fails again (GitHub may refuse for good), until the regular one, a refresh
+// interval later, comes first. The caller holds mu.
+func (b *Bot) retrySync(failed bool, refresh time.Duration) {
+	if b.syncRetry != nil {
+		b.syncRetry.Stop()
+		b.syncRetry = nil
+	}
+	if !failed {
+		b.syncFails = 0
+		return
+	}
+	wait := b.syncGap << min(b.syncFails, 12)
+	b.syncFails++
+	if wait < refresh {
+		b.syncRetry = time.AfterFunc(wait, b.requestSync)
+	}
 }
 
 // isSuspended reports whether an installation was suspended at the last sync:

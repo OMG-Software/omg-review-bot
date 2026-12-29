@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -247,6 +248,8 @@ func (b *Bot) verifyFixes(ctx context.Context, st settings.Settings, lc llm.Clie
 		}
 	}
 
+	added := slices.ContainsFunc(files, func(f github.PRFile) bool { return f.Status == "added" })
+
 	byPath := map[string][]int{}
 	var paths []string
 	for _, i := range open {
@@ -290,6 +293,15 @@ func (b *Bot) verifyFixes(ctx context.Context, st settings.Settings, lc llm.Clie
 			// change this one still.
 			fmt.Fprintf(raw, "findings on %s kept: GitHub's list of this pull request's files is cut short, and the file isn't in it\n\n", path)
 			continue
+		}
+		if !inPR && changed == nil && added {
+			// The commits couldn't be compared, so a file the pull request
+			// added may be this one under another name. It isn't if this one is
+			// still there.
+			if _, err := cl.FileContent(ctx, pr.Repo, path, head); err != nil {
+				fmt.Fprintf(raw, "findings on %s kept: the file may have another name now (%v)\n\n", path, err)
+				continue
+			}
 		}
 		if !inPR || st0 == "removed" {
 			why := "this file is no longer changed by the pull request"
@@ -503,6 +515,10 @@ func dismissedByOthers(reviews []github.Review, verdicts map[int64]store.Verdict
 	return false
 }
 
+// approvalMarker is in the body of an approval that isn't a review (see
+// syncApproval), to tell the two apart.
+const approvalMarker = "<!-- prbot:approval -->"
+
 // syncApproval keeps the approval and change request in line with the
 // findings between pushes, e.g. after a thread is resolved in conversation:
 // it approves the reviewed head once nothing at or above the approval level
@@ -604,7 +620,7 @@ func (b *Bot) syncApproval(ctx context.Context, st settings.Settings, cl *github
 		}
 		// An approval replaces the bot's change request too, so nothing to lift.
 		level := settings.SeverityInfo(st.Review.ApprovalLevel).Label
-		body := fmt.Sprintf("✅ **Approved:** every finding at %s or above is now resolved.\n<!-- prbot:approval -->", level)
+		body := fmt.Sprintf("✅ **Approved:** every finding at %s or above is now resolved.\n"+approvalMarker, level)
 		posted, err := cl.CreateReview(ctx, pr.Repo, pr.Number, github.ReviewRequest{CommitID: pr.HeadSHA, Body: body, Event: "APPROVE"})
 		if err != nil {
 			return fmt.Errorf("approve: %w", err)

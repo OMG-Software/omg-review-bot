@@ -403,6 +403,23 @@ func TestStopReviewsSurvivesRestart(t *testing.T) {
 	}
 }
 
+// Work stops though that can't be recorded, but the caller hears so, and can
+// try again.
+func TestStopReviewsSaysWhenItIsNotRecorded(t *testing.T) {
+	e := newReviewEnv(t, cleanReview, noApproval)
+	work := e.failWrites(t, "INSERT ON kv", "WHEN NEW.key='"+stoppedKey+"'")
+	if err := e.b.StopReviews(); err == nil || !e.b.Stopped() || !e.b.Status().StopUnsaved {
+		t.Fatalf("err = %v, stopped %v, unsaved %v", err, e.b.Stopped(), e.b.Status().StopUnsaved)
+	}
+	work()
+	if err := e.b.StopReviews(); err != nil || e.b.Status().StopUnsaved {
+		t.Fatalf("again: %v, unsaved %v", err, e.b.Status().StopUnsaved)
+	}
+	if b := newTestBot(t, e.st, e.b.dataDir); !b.Stopped() {
+		t.Error("the restarted bot isn't stopped")
+	}
+}
+
 // A panic in a goroutine of a review's own ends that piece of work with an
 // error, and nothing else.
 func TestPanicBecomesTheWorksError(t *testing.T) {

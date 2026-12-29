@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/OMG-Software/omg-review-bot/internal/github"
@@ -105,11 +106,48 @@ const (
 	// webhookReadsAtOnce is how many webhook bodies are held in memory
 	// before their signatures are checked; more wait for up to webhookWait.
 	webhookReadsAtOnce = 16
-	webhookWait        = 5 * time.Second
+	// webhookReadsPerAddress is how many of those one address may take.
+	webhookReadsPerAddress = 4
+	webhookWait            = 5 * time.Second
 	// webhookTimeout is how long a body may take to arrive: GitHub itself
 	// gives up on a delivery after 10 seconds.
 	webhookTimeout = 10 * time.Second
 )
+
+// webhookShares holds each address's own places for the bodies being read, so
+// one address that sends them slowly can't take every place.
+type webhookShares struct {
+	mu sync.Mutex
+	m  map[string]*webhookShare
+}
+
+type webhookShare struct {
+	places chan struct{}
+	users  int // requests that hold or wait for a place
+}
+
+// of returns the places of the address key. done must be called once the
+// request no longer uses them.
+func (s *webhookShares) of(key string) (places chan struct{}, done func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c := s.m[key]
+	if c == nil {
+		if s.m == nil {
+			s.m = map[string]*webhookShare{}
+		}
+		c = &webhookShare{places: make(chan struct{}, webhookReadsPerAddress)}
+		s.m[key] = c
+	}
+	c.users++
+	return c.places, func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if c.users--; c.users == 0 {
+			delete(s.m, key)
+		}
+	}
+}
 
 // webhookBody reads a delivery's body and checks its signature, answering
 // the request itself if either fails.
@@ -123,14 +161,23 @@ func (s *Server) webhookBody(w http.ResponseWriter, r *http.Request, secret stri
 	}
 	wait := time.NewTimer(webhookWait)
 	defer wait.Stop()
-	select {
-	case s.webhookReads <- struct{}{}:
-		defer func() { <-s.webhookReads }()
-	case <-wait.C:
-		http.Error(w, "too many deliveries at once; try again", http.StatusServiceUnavailable)
-		return nil, false
-	case <-r.Context().Done():
-		return nil, false
+	places := []chan struct{}{s.webhookReads}
+	if who := clientOf(r); !who.shared {
+		// Its own share first, so waiting for that takes nobody else's place.
+		own, done := s.webhookShares.of(who.key)
+		defer done()
+		places = []chan struct{}{own, s.webhookReads}
+	}
+	for _, p := range places {
+		select {
+		case p <- struct{}{}:
+			defer func() { <-p }()
+		case <-wait.C:
+			http.Error(w, "too many deliveries at once; try again", http.StatusServiceUnavailable)
+			return nil, false
+		case <-r.Context().Done():
+			return nil, false
+		}
 	}
 	if r.Body != http.NoBody {
 		_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(webhookTimeout))

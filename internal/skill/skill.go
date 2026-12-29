@@ -5,6 +5,7 @@ package skill
 import (
 	"archive/zip"
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -333,8 +334,52 @@ func InstallZip(data []byte, dest string) error {
 		}
 		left -= n
 	}
+	if err := writeInstalled(tmp); err != nil {
+		return err
+	}
 	keep, err = swapDir(tmp, dest, filepath.Join(work, "old"))
 	return err
+}
+
+// installedName is the file in an installed skill's folder that lists the
+// files the upload put there, so the next upload may replace them.
+const installedName = ".prbot-installed.json"
+
+// writeInstalled lists dir's files in its installedName.
+func writeInstalled(dir string) error {
+	files := []string{}
+	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		rel, err := filepath.Rel(dir, p)
+		if err == nil && rel != installedName {
+			files = append(files, filepath.ToSlash(rel))
+		}
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	j, err := json.Marshal(files)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(dir, installedName), j, 0o644)
+}
+
+// installedFiles is what dir's installedName lists, as slash-separated paths
+// in it. Without a readable list, it's empty.
+func installedFiles(dir string) map[string]bool {
+	out := map[string]bool{}
+	var files []string
+	if j, err := os.ReadFile(filepath.Join(dir, installedName)); err == nil && json.Unmarshal(j, &files) == nil {
+		out[installedName] = true
+		for _, f := range files {
+			out[f] = true
+		}
+	}
+	return out
 }
 
 // skillFileNames are the files without a reference's extension that a skill
@@ -342,8 +387,8 @@ func InstallZip(data []byte, dest string) error {
 var skillFileNames = map[string]bool{"license": true, "notice": true, "copying": true, ".ds_store": true, ".gitignore": true}
 
 // OnlySkill reports, as an error, why InstallZip must not replace dir: it
-// holds something other than a skill's SKILL.md and text files, which would
-// be deleted. A folder that's empty or doesn't exist is fine.
+// holds something other than a skill's SKILL.md and text files, or what an
+// earlier InstallZip put there, which would be deleted. A folder that's empty or doesn't exist is fine.
 func OnlySkill(dir string) error {
 	if fi, err := os.Lstat(dir); err == nil && fi.Mode()&fs.ModeSymlink != 0 {
 		return nil // only the link is replaced, not what it leads to
@@ -359,12 +404,16 @@ func OnlySkill(dir string) error {
 	if !HasSkillFile(dir) {
 		return fmt.Errorf("the skill folder %s isn't empty and has no %s, %s", dir, skillFileName, advice)
 	}
+	installed := installedFiles(dir)
 	return filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return fmt.Errorf("the skill folder %s can't be read (%w), %s", dir, err, advice)
 		}
 		name := strings.ToLower(d.Name())
 		if d.IsDir() || d.Type().IsRegular() && (refExts[filepath.Ext(name)] || skillFileNames[name]) {
+			return nil
+		}
+		if rel, err := filepath.Rel(dir, p); err == nil && d.Type().IsRegular() && installed[filepath.ToSlash(rel)] {
 			return nil
 		}
 		return fmt.Errorf("the skill folder %s holds a file that isn't part of a skill's text (%s), %s", dir, p, advice)

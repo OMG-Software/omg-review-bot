@@ -269,4 +269,23 @@ func TestOnlySkill(t *testing.T) {
 			t.Errorf("OnlySkill accepted a folder of %v", files)
 		}
 	}
+
+	// What an upload installed can be replaced by the next, but not a file
+	// that has come since.
+	dir := filepath.Join(t.TempDir(), "skill")
+	if err := InstallZip(makeZip(t, map[string]string{"SKILL.md": "x", "scripts/run.sh": "x"}), dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := OnlySkill(dir); err != nil {
+		t.Errorf("an uploaded skill: %v", err)
+	}
+	if sk, err := Load(dir); err != nil || len(sk.References) != 0 {
+		t.Errorf("loaded %+v, %v; want no reference files", sk, err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "scripts", "mine.sh"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if OnlySkill(dir) == nil {
+		t.Error("OnlySkill accepted a script the upload didn't install")
+	}
 }
