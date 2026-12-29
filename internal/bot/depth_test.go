@@ -108,8 +108,8 @@ knowledge_base:
 func TestSelectDocsHonoursApplyTo(t *testing.T) {
 	docs := []projectDoc{
 		{Path: "docs/everywhere.md", Content: "everywhere"},
-		{Path: "docs/web.md", Content: "web only", ApplyTo: []string{"web/**"}},
-		{Path: "docs/api.md", Content: "api only", ApplyTo: []string{"api/**", "web/**"}},
+		{Path: "docs/web.md", Content: "web only", scopes: []*docScope{{compileGlobs([]string{"web/**"})}}},
+		{Path: "docs/api.md", Content: "api only", scopes: []*docScope{{compileGlobs([]string{"api/**"})}, {compileGlobs([]string{"web/**"})}}},
 	}
 	_, used, _ := selectDocs(docs, []string{"main.go"}, 10_000)
 	if got := strings.Join(used, ","); got != "docs/everywhere.md" {

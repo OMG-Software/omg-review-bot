@@ -18,8 +18,8 @@ import (
 type reviewScope struct {
 	since string                   // the commit last reviewed
 	files map[string]*changedLines // path at head -> what changed in it since
-	// carried counts the files of the scope that a partial review left out (see
-	// partialReview), which count whole. resumes: the scope is that alone, on the
+	// carried counts the files of the scope that an earlier review left out (see
+	// partialReview and plan.left), which count whole. resumes: the scope is that alone, on the
 	// same commit, so there is no change since to speak of.
 	carried int
 	resumes bool
@@ -42,9 +42,10 @@ const scopeSlack = 3
 const maxScopeRanges = 40
 
 // changedSince returns the scope of a re-review of head after since, or nil
-// (the whole pull request) when the comparison can't be read. A comparison
-// after a rebase starts where the two commits' histories meet, so it covers
-// more, never less.
+// (the whole pull request) when what changed can't be told: the comparison
+// can't be read, or head doesn't descend from since. After a rebase or a force
+// push back to an earlier commit, GitHub compares from where the two histories
+// meet, which leaves out what only the reviewed commit had.
 func (b *Bot) changedSince(ctx context.Context, cl *github.Client, pr *store.PR, since, head string) *reviewScope {
 	files, err := cl.CompareFiles(ctx, pr.Repo, since, head)
 	if err != nil {

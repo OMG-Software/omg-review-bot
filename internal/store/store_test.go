@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -1043,5 +1044,42 @@ func TestDailyReviewUsage(t *testing.T) {
 		if err := st.SetOrgDailyReviews(1, bad); err == nil {
 			t.Errorf("limit %d accepted", bad)
 		}
+	}
+}
+
+// TestSetAll: the values are stored together, or none are when the key that
+// has to be new has a value by then.
+func TestSetAll(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for i, want := range []bool{true, false} {
+		set, err := s.SetAll(map[string]string{"a": strconv.Itoa(i), "b": strconv.Itoa(i)}, "a")
+		if err != nil || set != want {
+			t.Errorf("SetAll %d = %v, %v", i, set, err)
+		}
+	}
+	for _, k := range []string{"a", "b"} {
+		if v, _, _ := s.Get(k); v != "0" {
+			t.Errorf("%s = %q after a refused SetAll", k, v)
+		}
+	}
+	if set, err := s.SetAll(map[string]string{"a": "2", "b": "2"}, ""); err != nil || !set {
+		t.Errorf("SetAll = %v, %v", set, err)
+	}
+	for range 2 {
+		if err := s.Increment("a"); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Increment("n"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a, _, _ := s.Get("a")
+	n, _, _ := s.Get("n")
+	if a != "4" || n != "2" {
+		t.Errorf("after two increments: a = %q, n = %q", a, n)
 	}
 }

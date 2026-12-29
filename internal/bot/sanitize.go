@@ -1,6 +1,7 @@
 package bot
 
 import (
+	"html"
 	"regexp"
 	"strings"
 
@@ -64,16 +65,20 @@ var (
 	// Where raw HTML starts: a tag, closing tag, comment, declaration or
 	// processing instruction (and autolinks, which are harmless but alike).
 	htmlTagRE = regexp.MustCompile(`<([A-Za-z/!?])`)
-	// GitHub links "@name" (a user, or "@org/team") after any non-word
-	// character; after a word character it's an e-mail address.
-	atMentionRE = regexp.MustCompile(`(^|[^A-Za-z0-9_])@([A-Za-z0-9])`)
+	// GitHub links "@name" (a user, or "@org/team") after any character that
+	// isn't a letter or a digit; after one of those it's an e-mail address.
+	// The name may be written as a character reference ("@&#97;lice"), which
+	// GitHub decodes first.
+	atMentionRE = regexp.MustCompile(`(^|[^A-Za-z0-9])@([A-Za-z0-9&])`)
 	// Character references that decode to "@" ("&#64;", "&#x40;",
 	// "&commat;"): GitHub links mentions in the decoded text.
 	entityAtRE = regexp.MustCompile(`(?i)&(#0*64;|#x0*40;|commat;)`)
-	slashCmdRE = regexp.MustCompile(`^(\s*)/([A-Za-z])`)
+	// Whatever a reader of commands may trim comes before the slash too: the
+	// byte order mark and Unicode's spaces, besides ASCII's.
+	slashCmdRE = regexp.MustCompile(`^([\s\p{Z}\x{85}\x{feff}]*)/([A-Za-z])`)
 	// A code line that is a bare command: "/approve", "/assign @x". A path
 	// ("/usr/bin") or comment ("// x") isn't one.
-	codeCmdRE = regexp.MustCompile(`^(\s*)/([A-Za-z][\w-]*)(\s|$)`)
+	codeCmdRE = regexp.MustCompile(`^([\s\p{Z}\x{85}\x{feff}]*)/([A-Za-z][\w-]*)([\s\p{Z}\x{85}]|$)`)
 	// A run that could open or close a fence somewhere the sanitizer doesn't
 	// trust one (see cleanLine).
 	fenceRunRE = regexp.MustCompile("(`{3,}|~{3,})")
@@ -156,6 +161,9 @@ func sanitizeLines(lines []string) string {
 		if isSuggestion(open[2]) && (changed || end == len(lines)) {
 			opener = open[1]
 		}
+		if isDrawn(open[2]) {
+			opener = open[1]
+		}
 		out = append(append(out, opener), code...)
 		if end < len(lines) {
 			out = append(out, lines[end])
@@ -180,6 +188,22 @@ func closesFence(l, fence string) bool {
 func isSuggestion(info string) bool {
 	f := strings.Fields(info)
 	return len(f) > 0 && strings.EqualFold(f[0], "suggestion")
+}
+
+// isDrawn reports whether GitHub draws a fence with this info string as a
+// diagram, a map or a 3D model rather than showing it as code. What it draws
+// can hold links and styles that nothing here has looked at, so it's posted as
+// plain code. Markdown decodes escapes in an info string first.
+func isDrawn(info string) bool {
+	f := strings.Fields(strings.ReplaceAll(html.UnescapeString(info), `\`, ""))
+	if len(f) == 0 {
+		return false
+	}
+	switch strings.ToLower(f[0]) {
+	case "mermaid", "geojson", "topojson", "stl":
+		return true
+	}
+	return false
 }
 
 // sanitizeModelLine is sanitizeModelText for one-line text such as a title,
@@ -221,5 +245,10 @@ func cleanLine(s string) string {
 	s = htmlTagRE.ReplaceAllString(s, "<"+zwsp+"$1")
 	s = strings.ReplaceAll(s, "![", "!"+zwsp+"[")
 	s = entityAtRE.ReplaceAllString(s, "&"+zwsp+"$1") // shown as written, not as "@"
-	return atMentionRE.ReplaceAllString(s, "${1}@"+zwsp+"${2}")
+	// Twice, as a match takes in the character after the "@", which can be the
+	// one before the next: "@&@name".
+	for range 2 {
+		s = atMentionRE.ReplaceAllString(s, "${1}@"+zwsp+"${2}")
+	}
+	return s
 }

@@ -47,6 +47,7 @@ func (b *Bot) queueNotice(j job) {
 
 func (b *Bot) postQueued(qn *queuedNotice, j job) {
 	defer close(qn.done)
+	defer b.recovered(j.repo, j.number, "posting the queued comment", nil)
 	ctx, cancel := context.WithTimeout(context.Background(), noticePostTimeout)
 	defer cancel()
 	pr, err := b.store.GetPR(j.repo, j.number)

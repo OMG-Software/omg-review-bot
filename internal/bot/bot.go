@@ -4,12 +4,12 @@
 package bot
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"fmt"
 	"log/slog"
 	"path/filepath"
-	"runtime/debug"
 	"slices"
 	"sort"
 	"strings"
@@ -194,7 +194,7 @@ type Bot struct {
 	// working is what each worker is doing (zero when idle).
 	working [workers]Activity
 	// stopped holds back new jobs (StopReviews) until resumed is closed. It's
-	// not saved: a restart, the reason to stop, starts work again.
+	// saved, so work stays stopped over a restart until it's resumed.
 	stopMu  sync.Mutex
 	stopped bool
 	resumed chan struct{}
@@ -235,9 +235,8 @@ type Bot struct {
 	// cutoffs are the call cut-offs learned from each model's successful calls.
 	cutoffs *cutoffCache
 	// orgBusy counts the workers running each organization's jobs, and
-	// orgHeld holds jobs taken off the queue while their organization had
-	// its share of the workers (see claimPR), or handed back by a worker
-	// left without a slot (see handBack), oldest first.
+	// orgHeld holds the jobs taken off the queue that wait for a worker, by
+	// organization and oldest first (see takeHeld).
 	orgBusy map[int64]int
 	orgHeld map[int64][]job
 	// slots is how many jobs may run at once (see hasRoom), and orgLimit how many of them
@@ -252,6 +251,27 @@ type Bot struct {
 	orgLimit     int
 	slotsChanged chan struct{}
 	slotMu       sync.Mutex
+
+	// storeHold holds back new reviews until then after the store refused to
+	// record one, and storeWait is how long that was for (see storeFailed).
+	storeHold time.Time
+	storeWait time.Duration
+	// unsaved holds how reviews ended (by prKey), and unsavedReviews their
+	// records, where the store refused to take them (see settleLeftReviews).
+	unsaved        map[string]store.PR
+	unsavedReviews []*store.Review
+	// interrupted holds the PRs whose review was under way when the bot last
+	// stopped unexpectedly (see interruptedTurn).
+	interrupted map[store.PRKey]bool
+	// answered holds the mentions (by comment ID) whose answer is posted but
+	// not recorded, with the answer's ID (see markAnswered).
+	answered map[int64]int64
+
+	// suspended holds the installations GitHub says are suspended, and
+	// instTrouble what was last logged about each that can't be read (see
+	// syncRepos).
+	suspended   map[int64]bool
+	instTrouble map[int64]string
 
 	jobs chan job
 	wake chan struct{} // poll GitHub now
@@ -292,6 +312,10 @@ func New(st *store.Store, dataDir string, log *slog.Logger) *Bot {
 		syncGap:         time.Minute,
 		policyRetry:     time.Minute,
 		dailyNotices:    map[prRef]time.Time{},
+		unsaved:         map[string]store.PR{},
+		interrupted:     map[store.PRKey]bool{},
+		answered:        map[int64]int64{},
+		instTrouble:     map[int64]string{},
 		dailyNoticeWait: 5 * time.Minute,
 		// Deliveries are stored (only signed ones), so whether webhooks are
 		// arriving doesn't start over at every restart.
@@ -299,6 +323,7 @@ func New(st *store.Store, dataDir string, log *slog.Logger) *Bot {
 	}
 	b.clones = newCloneManager(dataDir)
 	b.clones.logf = b.logf
+	b.loadStopped()
 	return b
 }
 
@@ -306,9 +331,7 @@ func New(st *store.Store, dataDir string, log *slog.Logger) *Bot {
 // jobs at a time as there are review slots (settings.Limits.Slots).
 func (b *Bot) Run(ctx context.Context) {
 	go b.clones.janitor(ctx)
-	if err := b.store.ResetReviewing(); err != nil {
-		b.log.Warn("reset interrupted reviews", "err", err)
-	}
+	b.recoverInterrupted()
 	b.refreshSlots()
 	for i := range workers {
 		go b.worker(ctx, i)
@@ -334,6 +357,9 @@ func (b *Bot) Run(ctx context.Context) {
 			wait = min(wait, time.Until(time.Unix(due, 0))+time.Second)
 		}
 		if at := b.nextDailyRelease(); !at.IsZero() {
+			wait = min(wait, time.Until(at)+time.Second)
+		}
+		if at := b.storeHeldUntil(); time.Now().Before(at) {
 			wait = min(wait, time.Until(at)+time.Second)
 		}
 		t := time.NewTimer(max(wait, time.Second))
@@ -425,8 +451,16 @@ func (b *Bot) SettingsFor(accountID int64) settings.Settings {
 	return b.settingsFor(b.Settings(), accountID)
 }
 
+// ReadSettings returns the instance's settings, or the error that kept them
+// from being read. Whoever changes and saves settings, or decides access by
+// them, uses this one: the defaults Settings falls back to would be saved
+// over what's stored, or allow what the stored ones don't.
+func (b *Bot) ReadSettings() (settings.Settings, error) { return settings.Load(b.store) }
+
+// Settings is ReadSettings with the defaults when they can't be read, for
+// showing a page or work that does nothing without the App's credentials.
 func (b *Bot) Settings() settings.Settings {
-	st, err := settings.Load(b.store)
+	st, err := b.ReadSettings()
 	if err != nil {
 		b.log.Error("load settings", "err", err)
 	}
@@ -684,16 +718,36 @@ func (b *Bot) reviewDone(j job) {
 	}
 }
 
+// stoppedKey is the store key that's set while new work is stopped.
+const stoppedKey = "reviews_stopped"
+
+// loadStopped stops new work if it was stopped when the bot last ran. If that
+// can't be read, it's stopped too: an administrator stopped it for a reason,
+// and can see it's stopped and resume it.
+func (b *Bot) loadStopped() {
+	_, stopped, err := b.store.Get(stoppedKey)
+	if err != nil {
+		b.log.Error("couldn't read whether reviews are stopped, so they are", "err", err)
+	}
+	if stopped || err != nil {
+		b.stopped, b.resumed = true, make(chan struct{})
+		b.log.Info("reviews are still stopped; an administrator can resume them on the dashboard")
+	}
+}
+
 // StopReviews lets the jobs under way finish but starts no more, so the bot
 // can be upgraded or restarted without cutting a review short. Due reviews
 // aren't queued meanwhile; they stay pending, and are queued once work
-// resumes (ResumeReviews, or the next start).
+// resumes (ResumeReviews). A restart doesn't resume it.
 func (b *Bot) StopReviews() {
 	b.stopMu.Lock()
 	defer b.stopMu.Unlock()
 	if !b.stopped {
 		b.stopped, b.resumed = true, make(chan struct{})
 		b.log.Info("new reviews stopped; the ones under way will finish")
+		if err := b.store.Set(stoppedKey, "1"); err != nil {
+			b.log.Warn("couldn't record that reviews are stopped; a restart would start them again", "err", err)
+		}
 	}
 }
 
@@ -704,6 +758,9 @@ func (b *Bot) ResumeReviews() {
 		b.stopped = false
 		close(b.resumed)
 		b.log.Info("reviews resumed")
+		if err := b.store.Delete(stoppedKey); err != nil {
+			b.log.Warn("couldn't record that reviews are resumed; a restart would stop them again", "err", err)
+		}
 	}
 	b.stopMu.Unlock()
 	b.kickDue()
@@ -803,26 +860,25 @@ func (b *Bot) waitSlot(ctx context.Context, slot int) bool {
 	return false
 }
 
-// take waits for a job that worker slot may run now and claims its PR: a held
-// job there's room for, or else the next in the queue. It's false if there is
-// none to run yet and the worker should look again (or ctx ended). A job is
-// taken and its PR claimed in one step, so a PR's jobs are claimed in queue
-// order and run in it. Its organization is normally stamped when it was
-// queued, so the take is in memory only.
+// take waits for a job that worker slot may run now and claims its PR: of the
+// jobs waiting, one of the organization with the fewest running (see takeHeld).
+// It's false if there is none to run yet and the worker should look again (or
+// ctx ended). A job is taken and its PR claimed in one step, so a PR's jobs
+// are claimed in queue order and run in it. Its organization is normally
+// stamped when it was queued, so the take is in memory only.
 func (b *Bot) take(ctx context.Context, slot int) (job, bool) {
 	b.takeMu.Lock()
 	defer b.takeMu.Unlock()
 	b.mu.Lock()
 	room, changed := b.hasRoom(slot), b.slotsChanged
-	var j job
-	var ok bool
-	if room {
-		j, ok = b.takeHeld()
-	}
 	b.mu.Unlock()
-	if !room || ok {
-		return j, ok
+	if !room {
+		return job{}, false
 	}
+	if j, ok := b.holdAndTake(b.queuedJobs()); ok {
+		return j, true
+	}
+	var j job
 	select {
 	case <-ctx.Done():
 		return job{}, false
@@ -830,10 +886,47 @@ func (b *Bot) take(ctx context.Context, slot int) (job, bool) {
 		return job{}, false
 	case j = <-b.jobs:
 	}
-	if j.org == 0 { // stamped when queued; looked up only if it wasn't
-		j.org = b.jobOrg(j)
+	b.stampOrg(&j)
+	if more := b.queuedJobs(); len(more) > 0 {
+		return b.holdAndTake(append([]job{j}, more...))
 	}
 	return j, b.claimPR(j, b.orgSlots()) // read now, so the share is the current one
+}
+
+// queuedJobs takes every job off the queue without waiting for one. The caller
+// holds takeMu.
+func (b *Bot) queuedJobs() (jobs []job) {
+	for {
+		select {
+		case j := <-b.jobs:
+			b.stampOrg(&j)
+			jobs = append(jobs, j)
+		default:
+			return jobs
+		}
+	}
+}
+
+// stampOrg fills in j's organization, if it wasn't when j was queued.
+func (b *Bot) stampOrg(j *job) {
+	if j.org == 0 {
+		j.org = b.jobOrg(*j)
+	}
+}
+
+// holdAndTake puts jobs, taken off the queue, with those held for their PR or
+// their organization, and then takes the one to run now, if there is one.
+func (b *Bot) holdAndTake(jobs []job) (job, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, j := range jobs {
+		if waiting, busy := b.active[prKey(j)]; busy {
+			b.active[prKey(j)] = append(waiting, j)
+		} else {
+			b.orgHeld[j.org] = append(b.orgHeld[j.org], j)
+		}
+	}
+	return b.takeHeld()
 }
 
 // prKey names the PR a job is for, whatever its kind.
@@ -923,56 +1016,69 @@ func (b *Bot) claimPR(j job, limit int) bool {
 	return true
 }
 
-// nextForPR returns the next job for j's PR that was taken off the queue
-// while j ran. With none, it releases the PR, and the worker takes a job its
-// organization's share held back, if any: the worker stays the
-// organization's, so its share isn't exceeded. If the share was lowered below
-// what the organization holds, the worker is given up instead.
+// nextForPR gives up j's PR as j ends, and returns the job its worker runs
+// next, if one is waiting: of the organization with the fewest running, so
+// one that keeps its slots full doesn't keep the others waiting. The jobs that
+// waited for j's PR go ahead of its organization's others.
 //
-// The worker's place in a share is j.org's, the account its PR was claimed
-// for, and every job it runs until it's free counts there: a job that waited
-// for the PR takes j.org even if its PR has since moved to another account
-// (a transferred repository), so the place it gives back is the one it took.
+// They count in the share of j.org, the account the PR was claimed for, even
+// if the PR has since moved to another account (a transferred repository).
 func (b *Bot) nextForPR(j job) (job, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	k := prKey(j)
-	if waiting := b.active[k]; len(waiting) > 0 {
-		b.active[k] = waiting[1:]
-		next := waiting[0]
-		next.org = j.org
-		return next, true
-	}
-	delete(b.active, k)
-	if j.org != 0 && b.orgBusy[j.org] <= b.orgLimit {
-		if h, ok := b.claimHeld(j.org); ok {
-			return h, true
-		}
-	}
+	b.holdWaiting(j)
 	b.orgDone(j.org)
-	return job{}, false
+	next, ok := b.takeHeld()
+	if len(b.orgHeld) > 0 {
+		b.wakeWorkers() // the slot j's organization gave back may let one of these run
+	}
+	return next, ok
 }
 
-// takeHeld claims a held job for a worker that has none, from any
-// organization with room in its share: one whose share grew, or whose job was
-// handed back. The caller holds mu.
+// holdWaiting gives up j's PR, and holds first and then the jobs waiting for
+// the PR ahead of its organization's others. The caller holds mu.
+func (b *Bot) holdWaiting(j job, first ...job) {
+	k := prKey(j)
+	left := append(first, b.active[k]...)
+	delete(b.active, k)
+	for i := range left {
+		left[i].org = j.org // see nextForPR
+	}
+	if len(left) > 0 {
+		b.orgHeld[j.org] = append(left, b.orgHeld[j.org]...)
+	}
+}
+
+// takeHeld claims a held job for a worker that has none. Of the organizations
+// with room in their share, the one with the fewest jobs running goes first,
+// so one with none running gets the next free slot; between equals, the one
+// whose job was queued first. The caller holds mu.
 func (b *Bot) takeHeld() (job, bool) {
-	for org := range b.orgHeld {
-		if org != 0 && b.orgBusy[org] >= b.orgLimit {
-			continue
+	for {
+		best, found := int64(0), false
+		for org, jobs := range b.orgHeld {
+			if len(jobs) == 0 || org != 0 && b.orgBusy[org] >= b.orgLimit {
+				continue
+			}
+			if !found || cmp.Or(cmp.Compare(b.orgBusy[org], b.orgBusy[best]),
+				cmp.Compare(b.queuedAt[jobs[0].key()].n, b.queuedAt[b.orgHeld[best][0].key()].n)) < 0 {
+				best, found = org, true
+			}
 		}
-		h, ok := b.claimHeld(org)
-		if len(b.orgHeld[org]) == 0 {
-			delete(b.orgHeld, org)
+		if !found {
+			return job{}, false
+		}
+		h, ok := b.claimHeld(best)
+		if len(b.orgHeld[best]) == 0 {
+			delete(b.orgHeld, best)
 		}
 		if ok {
-			if org != 0 {
-				b.orgBusy[org]++
+			if best != 0 {
+				b.orgBusy[best]++
 			}
 			return h, true
 		}
 	}
-	return job{}, false
 }
 
 // claimHeld claims the PR of org's oldest held job, if it has one, and returns
@@ -1004,19 +1110,12 @@ func (b *Bot) claimHeld(org int64) (job, bool) {
 }
 
 // handBack gives up j's PR as its worker has no room to go on (see hasRoom).
-// The jobs left for
-// the PR (first, if any, then those waiting for it) are held, ahead of the
-// organization's others, for the next worker with room for them.
+// The jobs left for the PR (first, if any, then those waiting for it) are
+// held, for the next worker with room for them.
 func (b *Bot) handBack(j job, first ...job) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	k := prKey(j)
-	left := append(first, b.active[k]...)
-	delete(b.active, k)
-	for i := range left {
-		left[i].org = j.org // as in nextForPR
-	}
-	b.orgHeld[j.org] = append(left, b.orgHeld[j.org]...)
+	b.holdWaiting(j, first...)
 	b.orgDone(j.org)
 	b.wakeWorkers()
 }
@@ -1065,17 +1164,12 @@ func (b *Bot) releasePR(j job) {
 }
 
 func (b *Bot) runJob(ctx context.Context, j job) {
-	defer func() {
-		if r := recover(); r != nil {
-			b.logf("error", j.repo, j.number, "internal error in %s job: %v", j.kind, r)
-			b.log.Error("panic", "stack", string(debug.Stack()))
-		}
-	}()
+	defer b.recovered(j.repo, j.number, string(j.kind)+" job", nil)
 	// The cause lets a newer push stop a review (see supersede) apart from a
 	// shutdown or the time limit.
 	jctx, cancelCause := context.WithCancelCause(ctx)
 	defer cancelCause(nil)
-	jctx, cancel := context.WithTimeout(jctx, 45*time.Minute)
+	jctx, cancel := context.WithTimeout(jctx, b.jobTime(j))
 	defer cancel()
 	switch j.kind {
 	case jobReview:
@@ -1085,6 +1179,22 @@ func (b *Bot) runJob(ctx context.Context, j job) {
 	case jobReplies:
 		b.handleReplies(jctx, j)
 	}
+}
+
+// jobLimit is the most time one job may take, and ownJobLimit one that runs on
+// an organization's own models: those may be as slow as their owner likes,
+// while the slot they hold is everyone's. (Variables so a test can shorten them.)
+var (
+	jobLimit    = 45 * time.Minute
+	ownJobLimit = 30 * time.Minute
+)
+
+// jobTime is how long j may take.
+func (b *Bot) jobTime(j job) time.Duration {
+	if own, err := b.store.OrgHasOwnModels(j.org); err == nil && own {
+		return ownJobLimit
+	}
+	return jobLimit
 }
 
 // getApp returns a cached GitHub App client, rebuilding it when credentials change.

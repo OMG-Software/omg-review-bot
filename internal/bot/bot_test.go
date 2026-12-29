@@ -62,7 +62,14 @@ type fakeGitHub struct {
 	extraFiles    []any             // more files in the PR, after main.go and go.sum
 	compareFiles  []any             // the files a compare lists; nil = main.go
 	compareGone   bool              // a compare fails: its base commit is gone (a force-push)
-	mergeBase     string            // the merge base a compare names; "" = none
+	mergeBase     string            // the merge base a compare from the PR's base (bbb222) names; "" = that commit, "none" = none
+	notAncestor   map[string]bool   // commits that others don't descend from: a compare names another merge base
+	base          string            // the PR's base branch; "" = main
+	hidden        map[int64]int     // comment ID -> how many more reads of the comments leave it out
+	resolvers     map[int64]string  // root comment ID -> who resolved its thread; "" = the bot
+	failThreads   bool              // reading the threads fails with a GraphQL error
+	noMain        bool              // main.go isn't among the PR's files
+	onFiles       func()            // runs as the PR's files are listed, under mu
 	fileAt        map[string]string // "ref:path" -> that file's contents; others get content
 	missingFiles  map[string]bool   // paths the repository doesn't have: reading one is a 404
 	fileReads     []string          // "ref:path" of each file read, guideline docs aside
@@ -121,6 +128,9 @@ func (f *fakeGitHub) handler(t *testing.T) http.Handler {
 			"updated_at": f.updatedAt, "head": map[string]any{"ref": "feat", "sha": f.head},
 			"base": map[string]any{"ref": "main", "sha": "bbb222"},
 		}
+		if f.base != "" {
+			pr["base"] = map[string]any{"ref": f.base, "sha": "bbb222"}
+		}
 		bot := map[string]any{"login": botLogin, "type": "Bot"}
 		send := func(v any) { _ = json.NewEncoder(w).Encode(v) }
 		switch p := r.URL.Path; {
@@ -139,16 +149,31 @@ func (f *fakeGitHub) handler(t *testing.T) http.Handler {
 		case p == "/repos/acme/web/pulls/7":
 			send(pr)
 		case p == "/repos/acme/web/pulls/7/files":
+			if f.onFiles != nil {
+				f.onFiles()
+			}
 			mainStatus := f.mainStatus
 			if mainStatus == "" {
 				mainStatus = "modified"
 			}
-			send(append([]any{
+			list := append([]any{
 				map[string]any{"filename": "main.go", "status": mainStatus, "additions": 2, "deletions": 0, "patch": f.patch},
 				map[string]any{"filename": "go.sum", "status": "modified", "patch": "@@ -1 +1 @@\n-x\n+y"},
-			}, f.extraFiles...))
+			}, f.extraFiles...)
+			if f.noMain {
+				list = list[1:]
+			}
+			send(list)
 		case p == "/repos/acme/web/pulls/7/comments" && r.Method == http.MethodGet:
-			send(f.comments)
+			list := []any{}
+			for _, c := range f.comments {
+				if id := c["id"].(int64); f.hidden[id] > 0 {
+					f.hidden[id]--
+					continue
+				}
+				list = append(list, c)
+			}
+			send(list)
 		case p == "/repos/acme/web/pulls/7/reviews" && r.Method == http.MethodGet:
 			send(f.reviewLog)
 		case p == "/repos/acme/web/pulls/7/reviews" && r.Method == http.MethodPost && f.failReview:
@@ -207,9 +232,16 @@ func (f *fakeGitHub) handler(t *testing.T) http.Handler {
 			if files == nil {
 				files = []any{map[string]any{"filename": "main.go"}}
 			}
+			from, _, _ := strings.Cut(strings.TrimPrefix(p, "/repos/acme/web/compare/"), "...")
+			switch {
+			case f.notAncestor[from]:
+				from = "ccc000"
+			case from == "bbb222" && f.mergeBase != "":
+				from = f.mergeBase
+			}
 			cmp := map[string]any{"files": files}
-			if f.mergeBase != "" {
-				cmp["merge_base_commit"] = map[string]any{"sha": f.mergeBase}
+			if from != "none" {
+				cmp["merge_base_commit"] = map[string]any{"sha": from}
 			}
 			send(cmp)
 		case p == "/repos/acme/web/issues/7/comments" && r.Method == http.MethodPost:
@@ -326,16 +358,31 @@ func (f *fakeGitHub) handler(t *testing.T) http.Handler {
 				send(map[string]any{"data": map[string]any{"resolveReviewThread": map[string]any{"thread": map[string]any{"isResolved": true}}}})
 				return
 			}
+			if f.failThreads {
+				send(map[string]any{"errors": []any{map[string]any{"message": "Something went wrong"}}})
+				return
+			}
 			var nodes []any
 			for _, c := range f.comments {
 				if c["in_reply_to_id"] == nil {
 					id := c["id"].(int64)
-					nodes = append(nodes, map[string]any{"id": fmt.Sprintf("T%d", id), "isResolved": f.resolved[id],
-						"comments": map[string]any{"nodes": []any{map[string]any{"databaseId": id}}}})
+					author := strings.TrimSuffix(c["user"].(map[string]any)["login"].(string), "[bot]")
+					node := map[string]any{"id": fmt.Sprintf("T%d", id), "isResolved": f.resolved[id],
+						"comments": map[string]any{"nodes": []any{map[string]any{"databaseId": id, "author": map[string]any{"login": author}}}}}
+					if f.resolved[id] {
+						by := f.resolvers[id]
+						if by == "" {
+							by = strings.TrimSuffix(botLogin, "[bot]")
+						}
+						node["resolvedBy"] = map[string]any{"login": by}
+					}
+					nodes = append(nodes, node)
 				}
 			}
 			send(map[string]any{"data": map[string]any{"repository": map[string]any{"pullRequest": map[string]any{
 				"reviewThreads": map[string]any{"pageInfo": map[string]any{"hasNextPage": false}, "nodes": nodes}}}}})
+		case strings.HasPrefix(p, "/app/installations/"): // one that isn't listed is gone
+			http.NotFound(w, r)
 		default:
 			t.Errorf("unexpected GitHub call %s %s", r.Method, r.URL.Path)
 			http.NotFound(w, r)
@@ -353,6 +400,7 @@ type fakeLLM struct {
 	held    string   // held_check reply
 	helds   []string // if set, the held checks' answers in turn, before held
 	thread  string   // thread_reply reply; "" = one that keeps the thread open
+	text    string   // a free-text reply; "" = a plain-text answer
 	prompts map[string][]string
 	systems map[string][]string
 	lasts   map[string][]string // each request's last message (a retry's hint), by kind
@@ -492,6 +540,9 @@ func (l *fakeLLM) handler(t *testing.T) http.Handler {
 		l.systems[kind] = append(l.systems[kind], req.Messages[0].Content)
 		l.lasts[kind] = append(l.lasts[kind], req.Messages[len(req.Messages)-1].Content)
 		content := "A plain-text answer."
+		if l.text != "" {
+			content = l.text
+		}
 		switch kind {
 		case "code_review":
 			if strings.Contains(user, "go.sum") {
@@ -923,6 +974,8 @@ func TestReviewResolveAndApproveEndToEnd(t *testing.T) {
 	// then resolves it, and approves because nothing at P1-P3 is left.
 	lm.mu.Lock()
 	lm.verify = fmt.Sprintf(`{"results":[{"id":%d,"fixed":true,"reason":"The divisor is now checked before dividing."}]}`, findingID)
+	// The note of the first review had no thread; its own check finds it gone too.
+	lm.held = `{"results":[{"id":1,"present":false,"line":0}]}`
 	lm.mu.Unlock()
 	push("ccc333", "@@ -10,3 +10,6 @@ func main() {\n \ta := 1\n+\tif a == 0 {\n+\t\treturn\n+\t}\n \treturn",
 		"package main\n\nfunc main() {\n\ta := 1\n\tif a == 0 {\n\t\treturn\n\t}\n}\n",
@@ -987,10 +1040,15 @@ func TestReviewResolveAndApproveEndToEnd(t *testing.T) {
 	if gh.jwtCalls != 1 {
 		t.Errorf("App info fetched %d times; expected it to be cached", gh.jwtCalls)
 	}
-	// One listing for the base commit (reviews) and one for the base branch
-	// (replies): later lookups come from the cache.
-	if gh.treeCalls != 2 {
-		t.Errorf("repository tree listed %d times, want 2 (cached)", gh.treeCalls)
+	// Reviews and replies both read the project's docs at the base commit:
+	// one listing, and later lookups come from the cache.
+	if gh.treeCalls != 1 {
+		t.Errorf("repository tree listed %d times, want 1 (cached)", gh.treeCalls)
+	}
+	for _, ref := range gh.docRefs {
+		if ref != "bbb222" {
+			t.Errorf("project doc read at %q, want the base commit bbb222", ref)
+		}
 	}
 }
 

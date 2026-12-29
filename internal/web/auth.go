@@ -20,11 +20,13 @@ import (
 )
 
 const (
-	cookieName  = "prbot_session"
-	sessionTTL  = 7 * 24 * time.Hour
-	pwKey       = "admin_password"
-	secretKey   = "session_secret"
-	pbkdf2Iters = 600_000
+	cookieName = "prbot_session"
+	sessionTTL = 7 * 24 * time.Hour
+	pwKey      = "admin_password"
+	secretKey  = "session_secret"
+	// adminEpochKey holds the password administrator's session epoch.
+	adminEpochKey = "admin_epoch"
+	pbkdf2Iters   = 600_000
 
 	// localAdminID is the session user ID of the password administrator.
 	localAdminID = 0
@@ -62,9 +64,31 @@ func checkPassword(stored, pw string) bool {
 	return err == nil && subtle.ConstantTimeCompare(got, want) == 1
 }
 
-func (s *Server) hasPassword() bool {
-	_, ok, _ := s.store.Get(pwKey)
-	return ok
+// hasPassword reports whether the administrator password has been set. An
+// error isn't a "no": that would open the setup page to anyone.
+func (s *Server) hasPassword() (bool, error) {
+	_, ok, err := s.store.Get(pwKey)
+	return ok, err
+}
+
+// setPassword saves pw and a new signing key in one step, so old sessions
+// never outlive the old password. With first set it only sets the first
+// password: it reports false, changing nothing, if there is one by now.
+func (s *Server) setPassword(pw string, first bool) (bool, error) {
+	h, err := hashPassword(pw)
+	if err != nil {
+		return false, err
+	}
+	ifAbsent := ""
+	if first {
+		ifAbsent = pwKey
+	}
+	set := false
+	err = s.newSecret(func(hexKey string) (bool, error) {
+		set, err = s.store.SetAll(map[string]string{pwKey: h, secretKey: hexKey}, ifAbsent)
+		return set, err
+	})
+	return set, err
 }
 
 func (s *Server) loadSecret() error {
@@ -85,13 +109,19 @@ func (s *Server) loadSecret() error {
 
 // rotateSecret invalidates every existing session (used on password change).
 func (s *Server) rotateSecret() error {
+	return s.newSecret(func(hexKey string) (bool, error) { return true, s.saveSecret(hexKey) })
+}
+
+// newSecret makes a new signing key and uses it from now on if save, which
+// stores it, reports that it did.
+func (s *Server) newSecret(save func(hexKey string) (bool, error)) error {
 	s.secretMu.Lock()
 	defer s.secretMu.Unlock()
 	b := make([]byte, 32)
 	if _, err := rand.Read(b); err != nil {
 		return err
 	}
-	if err := s.saveSecret(hex.EncodeToString(b)); err != nil {
+	if saved, err := save(hex.EncodeToString(b)); err != nil || !saved {
 		return err
 	}
 	s.secret.Store(&b) // requests signing now use either the old key or this one, whole
@@ -125,7 +155,11 @@ func (s *Server) secureRequest(r *http.Request) bool {
 	if r.TLS != nil {
 		return true
 	}
-	u, err := url.Parse(s.bot.Settings().GitHub.PublicURL)
+	st, err := s.bot.ReadSettings()
+	if err != nil {
+		return true // unknown: a cookie the browser may refuse, not one it may send in the clear
+	}
+	u, err := url.Parse(st.GitHub.PublicURL)
 	return err == nil && strings.EqualFold(u.Scheme, "https") && strings.EqualFold(u.Host, r.Host)
 }
 
@@ -147,6 +181,27 @@ func (s *Server) setCookie(w http.ResponseWriter, r *http.Request, name, value, 
 func (s *Server) issueSession(w http.ResponseWriter, r *http.Request, userID, epoch int64) {
 	exp := time.Now().Add(sessionTTL).Unix()
 	s.setCookie(w, r, cookieName, s.signed(fmt.Sprintf("%d.%d.%d", userID, epoch, exp)), "/", int(sessionTTL.Seconds()))
+}
+
+// issueAdminSession signs in the password administrator.
+func (s *Server) issueAdminSession(w http.ResponseWriter, r *http.Request) error {
+	epoch, err := s.adminEpoch()
+	if err != nil {
+		return err
+	}
+	s.issueSession(w, r, localAdminID, epoch)
+	s.rememberBrowser(w, r)
+	return nil
+}
+
+// adminEpoch is the password administrator's session epoch, as users have
+// one: signing out moves it on, which ends the administrator's sessions.
+func (s *Server) adminEpoch() (int64, error) {
+	v, ok, err := s.store.Get(adminEpochKey)
+	if err != nil || !ok {
+		return 0, err
+	}
+	return strconv.ParseInt(v, 10, 64)
 }
 
 func (s *Server) clearSession(w http.ResponseWriter, r *http.Request) {
@@ -216,6 +271,9 @@ func (s *Server) sessionViewer(r *http.Request) *viewer {
 		return nil
 	}
 	if uid == localAdminID {
+		if cur, err := s.adminEpoch(); err != nil || cur != epoch {
+			return nil
+		}
 		return &viewer{ID: localAdminID, Admin: true, Local: true}
 	}
 	u, err := s.store.GetUser(uid)
@@ -243,8 +301,10 @@ func withViewer(r *http.Request, v *viewer) *http.Request {
 }
 
 // sameOrigin is the CSRF check for state-changing requests: browsers always
-// send Origin (or at least Referer) on form posts and fetch() calls.
-func sameOrigin(r *http.Request) bool {
+// send Origin (or at least Referer) on form posts and fetch() calls. A page
+// of the same host over plain HTTP, which anyone on the way could have
+// written, isn't the same origin as the bot over HTTPS.
+func (s *Server) sameOrigin(r *http.Request) bool {
 	src := r.Header.Get("Origin")
 	if src == "" {
 		src = r.Header.Get("Referer")
@@ -253,7 +313,10 @@ func sameOrigin(r *http.Request) bool {
 		return false
 	}
 	u, err := url.Parse(src)
-	return err == nil && u.Host == r.Host
+	if err != nil || u.Host == "" || u.Host != r.Host {
+		return false
+	}
+	return u.Scheme == "https" || u.Scheme == "http" && !s.secureRequest(r)
 }
 
 // safeNext keeps a post-sign-in redirect on this site. Browsers treat a

@@ -134,14 +134,14 @@ func (s *Server) sweepSignIns() {
 
 // toModel redirects back to the model's card with a message (k "msg") or an
 // error (k "err").
-func toModel(w http.ResponseWriter, r *http.Request, sc modelScope, id, k, v string) {
-	http.Redirect(w, r, withQuery(sc.base, k, v)+"#model-"+id, http.StatusSeeOther)
+func (s *Server) toModel(w http.ResponseWriter, r *http.Request, sc modelScope, id, k, v string) {
+	http.Redirect(w, r, s.withFlash(r, sc.base, k, v)+"#model-"+id, http.StatusSeeOther)
 }
 
 // chatgptAction signs the model id of sc in to ChatGPT, or out.
 func (s *Server) chatgptAction(w http.ResponseWriter, r *http.Request, sc modelScope, id, where string) {
 	key := signInKey(sc, id, me(r))
-	fail := func(err error) { toModel(w, r, sc, id, "err", upperFirst(err.Error())) }
+	fail := func(err error) { s.toModel(w, r, sc, id, "err", upperFirst(err.Error())) }
 	switch r.PathValue("action") {
 	case "chatgpt-start":
 		gen := s.signInGen(sc, id) // before the model is read: a change after counts
@@ -166,11 +166,11 @@ func (s *Server) chatgptAction(w http.ResponseWriter, r *http.Request, sc modelS
 		}
 		s.sweepSignIns()
 		s.signIns.Store(key, pendingSignIn{attempt: a, url: u, gen: gen, account: c.Account, expires: time.Now().Add(signInTTL)})
-		toModel(w, r, sc, id, "msg", "Open the ChatGPT sign-in below, then paste back the address it ends on.")
+		s.toModel(w, r, sc, id, "msg", "Open the ChatGPT sign-in below, then paste back the address it ends on.")
 
 	case "chatgpt-cancel":
 		s.signIns.Delete(key)
-		toModel(w, r, sc, id, "msg", "The ChatGPT sign-in was cancelled.")
+		s.toModel(w, r, sc, id, "msg", "The ChatGPT sign-in was cancelled.")
 
 	case "chatgpt-finish":
 		cb, err := chatgpt.ParseCallback(r.FormValue("callback"))
@@ -243,7 +243,7 @@ func (s *Server) chatgptAction(w http.ResponseWriter, r *http.Request, sc modelS
 			fail(err)
 			return
 		}
-		toModel(w, r, sc, id, "msg", upperFirst(msg)+". Its reviews use that account's ChatGPT plan.")
+		s.toModel(w, r, sc, id, "msg", upperFirst(msg)+". Its reviews use that account's ChatGPT plan.")
 
 	case "chatgpt-signout":
 		msg, err := s.applyModels(r, sc, func(m *settings.Models) (string, error) {
@@ -260,7 +260,7 @@ func (s *Server) chatgptAction(w http.ResponseWriter, r *http.Request, sc modelS
 			fail(err)
 			return
 		}
-		toModel(w, r, sc, id, "msg", upperFirst(msg)+".")
+		s.toModel(w, r, sc, id, "msg", upperFirst(msg)+".")
 
 	default:
 		s.notFound(w, r)

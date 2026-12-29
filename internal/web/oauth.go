@@ -23,9 +23,9 @@ import (
 const oauthCookie = "prbot_oauth"
 
 // publicURL is the bot's address as people and GitHub see it.
-func (s *Server) publicURL(r *http.Request) string {
-	if u := s.bot.Settings().GitHub.PublicURL; u != "" && settings.CheckPublicURL(u) == nil {
-		return u
+func publicURL(st settings.Settings, r *http.Request) string {
+	if publicURLSet(st) {
+		return st.GitHub.PublicURL
 	}
 	scheme := "http"
 	if r.TLS != nil {
@@ -34,16 +34,22 @@ func (s *Server) publicURL(r *http.Request) string {
 	return scheme + "://" + r.Host
 }
 
-func (s *Server) callbackURL(r *http.Request) string { return s.publicURL(r) + "/auth/github/callback" }
+func callbackURL(st settings.Settings, r *http.Request) string {
+	return publicURL(st, r) + "/auth/github/callback"
+}
 
 // githubStart sends the browser to GitHub to sign in.
 func (s *Server) githubStart(w http.ResponseWriter, r *http.Request) {
-	st := s.bot.Settings()
-	if !st.GitHub.SignInOn() {
-		s.render(w, r, "login.html", page{Title: "Sign in", Err: "Sign in with GitHub isn't set up yet. An administrator has to add the App's client ID and secret in Settings.", D: s.loginData(r)})
+	st, err := s.bot.ReadSettings()
+	if err != nil {
+		s.unreadable(w, "read the settings", err)
 		return
 	}
 	next := safeNext(r.URL.Query().Get("next"))
+	if !st.GitHub.SignInOn() {
+		s.render(w, r, "login.html", page{Title: "Sign in", Err: "Sign in with GitHub isn't set up yet. An administrator has to add the App's client ID and secret in Settings.", D: s.loginData(next)})
+		return
+	}
 	if pub, err := url.Parse(st.GitHub.PublicURL); err == nil && pub.Host != "" && !strings.EqualFold(pub.Host, r.Host) &&
 		r.URL.Query().Get("hop") == "" {
 		// GitHub returns to the Public URL, and the browser only sends the
@@ -57,7 +63,7 @@ func (s *Server) githubStart(w http.ResponseWriter, r *http.Request) {
 	payload := fmt.Sprintf("%s|%d|%s", state, exp, base64.RawURLEncoding.EncodeToString([]byte(next)))
 	s.setCookie(w, r, oauthCookie, s.signed(payload), "/auth/github", 600)
 	web := github.WebBaseURL(st.GitHub.APIBaseURL)
-	http.Redirect(w, r, github.AuthorizeURL(web, st.GitHub.ClientID, s.callbackURL(r), state), http.StatusSeeOther)
+	http.Redirect(w, r, github.AuthorizeURL(web, st.GitHub.ClientID, callbackURL(st, r), state), http.StatusSeeOther)
 }
 
 // githubCallback finishes sign-in: it checks the state, trades the code for a
@@ -65,7 +71,7 @@ func (s *Server) githubStart(w http.ResponseWriter, r *http.Request) {
 // then discards the token.
 func (s *Server) githubCallback(w http.ResponseWriter, r *http.Request) {
 	fail := func(msg string) {
-		s.render(w, r, "login.html", page{Title: "Sign in", Err: msg, D: s.loginData(r)})
+		s.render(w, r, "login.html", page{Title: "Sign in", Err: msg, D: s.loginData("/")})
 	}
 	q := r.URL.Query()
 	c, err := r.Cookie(oauthCookie)
@@ -92,11 +98,16 @@ func (s *Server) githubCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	st := s.bot.Settings()
+	st, err := s.bot.ReadSettings()
+	if err != nil {
+		s.log.Error("GitHub sign-in: read the settings", "err", err)
+		fail(signInFailed)
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 	defer cancel()
 	token, err := github.ExchangeCode(ctx, github.WebBaseURL(st.GitHub.APIBaseURL), st.GitHub.ClientID, st.GitHub.ClientSecret,
-		q.Get("code"), s.callbackURL(r))
+		q.Get("code"), callbackURL(st, r))
 	// What went wrong is logged, not shown: anyone can sign in, and the
 	// error can name internal hosts.
 	if err != nil {
@@ -153,7 +164,7 @@ func (s *Server) githubCallback(w http.ResponseWriter, r *http.Request) {
 	s.store.Log("info", "", 0, fmt.Sprintf("@%s signed in with GitHub", u.Login))
 	s.issueSession(w, r, u.ID, u.Epoch)
 	if len(notes) > 0 {
-		redirectMsg(w, r, next, strings.Join(notes, " "))
+		s.redirectMsg(w, withViewer(r, &viewer{ID: u.ID}), next, strings.Join(notes, " "))
 		return
 	}
 	http.Redirect(w, r, next, http.StatusSeeOther)
@@ -200,7 +211,17 @@ func (s *Server) checkCleanStop() error {
 // Close is called once the server has stopped taking requests. It records a
 // clean stop, unless sessions are still waiting to be ended in the database:
 // then the next start ends every session instead (see checkCleanStop).
+//
+// Requests cut off by closing their connections may still be finishing. They
+// get a moment; one that takes longer could yet have sessions to end, so the
+// next start then ends every session too.
 func (s *Server) Close() error {
+	for deadline := time.Now().Add(s.closeWait); s.active.Load() > 0; time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			s.log.Warn("stopping with requests still being answered; the next start ends every session")
+			return nil
+		}
+	}
 	busy := false
 	s.retrying.Range(func(any, any) bool { busy = true; return false })
 	if busy {
@@ -303,7 +324,12 @@ func (s *Server) retryEndOnce(id int64, login string) bool {
 // that can. An error means the access couldn't be updated; the caller must
 // not sign the person in.
 func (s *Server) syncMemberships(ctx context.Context, uc *github.UserClient, u *store.User) ([]string, error) {
-	st := s.bot.Settings()
+	// Not the defaults if they can't be read: an empty allow-list would let
+	// this give access to an organization the stored one excludes.
+	st, err := s.bot.ReadSettings()
+	if err != nil {
+		return nil, fmt.Errorf("read the settings: %w", err)
+	}
 	var notes []string
 	insts, err := uc.Installations(ctx)
 	if err != nil {

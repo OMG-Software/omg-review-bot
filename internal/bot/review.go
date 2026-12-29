@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
+	"maps"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -63,6 +66,13 @@ type finding struct {
 	// file is in the repository, in the PR or not (see recheckHeld). Set by
 	// the bot, never taken from a model.
 	Repo bool `json:"repo,omitempty"`
+	// Posted: already posted, in the body of an earlier review, and serious
+	// enough to hold back approval. It has no thread, so it's kept with the
+	// held findings and counts until a review finds it fixed.
+	Posted bool `json:"posted,omitempty"`
+	// Code is the line of code the finding was made on, where known, so a
+	// check of a large file can tell that it's still there.
+	Code string `json:"code,omitempty"`
 }
 
 // keepOutsideRank is the least severe level (as a rank) at which a
@@ -107,7 +117,55 @@ func (b *Bot) handleReview(ctx context.Context, j job) {
 	defer b.releaseReplies(j)
 	// Before prMu: the queued comment may still be being posted.
 	qn := b.takeQueued(ctx, j)
+	r, otherwise := b.startReview(ctx, j, qn)
+	if r == nil {
+		otherwise()
+		return
+	}
+	b.setStep(ctx, r.pr, Progress{Phase: "Getting the diff ready"}, "Reviewing %s#%d", r.pr.Repo, r.pr.Number)
+	fetchedPull, err := b.runReview(ctx, r, qn)
+	var partial *partialReview
+	if errors.As(err, &partial) {
+		// Posted, with files left out: scheduled in settleReview, not a failure.
+	} else if err != nil && superseded(ctx) {
+		err = errSuperseded // whatever the cancelled calls failed with
+	}
+	b.settleReview(ctx, j, r, fetchedPull, err)
+	if qn != nil && !qn.claimed {
+		// The review stopped before it could take the comment over (GitHub
+		// unreachable, say, or the PR closed); the status says whether it will
+		// be retried.
+		switch cur, getErr := b.store.GetPR(j.repo, j.number); {
+		case errors.Is(err, errSkip):
+			b.closeQueued(qn, "The pull request was closed before the review started.")
+		case errors.Is(err, errAlreadyReviewed):
+			b.closeQueued(qn, "This commit has already been reviewed.")
+		case getErr != nil:
+			// Whether it will be retried isn't known, so it isn't said.
+			b.closeQueued(qn, "The review couldn't start.")
+		case cur != nil && cur.Status == "pending":
+			b.closeQueued(qn, "The review couldn't start. It will be tried again automatically.")
+		default:
+			b.closeQueued(qn, "The review couldn't start. It won't be retried until the next push, or until someone asks for a review in the bot.")
+		}
+	}
+}
+
+// startedReview is a review recorded as under way: the PR as it was then, the
+// settings that apply to it, and whether it was asked for by hand.
+type startedReview struct {
+	pr    *store.PR
+	st    settings.Settings
+	force bool
+}
+
+// startReview decides whether j's review goes ahead, and records it as under
+// way, with its attempt counted, before any of its work is done. With no
+// review, it returns nil and what is left to do instead (comments to edit or
+// post), which mustn't hold prMu.
+func (b *Bot) startReview(ctx context.Context, j job, qn *queuedNotice) (r *startedReview, otherwise func()) {
 	b.prMu.Lock()
+	defer b.prMu.Unlock()
 	pr, err := b.store.GetPR(j.repo, j.number)
 	manualRetry := pr != nil && pr.Status == "pending" && pr.ForceRetry
 	force := j.force || manualRetry
@@ -129,7 +187,6 @@ func (b *Bot) handleReview(ctx context.Context, j job) {
 	if err != nil || pr == nil || !pr.Open || pr.Status == "reviewing" || waiting || !allowedRepo(st, pr.Repo) ||
 		(j.force && pr.AccountID != j.account) || // the name passed to another account since it was asked for
 		(!force && (pr.Status != "pending" || !st.Review.Enabled)) {
-		b.prMu.Unlock()
 		// A review postponed by a policy error is queued again and edits the
 		// same comment, and one already under way owns it. Every other way of
 		// ending here is final for this job, so the comment says so.
@@ -137,25 +194,30 @@ func (b *Bot) handleReview(ctx context.Context, j job) {
 		case pr == nil:
 			// Unreadable or no longer tracked. If it's due again once it can be
 			// read, the new queued comment reuses this one.
-			b.closeQueued(qn, "The review couldn't start: the bot couldn't read this pull request's record.")
+			return nil, func() {
+				b.closeQueued(qn, "The review couldn't start: the bot couldn't read this pull request's record.")
+			}
 		case pr.Status == "reviewing" || waiting:
 		case policyErr && pr.Open && allowedRepo(st, pr.Repo) &&
 			((j.force && pr.AccountID == j.account) || // retryForced queues it again
 				(!j.force && pr.Status == "pending")): // enqueueDue does, once the policy reads
 		default:
-			b.closeQueued(qn, notReviewedReason(st, pr, j))
+			return nil, func() { b.closeQueued(qn, notReviewedReason(st, pr, j)) }
 		}
-		return
+		return nil, func() {}
 	}
 	if !force { // a review asked for by hand goes past the limit
 		if rounds, over := b.overRoundLimit(pr, st); over {
 			pr.Status = "limit"
 			_ = b.store.SavePR(pr)
-			b.prMu.Unlock()
 			b.logf("info", pr.Repo, pr.Number, "not reviewing %s: the bot has reviewed this PR %d times, its limit", short(pr.HeadSHA), rounds)
-			b.closeQueued(qn, "This pull request has reached the most reviews the bot posts automatically.")
-			b.announceLimit(ctx, st, pr, rounds)
-			return
+			return nil, func() {
+				b.closeQueued(qn, "This pull request has reached the most reviews the bot posts automatically.")
+				b.announceLimit(ctx, st, pr, rounds)
+				// An approval of an earlier commit doesn't stand for this one
+				// (see syncApproval).
+				b.enqueue(job{kind: jobReplies, repo: pr.Repo, number: pr.Number, org: pr.AccountID})
+			}
 		}
 	}
 	if q, full := b.dailyCapped(pr); full {
@@ -165,72 +227,96 @@ func (b *Bot) handleReview(ctx context.Context, j job) {
 			pr.ForceRetry = true
 		}
 		b.holdForDailyLimit(pr, q)
-		b.prMu.Unlock()
-		b.closeQueued(qn, "This organization has reached its daily review limit. The review will run automatically once there's room.")
-		b.announceDailyLimit(ctx, st, pr, q)
-		return
+		return nil, func() {
+			b.closeQueued(qn, "This organization has reached its daily review limit. The review will run automatically once there's room.")
+			b.announceDailyLimit(ctx, st, pr, q)
+		}
 	}
 	if until, paused := b.reviewPaused(st, pr.AccountID); paused {
 		// Every model is on an account at its usage limit: no request is sent,
 		// and this isn't an attempt. It runs again once the pause ends.
 		b.deferForPause(pr, force, until)
 		_ = b.store.SavePR(pr)
-		b.prMu.Unlock()
-		b.closeQueued(qn, "The model's usage limit is reached. The review will run automatically once it lifts.")
-		b.kickDue()
-		return
+		return nil, func() {
+			b.closeQueued(qn, "The model's usage limit is reached. The review will run automatically once it lifts.")
+			b.kickDue()
+		}
 	}
 	pr.Status = "reviewing"
 	pr.LastError = ""
 	pr.HeldAt = 0 // any place the daily limit kept for it is taken now
-	_ = b.store.SavePR(pr)
-	b.prMu.Unlock()
-
-	b.setStep(ctx, pr, Progress{Phase: "Getting the diff ready"}, "Reviewing %s#%d", pr.Repo, pr.Number)
-	fetchedPull, err := b.reviewPR(ctx, st, pr, qn, force)
-	var partial *partialReview
-	if errors.As(err, &partial) {
-		// Posted, with files left out: scheduled below, not a failure.
-	} else if err != nil && superseded(ctx) {
-		err = errSuperseded // whatever the cancelled calls failed with
-	}
-	if qn != nil && !qn.claimed {
-		// The review stopped before it could take the comment over (GitHub
-		// unreachable, say, or the PR closed); the status below says whether
-		// it will be retried.
-		defer func() {
-			switch cur, getErr := b.store.GetPR(j.repo, j.number); {
-			case errors.Is(err, errSkip):
-				b.closeQueued(qn, "The pull request was closed before the review started.")
-			case errors.Is(err, errAlreadyReviewed):
-				b.closeQueued(qn, "This commit has already been reviewed.")
-			case getErr != nil:
-				// Whether it will be retried isn't known, so it isn't said.
-				b.closeQueued(qn, "The review couldn't start.")
-			case cur != nil && cur.Status == "pending":
-				b.closeQueued(qn, "The review couldn't start. It will be tried again automatically.")
-			default:
-				b.closeQueued(qn, "The review couldn't start. It won't be retried until the next push, or until someone asks for a review in the bot.")
+	countAttempt(pr)
+	if err := b.store.SavePR(pr); err != nil {
+		// Unrecorded, it would be reviewed again and again, each time at the
+		// model's cost. The stored PR is as it was, so it's still due.
+		b.storeFailed("review start", err)
+		return nil, func() {
+			if j.force {
+				b.closeQueued(qn, "The review couldn't start: the bot couldn't record it. Please ask again later.")
+				return
 			}
-		}()
+			b.closeQueued(qn, "The review couldn't start: the bot couldn't record it. It will be tried again automatically.")
+		}
 	}
+	b.storeWrote()
+	return &startedReview{pr: pr, st: st, force: force}, nil
+}
 
+// runReview does the work of a started review. A panic in it is the review's
+// failure, so how it ended is still recorded.
+func (b *Bot) runReview(ctx context.Context, r *startedReview, qn *queuedNotice) (fetched *github.PullRequest, err error) {
+	defer b.recovered(r.pr.Repo, r.pr.Number, "the review", &err)
+	covered, err := b.confirmPosted(ctx, r.st, r.pr)
+	if err != nil {
+		return nil, err
+	}
+	// Once its review turns out to have been posted, one asked for by hand
+	// has what it asked for.
+	return b.reviewPR(ctx, r.st, r.pr, qn, r.force && !covered)
+}
+
+// settleReview records how the review r ended: err is what it failed with (or
+// how else it ended), and fetchedPull the PR as it was fetched for it.
+func (b *Bot) settleReview(ctx context.Context, j job, r *startedReview, fetchedPull *github.PullRequest, err error) {
+	pr, st, force := r.pr, r.st, r.force
+	gaveUp := false
+	defer func() { // once prMu is free
+		if gaveUp {
+			// An approval of an earlier commit doesn't stand for the one that
+			// couldn't be reviewed (see syncApproval).
+			b.enqueue(job{kind: jobReplies, repo: pr.Repo, number: pr.Number, org: pr.AccountID})
+		}
+	}()
 	b.prMu.Lock()
 	defer b.prMu.Unlock()
 	cur, _ := b.store.GetPR(j.repo, j.number)
 	if cur == nil || cur.AccountID != pr.AccountID {
 		// Gone, or the name passed to another account while reviewing: this
-		// result isn't that PR's.
+		// result isn't that PR's. (If it only couldn't be read, it's still
+		// "reviewing", and settleLeftReviews finds it.)
 		return
 	}
+	var partial *partialReview
+	if !errors.As(err, &partial) && err != nil && stopping(ctx) {
+		// The bot is stopping. Not a failure: the review starts again when the
+		// bot does, unless Shutdown has put it back already.
+		if cur.Status == "reviewing" {
+			b.putBack(cur, force)
+			b.saveOutcome(cur)
+		}
+		return
+	}
+	defer b.clearInterrupted(cur)
 	cur.Status = "" // leave "reviewing" so recompute can decide
 	cur.ForceRetry = false
 	switch {
 	case errors.Is(err, errSkip):
+		uncountAttempt(cur)
 		b.recompute(cur, st)
 	case errors.Is(err, errSuperseded):
 		// Not a failure: the new commit is due (after its debounce), and a
 		// review asked for by hand is still asked for.
+		uncountAttempt(cur)
 		cur.ForceRetry = force && cur.Open
 		b.recompute(cur, st)
 		b.logf("info", cur.Repo, cur.Number, "review stopped: a newer commit (%s) was pushed", short(cur.HeadSHA))
@@ -263,33 +349,39 @@ func (b *Bot) handleReview(ctx context.Context, j job) {
 		// A usage limit, not a failure of this review: no attempt is counted,
 		// and the review is due again when the account's pause ends.
 		until, _ := pauseUntil(err)
+		uncountAttempt(cur)
 		cur.ForceRetry = force && cur.Open
 		b.deferForPause(cur, force, until)
+	case errors.Is(err, errNotRecorded):
+		// The store's failure, not this review's, and it cost no model call.
+		uncountAttempt(cur)
+		cur.ForceRetry = force && cur.Open
+		b.recompute(cur, st)
+		cur.LastError = errNotRecorded.Error()
 	case err != nil && !errors.Is(err, errAlreadyReviewed):
-		cur.LastError = err.Error()
-		if cur.AttemptSHA != cur.HeadSHA {
-			cur.AttemptSHA, cur.Attempts = cur.HeadSHA, 0
-		}
-		cur.Attempts++
-		if cur.Attempts < maxAttempts {
-			cur.Status = "pending"
-			cur.ForceRetry = force && cur.Open
-			cur.NotBefore = time.Now().Add(time.Duration(cur.Attempts*cur.Attempts) * 2 * time.Minute).Unix()
+		if failAttempt(cur, force, err.Error()) {
 			b.logf("warn", cur.Repo, cur.Number, "review failed (attempt %d/%d, will retry): %v", cur.Attempts, maxAttempts, err)
 		} else {
-			cur.Status = "error"
+			gaveUp = true
 			b.logf("error", cur.Repo, cur.Number, "review failed after %d attempts: %v", cur.Attempts, err)
 		}
 	default:
 		head := fetchedPull.Head.SHA
 		b.syncHead(cur, pr, fetchedPull)
 		cur.ReviewedSHA = head
+		if base := fetchedPull.Base.Ref; cur.BaseRef != "" && cur.BaseRef != base {
+			if newerOnGitHub(cur.GHUpdatedAt, fetchedPull.UpdatedAt) {
+				cur.ReviewedSHA = "" // moved to another base meanwhile: due again
+			} else {
+				cur.BaseRef = base // the tracker hasn't caught up with the review
+			}
+		}
 		cur.Attempts = 0
 		cur.LastError = ""
 		cur.Status = "reviewed"
 		b.recompute(cur, st) // the head may have moved while we were reviewing
 	}
-	_ = b.store.SavePR(cur)
+	b.saveOutcome(cur)
 	// The run loop may be asleep until a deadline worked out before this
 	// one (a retry, say) existed.
 	b.kickDue()
@@ -437,8 +529,19 @@ type batch struct {
 type plan struct {
 	files    map[string]*diff.File
 	batches  []batch
-	skipped  []string
+	skipped  []string // for the review's text: each file left out, and why
 	reviewed int
+	// left is the files left out, for the record: the next review covers them,
+	// and those that hold back approval are why this one can't approve.
+	// Deleted files, and emptied ones, aren't in it: there's nothing to show.
+	left []store.SkippedFile
+}
+
+// skip leaves path out of the plan. holds: nobody chose to leave it out, so
+// the review can't approve.
+func (p *plan) skip(path, why string, holds bool) {
+	p.skipped = append(p.skipped, path+" ("+why+")")
+	p.left = append(p.left, store.SkippedFile{Path: path, Holds: holds})
 }
 
 // maxPartChars is the most diff one part carries, however much room the model
@@ -468,17 +571,19 @@ func buildPlan(st settings.Settings, files []github.PRFile, budget int) plan {
 			p.skipped = append(p.skipped, f.Filename+" (deleted)")
 			continue
 		case matchAny(ignore, f.Filename):
-			p.skipped = append(p.skipped, f.Filename+" (ignored by pattern)")
+			p.skip(f.Filename, "ignored by pattern", false)
 			continue
 		case f.Patch == "":
 			why := f.NoDiff
 			if why == "" {
 				why = "binary or too large for a diff"
 			}
-			p.skipped = append(p.skipped, f.Filename+" ("+why+")")
+			// Unchanged: renamed, or given other permissions. An image or a
+			// font holds nothing a model could review.
+			p.skip(f.Filename, why, why != noDiffUnchanged && !(why == noDiffBinary && isMedia(f.Filename)))
 			continue
 		case p.reviewed >= st.Review.MaxFiles:
-			p.skipped = append(p.skipped, f.Filename+" (file limit reached)")
+			p.skip(f.Filename, noDiffLimit, true)
 			continue
 		}
 		df := diff.Parse(f.Filename, f.Patch)
@@ -495,20 +600,26 @@ func buildPlan(st settings.Settings, files []github.PRFile, budget int) plan {
 		}
 		cur, has := header, false
 		var spans []span
+		whole := true
+		const continued = "(continued)\n"
 		for i := range df.Hunks {
-			ht := df.Hunks[i].Render()
-			if len(header)+len(ht) > budget {
-				ht = textutil.Truncate(ht, budget-len(header)-64) + "\n(hunk truncated)\n"
+			pieces, all := splitHunk(df.Hunks[i], budget-len(header)-len(continued))
+			whole = whole && all
+			for _, h := range pieces {
+				ht := h.Render()
+				if has && len(cur)+len(ht) > soft {
+					units = append(units, unit{f.Filename, cur, spans})
+					cur, has, spans = header+continued, false, nil
+				}
+				cur += ht
+				has = true
+				if sp, ok := hunkSpan(h); ok {
+					spans = append(spans, sp)
+				}
 			}
-			if has && len(cur)+len(ht) > soft {
-				units = append(units, unit{f.Filename, cur, spans})
-				cur, has, spans = header+"(continued)\n", false, nil
-			}
-			cur += ht
-			has = true
-			if sp, ok := hunkSpan(df.Hunks[i]); ok {
-				spans = append(spans, sp)
-			}
+		}
+		if !whole {
+			p.skip(f.Filename, "in part: a line is too long to show whole", true)
 		}
 		if has {
 			units = append(units, unit{f.Filename, cur, spans})
@@ -532,7 +643,47 @@ func buildPlan(st settings.Settings, files []github.PRFile, budget int) plan {
 	if cur.text != "" {
 		p.batches = append(p.batches, cur)
 	}
+	// The files that hold back approval are named first: the list in the
+	// review's text ends somewhere.
+	held := map[string]bool{}
+	for _, f := range p.left {
+		held[f.Path] = held[f.Path] || f.Holds
+	}
+	sort.SliceStable(p.skipped, func(i, j int) bool {
+		name := func(s string) string { return s[:strings.LastIndex(s, " (")] }
+		return held[name(p.skipped[i])] && !held[name(p.skipped[j])]
+	})
 	return p
+}
+
+// splitHunk cuts a hunk into pieces that each render to at most room
+// characters, between lines. whole is false when one line alone is longer:
+// it's cut, and says so.
+func splitHunk(h diff.Hunk, room int) (pieces []diff.Hunk, whole bool) {
+	if len(h.Render()) <= room {
+		return []diff.Hunk{h}, true
+	}
+	whole = true
+	cur, size := diff.Hunk{Header: h.Header}, len(h.Header)+1
+	for _, l := range h.Lines {
+		n := len(l.Render())
+		if most := room - len(h.Header) - 1; n > most {
+			const note = " (the rest of this line is not shown)"
+			l.Text = textutil.Truncate(l.Text, max(0, len(l.Text)-(n-most)-len(note)-len("…"))) + note
+			if n = len(l.Render()); n > most { // escapes make a line longer than its text
+				l.Text = note
+				n = len(l.Render())
+			}
+			whole = false
+		}
+		if len(cur.Lines) > 0 && size+n > room {
+			pieces = append(pieces, cur)
+			cur, size = diff.Hunk{Header: h.Header}, len(h.Header)+1
+		}
+		cur.Lines = append(cur.Lines, l)
+		size += n
+	}
+	return append(pieces, cur), whole
 }
 
 // addFileContents gives each part the full contents of its changed files at
@@ -661,9 +812,10 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 	}
 
 	rec := &store.Review{Repo: pr.Repo, Number: pr.Number, HeadSHA: head, Model: labels(lcs), Skill: sk.Name,
-		Status: "running", StartedAt: time.Now().Unix(), AccountID: pr.AccountID, OwnModel: st.OwnModels != 0}
-	if id, err := b.store.CreateReview(rec); err == nil {
-		rec.ID = id
+		Status: "running", StartedAt: time.Now().Unix(), AccountID: pr.AccountID, OwnModel: st.OwnModels != 0, BaseRef: gp.Base.Ref}
+	if rec.ID, err = b.store.CreateReview(rec); err != nil {
+		b.storeFailed("review record", err)
+		return nil, fmt.Errorf("%w: %v", errNotRecorded, err)
 	}
 	ctx = withCallTag(ctx, callTag{kind: store.CallReview, accountID: pr.AccountID, reviewID: rec.ID})
 	notice := reviewNotice{head: head, model: rec.Model, skill: sk.Name, started: time.Unix(rec.StartedAt, 0)}
@@ -677,11 +829,22 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 	// reviewable and a push C, C is compared with A, not B.
 	//
 	// lastUnreviewed is what that review did not reach, if it was a partial
-	// one (see partialReview): this review covers those files too.
+	// one (see partialReview), and lastLeft what it left out besides: this
+	// review covers those files too.
+	//
+	// A review made against another base branch looked at another change, and
+	// one of a list of files that GitHub cut short doesn't know which it
+	// missed. So does one from before these were recorded (its BaseRef is
+	// empty). After one of those, this one covers everything: startOver.
 	var lastPosted string
-	var lastUnreviewed []string
+	var lastUnreviewed, lastLeft []string
+	startOver := false
 	if rv, err := b.store.LatestPostedReview(pr.AccountID, pr.Repo, pr.Number); err == nil && rv != nil {
 		notice.rereview, lastPosted, lastUnreviewed = true, rv.HeadSHA, rv.Unreviewed
+		startOver = rv.BaseRef != gp.Base.Ref || slices.Contains(rv.Skipped, unlistedFiles)
+		for _, f := range rv.Skipped {
+			lastLeft = append(lastLeft, f.Path)
+		}
 	}
 	var noticeID int64
 	if qn != nil {
@@ -732,9 +895,10 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 			// Same count handleReview uses to decide on a retry, from the PR
 			// as stored now: pr is from before the fetch, and a push since
 			// may have changed the head the attempts are counted against.
+			// This attempt was counted as the review started.
 			attempts := 1
 			if cur, _ := b.store.GetPR(pr.Repo, pr.Number); cur != nil && cur.AttemptSHA == cur.HeadSHA {
-				attempts += cur.Attempts
+				attempts = max(cur.Attempts, 1)
 			}
 			b.updateNotice(cl, pr, noticeID, notice.failedBody(attempts < maxAttempts))
 		}
@@ -755,24 +919,22 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 		case err != nil:
 			rec.Status, rec.Error = "error", err.Error()
 		}
-		if rec.ID != 0 {
-			_ = b.store.UpdateReview(rec)
-		}
+		b.saveReview(rec)
 	}()
+	defer b.recovered(pr.Repo, pr.Number, "the review", &err) // before the above, which then sees the error
 
-	files, err := cl.PullFiles(ctx, pr.Repo, pr.Number)
+	files, err := b.pullFiles(ctx, cl, pr, gp)
 	if err != nil {
-		return nil, fmt.Errorf("list PR files: %w", err)
+		return nil, err
 	}
 	b.fillPatches(ctx, cl, st, pr, files, gp.Base.SHA, head)
-	existing, err := cl.ReviewComments(ctx, pr.Repo, pr.Number)
-	if err != nil {
-		return nil, fmt.Errorf("list review comments: %w", err)
-	}
 	login := b.BotLogin()
-	mine := botRoots(existing, login)
-	threads, threadsKnown := b.loadBotThreads(ctx, cl, pr, mine)
-	noteReplies(threads, existing, login)
+	found, err := b.loadThreads(ctx, cl, pr, login)
+	if err != nil {
+		return nil, err
+	}
+	threads, threadsKnown := found.threads, found.known
+	noteReplies(threads, found.comments, login)
 
 	// Context budget: the skill gets up to 35% of the input window and the
 	// diff gets what's left after the system prompt and PR header.
@@ -869,7 +1031,7 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 	// findings stand.
 	resuming := lastPosted == head && len(lastUnreviewed) > 0
 	var scope *reviewScope
-	if len(p.batches) > 0 && (!force || resuming) && lastPosted != "" {
+	if len(p.batches) > 0 && (!force || resuming) && lastPosted != "" && !startOver {
 		switch {
 		case lastPosted != head:
 			if scope = b.changedSince(ctx, cl, pr, lastPosted, head); scope != nil {
@@ -879,9 +1041,14 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 			// The same commit, after a partial review: only what it left out.
 			scope = &reviewScope{since: head, files: map[string]*changedLines{}, resumes: true}
 		}
-		// What a partial review left out counts whole, whatever changed since.
+		// What the last review left out counts whole, whatever changed since:
+		// what a partial one did not reach, and what was past a limit or had no
+		// diff then, or matched a pattern that is gone.
 		if scope != nil {
-			for _, path := range lastUnreviewed {
+			for _, path := range append(append([]string{}, lastUnreviewed...), lastLeft...) {
+				if c, ok := scope.files[path]; ok && c.whole {
+					continue
+				}
 				if _, ok := p.files[path]; ok {
 					scope.files[path] = &changedLines{whole: true}
 					scope.carried++
@@ -910,6 +1077,9 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 		rec.PromptTokens += vu.usage.PromptTokens
 		rec.CompletionTokens += vu.usage.CompletionTokens
 	}
+	// After the fix check, so that a finding it has just closed is posted again
+	// if this review still makes it.
+	mine := found.reported()
 
 	if len(p.batches) == 0 {
 		rec.Status = "nothing to review"
@@ -923,20 +1093,36 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 		if err != nil {
 			return nil, err
 		}
-		if threadsKnown {
-			// No review is posted, but the fix check may have resolved what
-			// the bot's change request was about (say, by the PR deleting the
-			// file), and nothing else would lift it: syncApproval only acts
-			// on a commit the bot posted a review for.
-			b.dismissStanding(ctx, st, cl, pr, login, standing{
-				liftRequest: countOpen(st.Review.RequestChangesLevel, threads) == 0 && countFindings(st.Review.RequestChangesLevel, heldLeft) == 0 && pr.ReviewedSHA != "",
-			}, nil)
+		if pr.ReviewedSHA == "" && !notice.rereview {
+			return gp, nil // nothing of the bot's can be standing
 		}
+		// No review is posted, but the fix check may have resolved what the
+		// bot's change request was about (say, by the PR deleting the file),
+		// and nothing else would lift it: syncApproval only acts on a commit
+		// the bot posted a review for. Nor would anything else withdraw an
+		// approval of an earlier commit when this one has files the bot should
+		// have reviewed and couldn't.
+		var stand standing
+		if threadsKnown {
+			stand.liftRequest = found.open(st.Review.RequestChangesLevel) == 0 && countFindings(st.Review.RequestChangesLevel, heldLeft) == 0
+		}
+		if n := holding(p.left); st.Review.ApprovalOn() && (n > 0 || github.FilesCut(files)) {
+			stand.withdrawApproval = true
+			stand.why = "Commits were pushed since this approval with files that I couldn't review."
+		}
+		b.dismissStanding(ctx, st, cl, pr, login, stand, nil)
 		return gp, nil
 	}
 
-	// Findings an earlier review held back go first, where they still apply.
-	carried, hu, err := b.recheckHeld(ctx, st, aux, cl, rt, pr, head, files, &raw)
+	// Findings an earlier review held back go first, where they still apply,
+	// and with them those whose comments are gone.
+	if threadsKnown {
+		if err := b.holdLost(pr, found); err != nil {
+			return nil, err
+		}
+	}
+	cov := coverage{whole: scope == nil, byHand: scope == nil && force}
+	carried, leftToReview, hu, err := b.recheckHeld(ctx, st, aux, cl, rt, pr, head, files, cov, &raw)
 	rec.PromptTokens += hu.PromptTokens
 	rec.CompletionTokens += hu.CompletionTokens
 	if err != nil {
@@ -956,6 +1142,7 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			defer b.recovered(pr.Repo, pr.Number, "a model's review", &passes[k].err)
 			passes[k] = b.reviewPass(ctx, st, pr, lc, len(lcs) > 1, p, reviewInputs{rt: rt.fork(), system: system, header: header,
 				mine: mine, seed: carried, scope: scope, listRoom: listRoom, toolRoom: toolRoom, mapRoom: budget})
 		}()
@@ -1030,7 +1217,11 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 	if partial != nil {
 		partial.followUp = followUpLine(force, round, st.Review.MaxRounds)
 	}
-	inline, notes, held, dropped := prepareFindings(st, p, append(carried, collateFindings(p, lists)...), mine, limit)
+	if partial != nil {
+		carried = append(carried, leftToReview...) // it may not have got to them
+	}
+	still, all := stillOpen(p, carried, collateFindings(p, lists))
+	inline, notes, held, dropped := prepareFindings(st, p, all, mine, limit)
 	var summary string
 	switch {
 	case len(summaries) == 0 && !scope.touchesPlan(p):
@@ -1055,19 +1246,38 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 	// open; otherwise approve when nothing at or above the approval level is:
 	// no unresolved earlier thread and no new finding.
 	// Held findings count too: they're real, just not posted yet.
+	// So do those that an earlier review's text listed and that still apply.
 	open := func(level string) int {
-		return countOpen(level, threads) + countFindings(level, inline) + countFindings(level, notes) + countFindings(level, held)
+		return found.open(level) + countFindings(level, inline) + countFindings(level, notes) + countFindings(level, held) + countFindings(level, still)
 	}
 	blocking, requesting := open(st.Review.ApprovalLevel), open(st.Review.RequestChangesLevel)
 	event := reviewEvent(st, blocking, requesting)
-	if partial != nil && event == "APPROVE" {
-		event = "COMMENT" // files were not reviewed: never an approval
+	// Nothing found isn't enough to approve: the review must have seen every
+	// file, and be of the pull request as it is now.
+	withheld := ""
+	if event == "APPROVE" {
+		switch n := holding(p.left); {
+		case partial != nil:
+			withheld = "files were not reviewed."
+		case github.FilesCut(files):
+			withheld = fmt.Sprintf("GitHub lists only the first %d files of this pull request, so I couldn't review the rest.", len(files))
+		case n > 0:
+			withheld = fmt.Sprintf("%d changed file(s) couldn't be reviewed in full. They are the first ones listed under *Files not reviewed* below. "+
+				"If files like these don't need a review, add them to the ignored files in the review settings.", n)
+		case !threadsKnown:
+			withheld = "I couldn't read which review threads are resolved."
+		default:
+			withheld = b.moved(postCtx, cl, pr, head, gp.Base.Ref)
+		}
+		if withheld != "" {
+			event = "COMMENT"
+		}
 	}
 	// The review is called what the notice that links to it calls it: a
 	// re-review once the bot has posted one. pr.ReviewedSHA can't say so: it's
 	// set for a PR first seen as a baseline, with no review posted, and equals
 	// the head when a review of the same commit is asked for by hand.
-	ri := reviewInfo{summary: summary, head: head, inline: inline, notes: notes, held: held, plan: p, dropped: dropped,
+	ri := reviewInfo{summary: summary, head: head, inline: inline, notes: notes, held: held, still: still, plan: p, dropped: dropped,
 		model: rec.Model, skill: sk.Name, rereview: notice.rereview, fixed: fixed,
 		round: round, maxRounds: st.Review.MaxRounds, maxComments: limit, partial: partial}
 	if scope != nil {
@@ -1076,13 +1286,22 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 		}
 		ri.carried = scope.carried
 	}
+	// Recorded before it's posted, for a review that turns out to have reached
+	// GitHub though the bot stopped before it heard so (see confirmPosted).
+	rec.Skipped = p.left
+	if github.FilesCut(files) {
+		rec.Skipped = append(slices.Clone(rec.Skipped), unlistedFiles)
+	}
 	post := func(ri reviewInfo, event string) (*github.Review, []github.DraftComment, error) {
-		ri.verdict = verdictLine(st, event, blocking, requesting)
+		ri.verdict = verdictLine(st, event, blocking, requesting, withheld)
 		drafts := make([]github.DraftComment, 0, len(ri.inline))
 		for _, f := range ri.inline {
 			drafts = append(drafts, github.DraftComment{Path: f.Path, Line: f.Line, Side: "RIGHT", Body: commentBody(f)})
 		}
 		req := github.ReviewRequest{CommitID: head, Body: reviewBody(ri), Event: event, Comments: drafts}
+		if err := b.markPosting(rec, ri, event); err != nil {
+			return nil, nil, err
+		}
 		rv, err := cl.CreateReview(postCtx, pr.Repo, pr.Number, req)
 		return rv, drafts, err
 	}
@@ -1095,11 +1314,21 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 	if err != nil {
 		return nil, fmt.Errorf("read the findings held for this review: %w", err)
 	}
-	keep := held
-	for _, f := range append(append([]finding{}, ri.inline...), ri.notes...) {
+	// So do the notes that hold back approval: posted, they have no thread, and
+	// stay with the held findings.
+	keep := append(append([]finding{}, held...), still...)
+	for _, f := range ri.inline {
 		if f.Seen != "" {
-			keep = append(keep[:len(keep):len(keep)], f)
+			keep = append(keep, f)
 		}
+	}
+	for _, f := range ri.notes {
+		if f.Seen != "" || holdsBack(st, f.Severity) {
+			keep = append(keep, f)
+		}
+	}
+	for i := range keep {
+		keep[i].Code = codeAt(p, keep[i])
 	}
 	if err := b.saveHeld(pr, head, keep); err != nil {
 		return nil, fmt.Errorf("keep %d finding(s) for the next review: %w", len(held), err)
@@ -1125,18 +1354,40 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 		}
 		return nil, fmt.Errorf("post review: %w", err)
 	}
-	if len(keep) > len(held) {
-		// Posted now, so only the findings this review held back stay.
-		if err := b.saveHeld(pr, head, held); err != nil {
-			b.logf("warn", pr.Repo, pr.Number, "could not drop the held findings this review posted, so the next review checks them again: %v", err)
+	b.recordPosted(pr, head, drafts)
+	b.recordVerdict(pr, rv.ID, event)
+	// Posted now, so only the findings this review held back stay, and the
+	// serious ones in its body or an earlier one's.
+	keep = append(append([]finding{}, held...), still...)
+	for _, f := range ri.notes {
+		if holdsBack(st, f.Severity) {
+			f.Posted = true
+			// On a file the PR doesn't change, it stands while the repository
+			// has that file.
+			f.Repo = f.Repo || p.files[f.Path] == nil && f.Path != "" && !prFileStatus(files).inPR(f.Path)
+			keep = append(keep, f)
 		}
+	}
+	for i := range keep {
+		keep[i].Code = codeAt(p, keep[i])
+	}
+	if err := b.saveHeld(pr, head, keep); err != nil {
+		b.logf("warn", pr.Repo, pr.Number, "could not drop the held findings this review posted, so the next review checks them again: %v", err)
 	}
 	// A change request can only be standing if the bot reviewed the PR before,
 	// so a first review skips listing the reviews just to find none.
+	//
+	// An approval of an earlier commit doesn't stand for this one when this
+	// one isn't approved.
+	why := ""
+	if blocking == 0 && withheld != "" {
+		why = "Not approved any more: " + withheld
+	}
 	b.dismissStanding(postCtx, st, cl, pr, login, standing{
-		withdrawApproval: st.Review.ApprovalOn() && blocking > 0, blocking: blocking,
+		withdrawApproval: st.Review.ApprovalOn() && (blocking > 0 || why != ""), blocking: blocking, why: why,
 		// A partial review hasn't looked at everything, so it doesn't lift a request.
-		liftRequest: requesting == 0 && event != "APPROVE" && pr.ReviewedSHA != "" && partial == nil,
+		// Nor does one that couldn't tell which threads are open.
+		liftRequest: requesting == 0 && event != "APPROVE" && notice.rereview && partial == nil && threadsKnown,
 	}, nil)
 	rec.GHReviewID, rec.URL = rv.ID, rv.HTMLURL
 	rec.Summary, rec.Comments, rec.Notes, rec.Status = summary, len(drafts), len(ri.notes), "posted"
@@ -1160,6 +1411,84 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 		return gp, partial
 	}
 	return gp, nil
+}
+
+// stableReads is how often a review reads the list of files, at most, for one
+// that the pull request didn't change under.
+const stableReads = 4
+
+// pullFiles lists the files of gp, the pull request as the review read it.
+// GitHub lists the files of whatever the head is at that moment, not of a
+// commit, so the pull request is read again afterwards: if it isn't as it was
+// before, the list may be another commit's, even if the head is the same again.
+// A new head or base branch ends the review, as a push does.
+func (b *Bot) pullFiles(ctx context.Context, cl *github.Client, pr *store.PR, gp *github.PullRequest) ([]github.PRFile, error) {
+	before := gp
+	for range stableReads {
+		files, err := cl.PullFiles(ctx, pr.Repo, pr.Number)
+		if err != nil {
+			return nil, fmt.Errorf("list PR files: %w", err)
+		}
+		after, err := cl.Pull(ctx, pr.Repo, pr.Number)
+		if err != nil {
+			return nil, fmt.Errorf("fetch PR: %w", err)
+		}
+		if after.Head.SHA != gp.Head.SHA || after.Base.Ref != gp.Base.Ref {
+			return nil, errSuperseded
+		}
+		if after.UpdatedAt == before.UpdatedAt {
+			return files, nil
+		}
+		before = after
+	}
+	return nil, errors.New("the pull request kept changing while its files were listed")
+}
+
+// stillOpen parts the findings carried over from earlier reviews from the ones
+// to post. still are those already posted in a review's body, which aren't
+// posted again; one of them that is now on a line of the diff is, since there
+// it gets a thread that people can resolve. A new finding that repeats one of
+// still isn't posted either, and counts at the more severe of the two levels.
+func stillOpen(p plan, carried, found []finding) (still, all []finding) {
+	for _, f := range carried {
+		df := p.files[f.Path]
+		if f.Posted && df != nil && !df.Valid(f.Line) {
+			_, near := df.Nearest(f.Line, 3)
+			if !near {
+				df = nil
+			}
+		}
+		if f.Posted && df == nil {
+			still = append(still, f)
+			continue
+		}
+		if f.Posted {
+			f.Posted, f.Note = false, false
+		}
+		all = append(all, f)
+	}
+	for _, f := range found {
+		if !seenFinding(f, still) {
+			all = append(all, f)
+		}
+	}
+	return still, all
+}
+
+// codeAt is the line of the diff that f is on, or what f has already.
+func codeAt(p plan, f finding) string {
+	df := p.files[f.Path]
+	if df == nil {
+		return f.Code
+	}
+	for _, h := range df.Hunks {
+		for _, l := range h.Lines {
+			if l.New == f.Line && l.New > 0 {
+				return textutil.Truncate(l.Text, 500)
+			}
+		}
+	}
+	return f.Code
 }
 
 // reviewInputs is what every model's review of the diff shares.
@@ -1260,7 +1589,7 @@ func (b *Bot) reviewPass(ctx context.Context, st settings.Settings, pr *store.PR
 	// wide: the findings are from blastPass, which set their Repo itself.
 	take := func(out modelOutput, wide bool) (fresh int) {
 		for _, f := range out.Comments {
-			f.Seen, f.SeenPath, f.Note = "", "", false // set by the bot, not by the model
+			f.Seen, f.SeenPath, f.Note, f.Posted, f.Code = "", "", false, false, "" // set by the bot, not by the model
 			f.Repo = wide && f.Repo
 			written := f.Path
 			f, ok := normFinding(p, f)
@@ -1274,7 +1603,7 @@ func (b *Bot) reviewPass(ctx context.Context, st settings.Settings, pr *store.PR
 					continue
 				}
 			}
-			if isDuplicate(f, in.mine) {
+			if isDuplicate(st, f, in.mine) {
 				continue
 			}
 			if !in.scope.covers(f) {
@@ -1477,9 +1806,20 @@ func repoListing(t toolTree) (have map[string]bool, whole bool) {
 // if either has it, else matched by suffix onto a file of the diff (see
 // existingPaths). ok is false when neither has the file.
 func placeRepoPath(have map[string]bool, whole bool, p plan, f finding) (_ finding, ok bool) {
-	exact := cleanRepoPath(strings.Trim(strings.TrimSpace(f.Path), "`"))
+	if p.files[f.Path] != nil || have[f.Path] {
+		return f, true // exactly as written
+	}
+	exact := tidyPath(f.Path)
 	if _, inDiff := p.files[exact]; inDiff || have[exact] {
 		f.Path = exact
+		return f, true
+	}
+	if name := sameCleaned(maps.Keys(p.files), f.Path); name != "" {
+		f.Path = name
+		return f, true
+	}
+	if name := sameCleaned(maps.Keys(have), f.Path); name != "" {
+		f.Path = name
 		return f, true
 	}
 	// A path written as a diff names it ("a/foo.go", "b/foo.go").
@@ -1512,11 +1852,18 @@ func placeRepoPath(have map[string]bool, whole bool, p plan, f finding) (_ findi
 // rather than matched by suffix onto a file of the diff, and one on a file
 // the repository doesn't have is left out (ok false).
 func reReviewPath(ctx context.Context, rt *repoTools, p plan, f finding, raw *strings.Builder) (_ finding, ok bool) {
-	if exact := cleanRepoPath(strings.Trim(strings.TrimSpace(f.Path), "`")); p.files[exact] != nil {
+	if p.files[f.Path] != nil {
+		return f, true // exactly as written
+	}
+	have, whole := repoListing(rt.tree(ctx, rt.head))
+	if have[f.Path] {
+		f.Repo = true
+		return f, true
+	}
+	if exact := tidyPath(f.Path); p.files[exact] != nil {
 		f.Path = exact
 		return f, true
 	}
-	have, whole := repoListing(rt.tree(ctx, rt.head))
 	if f, ok = placeRepoPath(have, whole, p, f); !ok {
 		fmt.Fprintf(raw, "finding on %s left out: the repository has no such file\n", textutil.Truncate(f.Path, 200))
 		return f, false
@@ -1623,7 +1970,8 @@ func reviewEvent(st settings.Settings, blocking, requesting int) string {
 
 // verdictLine explains the approval or change-request decision in the review
 // body; "" when there's nothing to say.
-func verdictLine(st settings.Settings, event string, blocking, requesting int) string {
+// withheld is why nothing open wasn't enough for an approval ("" if it was).
+func verdictLine(st settings.Settings, event string, blocking, requesting int, withheld string) string {
 	switch {
 	case event == "REQUEST_CHANGES":
 		return fmt.Sprintf("🛑 **Changes requested:** %d unresolved finding(s) at %s or above. I'll withdraw this once they're fixed or resolved.",
@@ -1633,6 +1981,8 @@ func verdictLine(st settings.Settings, event string, blocking, requesting int) s
 	case st.Review.ApprovalOn() && blocking > 0:
 		return fmt.Sprintf("⛔ **Not approved:** %d unresolved finding(s) at %s or above. I'll approve once they're fixed or resolved.",
 			blocking, settings.SeverityInfo(st.Review.ApprovalLevel).Label)
+	case st.Review.ApprovalOn() && withheld != "":
+		return "⛔ **Not approved:** " + withheld
 	}
 	return "" // nothing blocks, or GitHub refused the approval or change request (the log says why)
 }
@@ -1825,7 +2175,7 @@ func prepareFindings(st settings.Settings, p plan, all []finding, mine []github.
 		if seenFinding(f, kept) {
 			continue
 		}
-		if isDuplicate(f, mine) {
+		if isDuplicate(st, f, mine) {
 			dropped++
 			continue
 		}
@@ -1861,9 +2211,15 @@ func prepareFindings(st settings.Settings, p plan, all []finding, mine []github.
 
 // matchPath maps a model-provided path onto a real file in the diff.
 func matchPath(files map[string]*diff.File, p string) string {
+	if _, ok := files[p]; ok {
+		return p // exactly as written: a name may start or end with a space or a backtick
+	}
 	p = strings.TrimSpace(strings.Trim(p, "`"))
 	if _, ok := files[p]; ok {
 		return p
+	}
+	if name := sameCleaned(maps.Keys(files), p); name != "" {
+		return name
 	}
 	for _, pre := range []string{"a/", "b/", "./", "/"} {
 		if q := strings.TrimPrefix(p, pre); q != p {
@@ -1887,8 +2243,33 @@ func matchPath(files map[string]*diff.File, p string) string {
 	return p
 }
 
-// isDuplicate reports whether a previous bot comment already raised this issue.
-func isDuplicate(f finding, mine []github.ReviewComment) bool {
+// tidyPath is a path as a finding's is read: without the blanks and backticks
+// around it.
+func tidyPath(p string) string {
+	return cleanRepoPath(strings.Trim(strings.TrimSpace(p), "`"))
+}
+
+// sameCleaned finds the name that reads the same as p once both are tidied: a
+// model may leave out a blank that a file's name ends with. Of several, it's
+// the first in order, as a finding on the wrong one is better than none. "" if
+// there is none.
+func sameCleaned(names iter.Seq[string], p string) string {
+	want, match := tidyPath(p), ""
+	if want == "" {
+		return ""
+	}
+	for name := range names {
+		if tidyPath(name) == want && (match == "" || name < match) {
+			match = name
+		}
+	}
+	return match
+}
+
+// isDuplicate reports whether a previous bot comment already raised this
+// issue. One that raised it at a level that doesn't hold back approval doesn't
+// stand for a finding at a level that does.
+func isDuplicate(st settings.Settings, f finding, mine []github.ReviewComment) bool {
 	for _, c := range mine {
 		if c.Path != f.Path {
 			continue
@@ -1897,7 +2278,8 @@ func isDuplicate(f finding, mine []github.ReviewComment) bool {
 		if d < 0 {
 			d = -d
 		}
-		if d <= 10 && similarity(f.Title, findingTitle(c.Body)) >= 0.5 {
+		if d <= 10 && similarity(f.Title, findingTitle(c.Body)) >= 0.5 &&
+			(!holdsBack(st, f.Severity) || holdsBack(st, findingSeverity(c.Body))) {
 			return true
 		}
 	}

@@ -12,7 +12,7 @@
   <div class="row">
     <label>App ID <input name="gh_app_id" inputmode="numeric" value="{{if $s.GitHub.AppID}}{{$s.GitHub.AppID}}{{end}}" placeholder="123456"></label>
     <label class="grow">API base URL <input name="gh_api_base" value="{{$s.GitHub.APIBaseURL}}">
-      <small>For GitHub Enterprise Server use https://HOST/api/v3</small></label>
+      <small>For GitHub Enterprise Server use https://HOST/api/v3{{if .D.HasKey}}. To change it, paste the private key again: the saved one is only used with this address{{end}}</small></label>
   </div>
   <label>Private key (.pem contents) {{if .D.HasKey}}<span class="pill s-reviewed">saved</span>{{end}}
     <textarea name="gh_private_key" rows="4" class="mono" placeholder="{{if .D.HasKey}}Leave empty to keep the saved key{{else}}-----BEGIN RSA PRIVATE KEY-----{{end}}"></textarea></label>
@@ -28,7 +28,7 @@
     then copy its <b>Client ID</b> and generate a <b>client secret</b>. For webhooks, tick <i>Webhook → Active</i>, set <b>Webhook URL</b> to
     <code>{{.D.WebhookURL}}</code> and use the same secret as below. Without webhooks the bot polls, which works with no public address.</p>
   <label class="grow">Public URL <input name="gh_public_url" value="{{$s.GitHub.PublicURL}}" placeholder="https://prbot.example.com">
-    <small>The address people and GitHub use to reach the bot. Empty = the address in your browser now. The callback and webhook URLs above are built from it.</small></label>
+    <small>The address people and GitHub use to reach the bot. Empty = the address in your browser now. The callback and webhook URLs above are built from it. Once it's set, the bot answers only there, at IP addresses, as localhost and under names given with <code>-hosts</code>.</small></label>
   <div class="row">
     <label class="grow">Client ID <input name="gh_client_id" value="{{$s.GitHub.ClientID}}" placeholder="Iv23li…" autocomplete="off"></label>
     <label class="grow">Client secret {{if .D.HasClientSecret}}<span class="pill s-reviewed">saved</span>{{end}}

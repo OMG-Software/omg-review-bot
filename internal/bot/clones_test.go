@@ -670,7 +670,8 @@ func TestCloneReadsAPathWithANewline(t *testing.T) {
 }
 
 // A file too large to read whole shows the same lines as one read whole:
-// "\r\n" ends a line, and a bare "\r" at the end stays part of the last.
+// "\r\n" ends a line, and a bare "\r" at the end stays part of the last, shown
+// as an escape.
 func TestLargeFileLinesMatchAWholeRead(t *testing.T) {
 	ctx := context.Background()
 	text := "one\r\ntwo\r\nmid\rline\nlast\r"
@@ -693,7 +694,7 @@ func TestLargeFileLinesMatchAWholeRead(t *testing.T) {
 	if streamed := read(); streamed != whole {
 		t.Errorf("streamed:\n%q\nread whole:\n%q", streamed, whole)
 	}
-	if !strings.Contains(whole, "    4 | last\r\n") {
+	if !strings.Contains(whole, "    4 | last\\r\n") {
 		t.Errorf("the bare \\r at the end was lost: %q", whole)
 	}
 }

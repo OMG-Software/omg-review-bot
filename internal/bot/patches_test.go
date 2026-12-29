@@ -236,6 +236,7 @@ func TestRemovalOnlyFileIsListed(t *testing.T) {
 // failed-rebuild cap before the added file is reached.
 func TestRebuildsAddedFilesWithoutMergeBase(t *testing.T) {
 	e := newReviewEnv(t, reviewOf(), noApproval)
+	e.gh.mergeBase = "none"
 	e.gh.extraFiles = []any{map[string]any{"filename": "late.go", "status": "modified"}}
 	for i := range maxFailedRebuilds + 5 {
 		e.gh.extraFiles = append(e.gh.extraFiles, map[string]any{"filename": fmt.Sprintf("mod%02d.go", i), "status": "modified"})

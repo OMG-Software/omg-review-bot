@@ -40,26 +40,34 @@ func (s *Server) setupSubmit(w http.ResponseWriter, r *http.Request) {
 	}
 	// Setup also follows `prbot -reset-password`, usually done because the
 	// password (or a session) leaked: a new signing key ends every session
-	// made before, as changing the password on the Account page does. The
-	// key goes first: if saving the password then fails, everyone is still
-	// signed out and setup can simply be tried again.
-	h, err := hashPassword(pw)
-	if err == nil {
-		err = s.rotateSecret()
-	}
-	if err == nil {
-		err = s.store.Set(pwKey, h)
-	}
+	// made before, as changing the password on the Account page does. This
+	// request may have been let in before another one set the password, so
+	// that's checked again as it's saved.
+	set, err := s.setPassword(pw, true)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	s.issueSession(w, r, localAdminID, 0)
-	redirectMsg(w, r, "/settings", "Administrator password set. Next: connect your GitHub App and model.")
+	if !set {
+		s.redirectErr(w, r, "/admin-login", errors.New("the administrator password has already been set: sign in with it"))
+		return
+	}
+	s.store.Log("info", "", 0, "administrator password set on the setup page from "+clientOf(r).name)
+	if err := s.issueAdminSession(w, r); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	s.redirectMsg(w, asAdmin(r), "/settings", "Administrator password set. Next: connect your GitHub App and model.")
 }
 
-func (s *Server) loginData(r *http.Request) map[string]any {
-	return map[string]any{"SignIn": s.bot.Settings().GitHub.SignInOn(), "Next": safeNext(r.FormValue("next"))}
+// asAdmin is r as the password administrator just signed in by it, so a
+// message for the next page reaches them.
+func asAdmin(r *http.Request) *http.Request {
+	return withViewer(r, &viewer{ID: localAdminID, Admin: true, Local: true})
+}
+
+func (s *Server) loginData(next string) map[string]any {
+	return map[string]any{"SignIn": s.bot.Settings().GitHub.SignInOn(), "Next": next}
 }
 
 // loginPage is the sign-in page for everyone: GitHub only. The administrator
@@ -76,7 +84,7 @@ func (s *Server) loginPage(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, adminLoginPath(next), http.StatusSeeOther)
 		return
 	}
-	s.render(w, r, "login.html", page{Title: "Sign in", D: s.loginData(r)})
+	s.render(w, r, "login.html", page{Title: "Sign in", D: s.loginData(next)})
 }
 
 func adminLoginPath(next string) string {
@@ -87,37 +95,56 @@ func adminLoginPath(next string) string {
 }
 
 func (s *Server) adminLoginPage(w http.ResponseWriter, r *http.Request) {
+	next := safeNext(r.URL.Query().Get("next"))
 	if s.sessionViewer(r) != nil {
-		http.Redirect(w, r, safeNext(r.URL.Query().Get("next")), http.StatusSeeOther)
+		http.Redirect(w, r, next, http.StatusSeeOther)
 		return
 	}
-	s.render(w, r, "admin_login.html", page{Title: "Administrator sign-in", D: s.loginData(r)})
+	s.render(w, r, "admin_login.html", page{Title: "Administrator sign-in", D: s.loginData(next)})
 }
 
 func (s *Server) adminLoginSubmit(w http.ResponseWriter, r *http.Request) {
-	stored, _, _ := s.store.Get(pwKey)
-	if !checkPassword(stored, r.FormValue("password")) {
-		time.Sleep(700 * time.Millisecond) // slow down guessing
-		s.render(w, r, "admin_login.html", page{Title: "Administrator sign-in", Err: "Wrong password.", D: s.loginData(r)})
+	next := safeNext(r.FormValue("next"))
+	fail := func(code int, msg string) {
+		s.render(w, r, "admin_login.html", page{Title: "Administrator sign-in", Code: code, Err: msg, D: s.loginData(next)})
+	}
+	ok, err := s.checkAdminPassword(r, r.FormValue("password"))
+	if err != nil {
+		fail(passwordError(w, err), upperFirst(err.Error())+".")
 		return
 	}
-	s.issueSession(w, r, localAdminID, 0)
-	http.Redirect(w, r, safeNext(r.FormValue("next")), http.StatusSeeOther)
+	if !ok {
+		fail(0, "Wrong password.")
+		return
+	}
+	if err := s.issueAdminSession(w, r); err != nil {
+		s.log.Error("sign in the administrator", "err", err)
+		fail(http.StatusServiceUnavailable, "The password is right, but the bot couldn't sign you in. Try again in a moment.")
+		return
+	}
+	s.store.Log("info", "", 0, "administrator signed in from "+clientOf(r).name+unloggedNote(s.guard.takeUnlogged()))
+	http.Redirect(w, r, next, http.StatusSeeOther)
 }
 
 // logout sends the password administrator back to their own sign-in page and
-// everyone else to the GitHub one.
+// everyone else to the GitHub one. The administrator's sessions end here,
+// not only their cookie, on every device: nobody else shares that account.
 func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
-	to := "/login"
-	if v := s.sessionViewer(r); v != nil && v.Local {
-		to = "/admin-login"
-	}
 	s.clearSession(w, r)
-	http.Redirect(w, r, to, http.StatusSeeOther)
+	if v := me(r); !v.Local {
+		http.Redirect(w, r, "/login", http.StatusSeeOther)
+		return
+	}
+	if err := s.store.Increment(adminEpochKey); err != nil {
+		s.log.Error("end the administrator's sessions", "err", err)
+		http.Error(w, "This browser is signed out, but the bot couldn't end the administrator's sessions, so a copy of one would still work. Sign in and sign out again.", http.StatusInternalServerError)
+		return
+	}
+	http.Redirect(w, r, "/admin-login", http.StatusSeeOther)
 }
 
 func (s *Server) accountPage(w http.ResponseWriter, r *http.Request) {
-	s.render(w, r, "account.html", page{Title: "Account", Nav: "account", D: s.loginData(r)})
+	s.render(w, r, "account.html", page{Title: "Account", Nav: "account", D: s.loginData("/")})
 }
 
 // accountSubmit changes the administrator password.
@@ -126,33 +153,33 @@ func (s *Server) accountSubmit(w http.ResponseWriter, r *http.Request) {
 		s.forbidden(w, r, "Only the password administrator has a password here; GitHub users sign in with GitHub.")
 		return
 	}
-	fail := func(msg string) {
-		s.render(w, r, "account.html", page{Title: "Account", Nav: "account", Err: msg, D: s.loginData(r)})
+	fail := func(code int, msg string) {
+		s.render(w, r, "account.html", page{Title: "Account", Nav: "account", Code: code, Err: msg, D: s.loginData("/")})
 	}
-	stored, _, _ := s.store.Get(pwKey)
-	if !checkPassword(stored, r.FormValue("current")) {
-		fail("Current password is wrong.")
+	ok, err := s.checkAdminPassword(r, r.FormValue("current"))
+	if err != nil {
+		fail(passwordError(w, err), upperFirst(err.Error())+".")
+		return
+	}
+	if !ok {
+		fail(0, "Current password is wrong.")
 		return
 	}
 	pw := r.FormValue("password")
 	if len(pw) < 10 || pw != r.FormValue("confirm") {
-		fail("New passwords must match and be at least 10 characters.")
+		fail(0, "New passwords must match and be at least 10 characters.")
 		return
 	}
-	// The new key first, so old sessions never outlive the old password.
-	h, err := hashPassword(pw)
+	_, err = s.setPassword(pw, false)
 	if err == nil {
-		err = s.rotateSecret()
-	}
-	if err == nil {
-		err = s.store.Set(pwKey, h)
+		s.store.Log("info", "", 0, "administrator password changed from "+clientOf(r).name)
+		err = s.issueAdminSession(w, r)
 	}
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	s.issueSession(w, r, localAdminID, 0)
-	redirectMsg(w, r, "/account", "Password changed. Everyone has been signed out, including GitHub users; they sign in again with GitHub.")
+	s.redirectMsg(w, r, "/account", "Password changed. Everyone has been signed out, including GitHub users; they sign in again with GitHub.")
 }
 
 // accountSignOutAll ends every session of the signed-in GitHub user.
@@ -329,10 +356,10 @@ func (s *Server) prReview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.bot.ReviewNow(pr.Repo, pr.Number, pr.AccountID); err != nil {
-		redirectErr(w, r, prPath(pr.Repo, pr.Number), err)
+		s.redirectErr(w, r, prPath(pr.Repo, pr.Number), err)
 		return
 	}
-	redirectMsg(w, r, prPath(pr.Repo, pr.Number), "Review queued.")
+	s.redirectMsg(w, r, prPath(pr.Repo, pr.Number), "Review queued.")
 }
 
 func (s *Server) prReplies(w http.ResponseWriter, r *http.Request) {
@@ -341,10 +368,10 @@ func (s *Server) prReplies(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.bot.CheckReplies(pr.Repo, pr.Number, pr.AccountID); err != nil {
-		redirectErr(w, r, prPath(pr.Repo, pr.Number), err)
+		s.redirectErr(w, r, prPath(pr.Repo, pr.Number), err)
 		return
 	}
-	redirectMsg(w, r, prPath(pr.Repo, pr.Number), "Checking for replies and mentions.")
+	s.redirectMsg(w, r, prPath(pr.Repo, pr.Number), "Checking for replies and mentions.")
 }
 
 func (s *Server) prSkip(w http.ResponseWriter, r *http.Request) {
@@ -358,14 +385,14 @@ func (s *Server) prSkip(w http.ResponseWriter, r *http.Request) {
 	}
 	skip := r.FormValue("skip") == "1"
 	if err := s.bot.SetSkip(pr.Repo, pr.Number, pr.AccountID, skip); err != nil {
-		redirectErr(w, r, prPath(pr.Repo, pr.Number), err)
+		s.redirectErr(w, r, prPath(pr.Repo, pr.Number), err)
 		return
 	}
 	msg := "Automatic reviews resumed."
 	if skip {
 		msg = "Automatic reviews disabled for this PR."
 	}
-	redirectMsg(w, r, prPath(pr.Repo, pr.Number), msg)
+	s.redirectMsg(w, r, prPath(pr.Repo, pr.Number), msg)
 }
 
 func (s *Server) reviewPage(w http.ResponseWriter, r *http.Request) {
@@ -419,7 +446,7 @@ func (s *Server) reviewList(w http.ResponseWriter, r *http.Request, p page, acco
 	p.D = map[string]any{
 		"Reviews": reviews, "Total": total, "Page": pageNo, "Pages": (total + perPage - 1) / perPage,
 		"Repo": f.Repo, "Status": f.Status, "Repos": repos, "Base": base, "OrgNames": orgs,
-		"Statuses": []string{"posted", "error", "running", "skipped", "nothing to review"},
+		"Statuses": []string{"posted", "error", "running", "skipped", "nothing to review", store.ReviewUnconfirmed},
 	}
 	s.render(w, r, "reviews.html", p)
 }
@@ -454,39 +481,39 @@ func (s *Server) reposSync(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	n, err := s.bot.SyncRepos(ctx)
 	if err != nil {
-		redirectErr(w, r, "/repos", err)
+		s.redirectErr(w, r, "/repos", err)
 		return
 	}
 	s.bot.Wake()
-	redirectMsg(w, r, "/repos", fmt.Sprintf("Found %d repositories.", n))
+	s.redirectMsg(w, r, "/repos", fmt.Sprintf("Found %d repositories.", n))
 }
 
 // reviewsStop lets the reviews under way finish but starts no more, so the
 // bot can be upgraded or restarted safely.
 func (s *Server) reviewsStop(w http.ResponseWriter, r *http.Request) {
 	s.bot.StopReviews()
-	redirectMsg(w, r, "/", "New reviews are stopped. Restart the bot once every review slot is idle.")
+	s.redirectMsg(w, r, "/", "New reviews are stopped. Restart the bot once every review slot is idle.")
 }
 
 func (s *Server) reviewsResume(w http.ResponseWriter, r *http.Request) {
 	s.bot.ResumeReviews()
-	redirectMsg(w, r, "/", "Reviews resumed.")
+	s.redirectMsg(w, r, "/", "Reviews resumed.")
 }
 
 func (s *Server) reposAll(w http.ResponseWriter, r *http.Request) {
 	on := r.FormValue("enabled") == "1"
 	if err := s.store.SetAllReposEnabled(store.AllAccounts, on); err != nil {
-		redirectErr(w, r, "/repos", err)
+		s.redirectErr(w, r, "/repos", err)
 		return
 	}
 	s.bot.Wake()
-	redirectMsg(w, r, "/repos", "Updated all repositories.")
+	s.redirectMsg(w, r, "/repos", "Updated all repositories.")
 }
 
 func (s *Server) repoToggle(w http.ResponseWriter, r *http.Request) {
 	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err := s.store.SetRepoEnabled(id, r.FormValue("enabled") == "1"); err != nil {
-		redirectErr(w, r, "/repos", err)
+		s.redirectErr(w, r, "/repos", err)
 		return
 	}
 	s.bot.Wake()
@@ -496,8 +523,12 @@ func (s *Server) repoToggle(w http.ResponseWriter, r *http.Request) {
 // ---------- settings ----------
 
 func (s *Server) settingsPage(w http.ResponseWriter, r *http.Request) {
-	st := s.bot.Settings()
-	base := s.publicURL(r)
+	st, err := s.bot.ReadSettings()
+	if err != nil { // not a form of defaults, which would be saved over what's stored
+		s.unreadable(w, "read the settings", err)
+		return
+	}
+	base := publicURL(st, r)
 	s.render(w, r, "settings.html", page{Title: "Settings", Nav: "settings", D: map[string]any{
 		"S": st, "P": st.Policy(), "HasKey": st.GitHub.PrivateKey != "",
 		"HasClientSecret": st.GitHub.ClientSecret != "", "HasWebhookSecret": st.GitHub.WebhookSecret != "",
@@ -586,24 +617,66 @@ func parseSettings(r *http.Request, cur settings.Settings) settings.Settings {
 	return v
 }
 
+// keepSecretsHome keeps the App's saved secrets with the API address they
+// were saved for. v is the settings form merged into cur: if it changes the
+// address, the private key has to be entered again, as whoever fills in the
+// form may never have seen it and the bot would sign in to the new address
+// with it. A client secret left blank is dropped, as it goes to the website
+// at that address when someone signs in; it reports whether it did that.
+func keepSecretsHome(r *http.Request, cur settings.Settings, v *settings.Settings) (dropped bool, err error) {
+	if v.GitHub.APIBaseURL == cur.GitHub.APIBaseURL {
+		return false, nil
+	}
+	blank := func(k string) bool { return strings.TrimSpace(r.FormValue(k)) == "" }
+	if cur.GitHub.PrivateKey != "" && blank("gh_private_key") {
+		return false, fmt.Errorf("the saved private key is only used with the API base URL it was saved for (%s): to use %s, paste the App's private key again",
+			cur.GitHub.APIBaseURL, v.GitHub.APIBaseURL)
+	}
+	if cur.GitHub.ClientSecret != "" && blank("gh_client_secret") {
+		v.GitHub.ClientSecret = ""
+		return true, nil
+	}
+	return false, nil
+}
+
 func (s *Server) settingsSubmit(w http.ResponseWriter, r *http.Request) {
 	s.settingsMu.Lock()
 	defer s.settingsMu.Unlock()
-	cur := s.bot.Settings()
+	cur, err := s.bot.ReadSettings()
+	if err != nil {
+		s.unreadable(w, "read the settings", err)
+		return
+	}
 	v := parseSettings(r, cur)
+	dropped, err := keepSecretsHome(r, cur, &v)
+	if err != nil {
+		s.redirectErr(w, r, "/settings", fmt.Errorf("nothing was saved: %w", err))
+		return
+	}
 	if v.Limits.RaisedFrom(cur.Limits) {
 		v.Limits.RaisedAt = time.Now().Unix()
 	}
 	if err := settings.CheckPublicURL(v.GitHub.PublicURL); err != nil {
-		redirectErr(w, r, "/settings", err)
+		s.redirectErr(w, r, "/settings", err)
+		return
+	}
+	// The Public URL decides which names the bot answers under: a wrong one
+	// mustn't shut out whoever is setting it.
+	if !s.answersTo(r.Host, v) {
+		s.redirectErr(w, r, "/settings", fmt.Errorf("nothing was saved: with that Public URL the bot would no longer answer at %s, the address you're using now. "+
+			"Check the Public URL; if it's right, open the bot there or by its IP address and save it again, or start the bot with -hosts %s to keep this address too", r.Host, hostName(r.Host)))
 		return
 	}
 	if err := settings.Save(s.store, v); err != nil {
-		redirectErr(w, r, "/settings", err)
+		s.redirectErr(w, r, "/settings", err)
 		return
 	}
 	s.bot.SettingsSaved()
-	redirectMsg(w, r, "/settings", "Settings saved.")
+	msg := "Settings saved."
+	if dropped {
+		msg += " The client secret was saved for the earlier API base URL, so it was removed: enter the new one to turn GitHub sign-in back on."
+	}
+	s.redirectMsg(w, r, "/settings", msg)
 }
 
 // apiStatus reports the bot's status, without other organizations' repositories.
@@ -648,7 +721,17 @@ func visibleJobs(jobs []bot.Activity, v *viewer) []bot.Activity {
 func (s *Server) apiTestGitHub(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
-	msg, err := s.bot.TestGitHub(ctx, parseSettings(r, s.bot.Settings()))
+	cur, err := s.bot.ReadSettings()
+	if err != nil {
+		respond(w, "", fmt.Errorf("the bot can't read its settings right now: %w", err), nil)
+		return
+	}
+	v := parseSettings(r, cur)
+	if _, err := keepSecretsHome(r, cur, &v); err != nil {
+		respond(w, "", err, nil)
+		return
+	}
+	msg, err := s.bot.TestGitHub(ctx, v)
 	respond(w, msg, err, nil)
 }
 
@@ -663,7 +746,11 @@ func respond(w http.ResponseWriter, msg string, err error, models []string) {
 // ---------- skill ----------
 
 func (s *Server) skillPage(w http.ResponseWriter, r *http.Request) {
-	st := s.bot.Settings()
+	st, err := s.bot.ReadSettings()
+	if err != nil {
+		s.unreadable(w, "read the settings", err)
+		return
+	}
 	dir := s.bot.SkillDir(st)
 	sk, loadErr := skill.Load(dir)
 	raw, _ := skill.ReadRaw(dir)
@@ -687,18 +774,22 @@ func (s *Server) skillUpload(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 25<<20)
 	file, hdr, err := r.FormFile("file")
 	if err != nil {
-		redirectErr(w, r, "/skill", fmt.Errorf("upload failed: %w", err))
+		s.redirectErr(w, r, "/skill", fmt.Errorf("upload failed: %w", err))
 		return
 	}
 	defer file.Close()
 	data, err := io.ReadAll(file)
 	if err != nil {
-		redirectErr(w, r, "/skill", err)
+		s.redirectErr(w, r, "/skill", err)
 		return
 	}
 	s.settingsMu.Lock() // it may change the settings it reads here
 	defer s.settingsMu.Unlock()
-	st := s.bot.Settings()
+	st, err := s.bot.ReadSettings()
+	if err != nil {
+		s.unreadable(w, "read the settings", err)
+		return
+	}
 	dir := s.bot.SkillDir(st)
 	// A Skill folder the user pointed at a git clone is theirs to manage
 	// (updated with git pull): an upload must not replace it.
@@ -714,7 +805,13 @@ func (s *Server) skillUpload(w http.ResponseWriter, r *http.Request) {
 			err = settings.Save(s.store, def)
 		}
 	case ext == ".zip":
-		err = skill.InstallZip(data, dir)
+		// A folder the setting names may hold anything, if it was mistyped.
+		if st.Review.SkillDir != "" {
+			err = skill.OnlySkill(dir)
+		}
+		if err == nil {
+			err = skill.InstallZip(data, dir)
+		}
 	case (ext == ".md" || ext == ".markdown") && clone:
 		err = fmt.Errorf("the skill folder is a git clone (%s): edit SKILL.md there, or upload a .zip of a whole skill to install it separately", dir)
 	case ext == ".md" || ext == ".markdown":
@@ -723,16 +820,16 @@ func (s *Server) skillUpload(w http.ResponseWriter, r *http.Request) {
 		err = errors.New("upload a .zip of the skill folder or a SKILL.md file")
 	}
 	if err != nil {
-		redirectErr(w, r, "/skill", err)
+		s.redirectErr(w, r, "/skill", err)
 		return
 	}
 	sk, err := skill.Load(dir)
 	if err != nil {
-		redirectErr(w, r, "/skill", fmt.Errorf("installed %s, but it doesn't load: %w", hdr.Filename, err))
+		s.redirectErr(w, r, "/skill", fmt.Errorf("installed %s, but it doesn't load: %w", hdr.Filename, err))
 		return
 	}
 	s.store.Log("info", "", 0, fmt.Sprintf("installed skill %q from %s into %s (%d reference files)", sk.Name, hdr.Filename, dir, len(sk.References)))
-	redirectMsg(w, r, "/skill", fmt.Sprintf("Installed skill %q from %s into %s, with %d reference files. It applies from the next review.%s",
+	s.redirectMsg(w, r, "/skill", fmt.Sprintf("Installed skill %q from %s into %s, with %d reference files. It applies from the next review.%s",
 		sk.Name, hdr.Filename, dir, len(sk.References), note))
 }
 
@@ -757,15 +854,19 @@ func inGitCheckout(dir string) bool {
 func (s *Server) skillSave(w http.ResponseWriter, r *http.Request) {
 	content := r.FormValue("content")
 	if strings.TrimSpace(content) == "" {
-		redirectErr(w, r, "/skill", errors.New("SKILL.md can't be empty"))
+		s.redirectErr(w, r, "/skill", errors.New("SKILL.md can't be empty"))
 		return
 	}
-	st := s.bot.Settings()
+	st, err := s.bot.ReadSettings()
+	if err != nil {
+		s.unreadable(w, "read the settings", err)
+		return
+	}
 	if err := writeSkillFile(st, s.bot.SkillDir(st), content); err != nil {
-		redirectErr(w, r, "/skill", err)
+		s.redirectErr(w, r, "/skill", err)
 		return
 	}
-	redirectMsg(w, r, "/skill", "SKILL.md saved.")
+	s.redirectMsg(w, r, "/skill", "SKILL.md saved.")
 }
 
 // writeSkillFile saves SKILL.md into dir. While the bot's own skill folder

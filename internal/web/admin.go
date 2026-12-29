@@ -41,7 +41,7 @@ func (s *Server) userFor(w http.ResponseWriter, r *http.Request) *store.User {
 		return nil
 	}
 	if u.ID == me(r).ID {
-		redirectErr(w, r, "/admin/users", errors.New("you can't change your own account; ask another administrator"))
+		s.redirectErr(w, r, "/admin/users", errors.New("you can't change your own account; ask another administrator"))
 		return nil
 	}
 	return u
@@ -54,12 +54,12 @@ func (s *Server) userSetAdmin(w http.ResponseWriter, r *http.Request) {
 	}
 	on := r.FormValue("on") == "1"
 	if err := s.store.SetUserAdmin(u.ID, on); err != nil {
-		redirectErr(w, r, "/admin/users", err)
+		s.redirectErr(w, r, "/admin/users", err)
 		return
 	}
 	verb := map[bool]string{true: "made @%s an administrator", false: "removed @%s as an administrator"}[on]
 	s.store.Log("info", "", 0, me(r).Display()+" "+fmt.Sprintf(verb, u.Login))
-	redirectMsg(w, r, "/admin/users", "Done: "+fmt.Sprintf(verb, u.Login)+".")
+	s.redirectMsg(w, r, "/admin/users", "Done: "+fmt.Sprintf(verb, u.Login)+".")
 }
 
 func (s *Server) userSetDisabled(w http.ResponseWriter, r *http.Request) {
@@ -69,12 +69,12 @@ func (s *Server) userSetDisabled(w http.ResponseWriter, r *http.Request) {
 	}
 	on := r.FormValue("on") == "1"
 	if err := s.store.SetUserDisabled(u.ID, on); err != nil {
-		redirectErr(w, r, "/admin/users", err)
+		s.redirectErr(w, r, "/admin/users", err)
 		return
 	}
 	verb := map[bool]string{true: "blocked @%s (signed out everywhere)", false: "unblocked @%s"}[on]
 	s.store.Log("info", "", 0, me(r).Display()+" "+fmt.Sprintf(verb, u.Login))
-	redirectMsg(w, r, "/admin/users", "Done: "+fmt.Sprintf(verb, u.Login)+".")
+	s.redirectMsg(w, r, "/admin/users", "Done: "+fmt.Sprintf(verb, u.Login)+".")
 }
 
 // ---------- webhooks ----------
@@ -93,13 +93,65 @@ func (s *Server) webhooksPage(w http.ResponseWriter, r *http.Request) {
 	}
 	st := s.bot.Settings()
 	s.render(w, r, "webhooks.html", page{Title: "Webhooks", Nav: "settings", D: map[string]any{
-		"Deliveries": ds, "Names": names, "On": st.GitHub.WebhookSecret != "", "URL": s.publicURL(r) + "/webhooks/github",
+		"Deliveries": ds, "Names": names, "On": st.GitHub.WebhookSecret != "", "URL": publicURL(st, r) + "/webhooks/github",
 		"Interval": st.Poll.WebhookIntervalSeconds,
 	}})
 }
 
 // maxWebhookBody is the largest webhook payload the bot accepts.
 const maxWebhookBody = 5 << 20
+
+const (
+	// webhookReadsAtOnce is how many webhook bodies are held in memory
+	// before their signatures are checked; more wait for up to webhookWait.
+	webhookReadsAtOnce = 16
+	webhookWait        = 5 * time.Second
+	// webhookTimeout is how long a body may take to arrive: GitHub itself
+	// gives up on a delivery after 10 seconds.
+	webhookTimeout = 10 * time.Second
+)
+
+// webhookBody reads a delivery's body and checks its signature, answering
+// the request itself if either fails.
+func (s *Server) webhookBody(w http.ResponseWriter, r *http.Request, secret string) ([]byte, bool) {
+	// Anyone can send one, and it's read before the signature can be
+	// checked, so it's kept small (the events the bot subscribes to carry no
+	// diffs and are far below the limit), and only so many are held at once.
+	if r.ContentLength > maxWebhookBody {
+		http.Error(w, "payload too large", http.StatusRequestEntityTooLarge)
+		return nil, false
+	}
+	wait := time.NewTimer(webhookWait)
+	defer wait.Stop()
+	select {
+	case s.webhookReads <- struct{}{}:
+		defer func() { <-s.webhookReads }()
+	case <-wait.C:
+		http.Error(w, "too many deliveries at once; try again", http.StatusServiceUnavailable)
+		return nil, false
+	case <-r.Context().Done():
+		return nil, false
+	}
+	if r.Body != http.NoBody {
+		_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(webhookTimeout))
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxWebhookBody))
+	var tooLarge *http.MaxBytesError
+	switch {
+	case errors.As(err, &tooLarge):
+		http.Error(w, "payload too large", http.StatusRequestEntityTooLarge)
+		return nil, false
+	case err != nil:
+		http.Error(w, "the payload didn't arrive whole", http.StatusBadRequest)
+		return nil, false
+	}
+	if !github.VerifySignature(secret, body, r.Header.Get("X-Hub-Signature-256")) {
+		s.log.Warn("webhook with a bad signature", "remote", r.RemoteAddr, "event", r.Header.Get("X-GitHub-Event"))
+		http.Error(w, "bad signature", http.StatusUnauthorized)
+		return nil, false
+	}
+	return body, true
+}
 
 // webhook receives GitHub's deliveries. It answers quickly: the bot only
 // records state and queues work, and GitHub gives up after 10 seconds.
@@ -109,21 +161,18 @@ func (s *Server) webhook(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "webhooks are POSTed", http.StatusMethodNotAllowed)
 		return
 	}
-	secret := s.bot.Settings().GitHub.WebhookSecret
+	st, err := s.bot.ReadSettings()
+	if err != nil {
+		s.unreadable(w, "read the settings", err)
+		return
+	}
+	secret := st.GitHub.WebhookSecret
 	if secret == "" {
 		http.Error(w, "webhooks are not enabled on this bot (no webhook secret is set)", http.StatusNotFound)
 		return
 	}
-	// Read before the signature can be checked, so kept small: the events the
-	// bot subscribes to carry no diffs and are far below this.
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxWebhookBody))
-	if err != nil {
-		http.Error(w, "payload too large", http.StatusRequestEntityTooLarge)
-		return
-	}
-	if !github.VerifySignature(secret, body, r.Header.Get("X-Hub-Signature-256")) {
-		s.log.Warn("webhook with a bad signature", "remote", r.RemoteAddr, "event", r.Header.Get("X-GitHub-Event"))
-		http.Error(w, "bad signature", http.StatusUnauthorized)
+	body, ok := s.webhookBody(w, r, secret)
+	if !ok {
 		return
 	}
 	event := r.Header.Get("X-GitHub-Event")

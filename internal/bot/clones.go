@@ -43,6 +43,30 @@ const (
 	gitWaitDelay = 2 * time.Second
 )
 
+// The clones share the disk with the bot's own database, which stops working
+// when it's full. So one clone, and all of them together, may take only so
+// much, and a fetch that would leave less than minFreeDisk free is stopped. A
+// review whose clone doesn't fit reads through the API instead.
+// (Variables so a test can lower them.)
+var (
+	maxCloneBytes  int64 = 1 << 30
+	maxClonesBytes int64 = 10 << 30
+	minFreeDisk    int64 = 2 << 30
+	// cloneWatchEvery is how often a running fetch's size is looked at.
+	cloneWatchEvery = 250 * time.Millisecond
+	// cloneRefusedFor is how long a pull request whose clone was over
+	// maxCloneBytes is left without one, so it isn't fetched at each review.
+	cloneRefusedFor = 24 * time.Hour
+	// diskFree returns the bytes the bot may still write where dir is.
+	diskFree = diskFreeNow
+)
+
+var (
+	errCloneTooLarge = errors.New("the repository is too large for a local clone")
+	errDiskLow       = errors.New("the disk is too full for a local clone")
+	errClonesFull    = errors.New("the local clones in use take all the room there is for them")
+)
+
 // maxLocalTreeFiles and maxLocalTreeBytes bound a clone's listing: as many
 // files as a search may cover, and their paths' total length. A larger
 // repository's listing is cut there, and said to be. Tests lower them.
@@ -95,6 +119,12 @@ type cloneManager struct {
 	// rescan: root couldn't be emptied at start, nor listed, so the next
 	// sweep looks again for what an earlier run left.
 	rescan bool
+	// sizes holds the bytes each clone directory takes, while it exists, as
+	// last looked at (see checkRoom).
+	sizes map[string]int64
+	// refused holds the pull requests (by prNumberKey) whose clone was too
+	// large, with when.
+	refused map[string]time.Time
 }
 
 // prClone is one pull request's clone.
@@ -117,6 +147,8 @@ func newCloneManager(dataDir string) *cloneManager {
 		clones:    map[string]*prClone{},
 		undeleted: map[string]bool{},
 		mine:      map[string]bool{},
+		sizes:     map[string]int64{},
+		refused:   map[string]time.Time{},
 		remote: func(ctx context.Context, cl *github.Client, repo string) (string, string, error) {
 			if cl == nil {
 				return "", "", errClonesOff
@@ -151,6 +183,7 @@ func gitVersionOK(git string) bool {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, git, "version")
 	cmd.WaitDelay = gitWaitDelay
+	cmd.Env = gitEnviron()
 	out, err := cmd.Output()
 	return err == nil && versionAtLeast(string(out), minGitVersion)
 }
@@ -198,6 +231,7 @@ func (m *cloneManager) gone(dir string) {
 	m.mu.Lock()
 	delete(m.undeleted, dir)
 	delete(m.mine, dir)
+	delete(m.sizes, dir)
 	m.mu.Unlock()
 }
 
@@ -229,6 +263,10 @@ func (m *cloneManager) acquire(ctx context.Context, cl *github.Client, repo stri
 	}
 	key := prNumberKey(repo, number)
 	m.mu.Lock()
+	if at, ok := m.refused[key]; ok && m.now().Sub(at) < cloneRefusedFor {
+		m.mu.Unlock()
+		return nil, noop, errCloneTooLarge
+	}
 	c := m.clones[key]
 	if c == nil {
 		c = &prClone{repo: repo, number: number}
@@ -257,7 +295,8 @@ func (m *cloneManager) prepare(ctx context.Context, cl *github.Client, c *prClon
 	m.mu.Lock()
 	dir := c.dir
 	m.mu.Unlock()
-	if dir == "" {
+	fresh := dir == ""
+	if fresh {
 		if err := os.MkdirAll(m.root, 0o700); err != nil {
 			return nil, err
 		}
@@ -288,6 +327,13 @@ func (m *cloneManager) prepare(ctx context.Context, cl *github.Client, c *prClon
 	}
 	if len(missing) > 0 {
 		if err := m.fetch(ctx, cl, c, dir, missing); err != nil {
+			if fresh && errors.Is(err, errCloneTooLarge) {
+				// These commits alone are too large, not what a clone of
+				// long standing has gathered.
+				m.mu.Lock()
+				m.refused[prNumberKey(c.repo, c.number)] = m.now()
+				m.mu.Unlock()
+			}
 			return nil, err
 		}
 	}
@@ -326,16 +372,22 @@ func (m *cloneManager) fetch(ctx context.Context, cl *github.Client, c *prClone,
 		basic := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + token))
 		auth = append(auth, [2]string{"http." + remote + ".extraHeader", "Authorization: Basic " + basic})
 	}
+	if err := m.makeRoom(dir); err != nil {
+		return err
+	}
 	args := []string{"fetch", "--quiet", "--no-tags", "--depth=1", remote}
 	for _, s := range shas {
 		args = append(args, "+"+s+":refs/prbot/"+s)
 	}
-	_, err = m.run(ctx, dir, auth, args...)
-	if err == nil {
-		return nil
+	err = m.fetchWatched(ctx, dir, auth, args...)
+	if err == nil || noRoom(err) {
+		return err
 	}
 	pull := fmt.Sprintf("+refs/pull/%d/head:refs/prbot/pull", c.number)
-	if _, err2 := m.run(ctx, dir, auth, "fetch", "--quiet", "--no-tags", "--depth=1", remote, pull); err2 != nil {
+	if err2 := m.fetchWatched(ctx, dir, auth, "fetch", "--quiet", "--no-tags", "--depth=1", remote, pull); err2 != nil {
+		if noRoom(err2) {
+			return err2
+		}
 		return fmt.Errorf("git fetch: %w", err)
 	}
 	for _, s := range shas {
@@ -344,6 +396,130 @@ func (m *cloneManager) fetch(ctx context.Context, cl *github.Client, c *prClone,
 		}
 	}
 	return nil
+}
+
+// makeRoom removes clones no review is using until one more of the largest
+// size fits, the one whose branch has been still the longest first. With none
+// left to remove, a fetch may still start while there is any room: it's
+// stopped if it runs out (see fetchWatched).
+func (m *cloneManager) makeRoom(dir string) error {
+	for {
+		free, err := diskFree(m.root)
+		low := err == nil && free < minFreeDisk // where it can't be read, only the clones' own total counts
+		m.mu.Lock()
+		used := m.usedBytes(dir)
+		if !low && used+maxCloneBytes <= maxClonesBytes {
+			m.mu.Unlock()
+			return nil
+		}
+		var oldest *prClone
+		for _, c := range m.clones {
+			if c.refs == 0 && c.dir != "" && (oldest == nil || c.lastCommit.Before(oldest.lastCommit)) {
+				oldest = c
+			}
+		}
+		if oldest == nil {
+			m.mu.Unlock()
+			switch {
+			case low:
+				return errDiskLow
+			case used >= maxClonesBytes:
+				return errClonesFull
+			}
+			return nil
+		}
+		m.doom(oldest)
+		old := m.takeDir(oldest)
+		m.mu.Unlock()
+		m.remove(oldest, old, "its room was needed for another")
+	}
+}
+
+// usedBytes is what the clone directories take, except's left out. The caller
+// holds mu.
+func (m *cloneManager) usedBytes(except string) (n int64) {
+	for d, size := range m.sizes {
+		if d != except {
+			n += size
+		}
+	}
+	return n
+}
+
+// checkRoom records what dir takes now, and says why it can't grow further,
+// if it can't.
+func (m *cloneManager) checkRoom(dir string) error {
+	size := dirBytes(dir)
+	m.mu.Lock()
+	if m.mine[dir] {
+		m.sizes[dir] = size
+	}
+	used := m.usedBytes(dir) + size
+	m.mu.Unlock()
+	if size > maxCloneBytes {
+		return errCloneTooLarge
+	}
+	if used > maxClonesBytes {
+		return errClonesFull
+	}
+	if free, err := diskFree(m.root); err == nil && free < minFreeDisk {
+		return errDiskLow
+	}
+	return nil
+}
+
+// noRoom reports whether err is one of the limits on clones.
+func noRoom(err error) bool {
+	return errors.Is(err, errCloneTooLarge) || errors.Is(err, errClonesFull) || errors.Is(err, errDiskLow)
+}
+
+// fetchWatched runs a git fetch into dir, and stops it once dir has no more
+// room to grow (see checkRoom). The server says nothing beforehand about how
+// much it will send.
+func (m *cloneManager) fetchWatched(ctx context.Context, dir string, auth [][2]string, args ...string) error {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	done, stopped := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(stopped)
+		t := time.NewTicker(cloneWatchEvery)
+		defer t.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-t.C:
+				if err := m.checkRoom(dir); err != nil {
+					cancel(err)
+					return
+				}
+			}
+		}
+	}()
+	_, err := m.run(ctx, dir, auth, args...)
+	close(done)
+	<-stopped
+	if cause := context.Cause(ctx); noRoom(cause) {
+		return cause
+	}
+	if err != nil {
+		return err
+	}
+	return m.checkRoom(dir)
+}
+
+// dirBytes is the total size of the files in dir. One removed while it looks
+// (git's temporary files come and go) isn't counted.
+func dirBytes(dir string) (n int64) {
+	_ = filepath.WalkDir(dir, func(_ string, d fs.DirEntry, err error) error {
+		if err == nil && d.Type().IsRegular() {
+			if info, err := d.Info(); err == nil {
+				n += info.Size()
+			}
+		}
+		return nil
+	})
+	return n
 }
 
 func (m *cloneManager) hasCommit(ctx context.Context, dir, sha string) bool {
@@ -370,6 +546,7 @@ func (m *cloneManager) drop(repo string, number int) {
 		return
 	}
 	m.mu.Lock()
+	delete(m.refused, prNumberKey(repo, number))
 	c := m.clones[prNumberKey(repo, number)]
 	if c == nil {
 		m.mu.Unlock()
@@ -408,6 +585,11 @@ func (m *cloneManager) sweep() {
 	var retry []string
 	for dir := range m.undeleted {
 		retry = append(retry, dir)
+	}
+	for k, at := range m.refused {
+		if m.now().Sub(at) >= cloneRefusedFor {
+			delete(m.refused, k)
+		}
 	}
 	for _, c := range m.clones {
 		if m.expired(c) {
@@ -540,7 +722,8 @@ func removeTreeNow(dir string) error {
 		return nil
 	}
 	_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
-		if err == nil {
+		// Only what is dir's own: a link's mode is that of what it points to.
+		if err == nil && (d.IsDir() || d.Type().IsRegular()) {
 			_ = os.Chmod(p, 0o700)
 		}
 		return nil
@@ -576,6 +759,9 @@ func (m *cloneManager) run(ctx context.Context, dir string, extra [][2]string, a
 	cmd := exec.CommandContext(ctx, m.git, append([]string{"--git-dir=" + dir}, args...)...)
 	cmd.WaitDelay = gitWaitDelay
 	cmd.Env = m.env(extra)
+	if len(args) > 0 && args[0] == "fetch" {
+		stopWithChildren(cmd) // the transfer runs in processes git starts
+	}
 	out, err := cmd.Output()
 	if err != nil {
 		var ee *exec.ExitError
@@ -588,14 +774,34 @@ func (m *cloneManager) run(ctx context.Context, dir string, extra [][2]string, a
 	return string(out), nil
 }
 
-func (m *cloneManager) env(extra [][2]string) []string {
+// gitVars are the environment variables git is given, in upper case: what it
+// needs to find its own programs and a place for temporary files, and to get
+// through the network's proxy with the right certificates. The rest of the
+// bot's environment, which may hold its secret key, isn't git's business.
+var gitVars = map[string]bool{
+	"PATH": true, "HOME": true, "LD_LIBRARY_PATH": true,
+	"TMPDIR": true, "TEMP": true, "TMP": true,
+	"LANG": true, "LC_ALL": true, "TZ": true,
+	"HTTP_PROXY": true, "HTTPS_PROXY": true, "ALL_PROXY": true, "NO_PROXY": true,
+	"SSL_CERT_FILE": true, "SSL_CERT_DIR": true, "CURL_CA_BUNDLE": true,
+	// Windows
+	"USERPROFILE": true, "HOMEDRIVE": true, "HOMEPATH": true, "APPDATA": true, "LOCALAPPDATA": true, "PROGRAMDATA": true,
+	"SYSTEMROOT": true, "SYSTEMDRIVE": true, "WINDIR": true, "COMSPEC": true, "PATHEXT": true,
+}
+
+// gitEnviron is the part of the bot's environment git is given.
+func gitEnviron() []string {
 	var env []string
 	for _, e := range os.Environ() {
-		if !strings.HasPrefix(strings.ToUpper(e), "GIT_") {
+		if name, _, _ := strings.Cut(e, "="); gitVars[strings.ToUpper(name)] {
 			env = append(env, e)
 		}
 	}
-	env = append(env, "GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_ASKPASS=", "SSH_ASKPASS=")
+	return env
+}
+
+func (m *cloneManager) env(extra [][2]string) []string {
+	env := append(gitEnviron(), "GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_ASKPASS=", "SSH_ASKPASS=")
 	cfg := append(append(append([][2]string{}, gitConfig...), m.config...), extra...)
 	env = append(env, "GIT_CONFIG_COUNT="+strconv.Itoa(len(cfg)))
 	for i, kv := range cfg {
@@ -714,9 +920,12 @@ func (l *localRepo) readEach(ctx context.Context, ref string, paths []string, ma
 			fn(i, "", errNoFile)
 			continue
 		}
-		if strings.Contains(p, "\n") {
-			// The batch takes one request a line: such a path is read on
-			// its own.
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if strings.Contains(p, "\n") || strings.HasSuffix(p, "\r") {
+			// The batch takes one request a line, and drops a carriage
+			// return before the line's end: such a path is read on its own.
 			content, err := l.readOne(ctx, ref, p, maxBytes)
 			fn(i, content, err)
 			continue
@@ -791,7 +1000,7 @@ func (l *localRepo) readEach(ctx context.Context, ref string, paths []string, ma
 }
 
 // readOne reads one file of commit ref with commands of its own, for a path
-// the batch can't carry (one with a newline): errNoFile if ref has no such
+// the batch can't carry (see readEach): errNoFile if ref has no such
 // file, errTooLarge if it's over maxBytes.
 func (l *localRepo) readOne(ctx context.Context, ref, path string, maxBytes int) (string, error) {
 	obj := ref + ":" + path

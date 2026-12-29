@@ -52,6 +52,26 @@ func init() {
 	}
 }
 
+// Why GitHub's or the bot's diff of a file is missing (PRFile.NoDiff), where
+// the review's plan goes by it.
+const (
+	noDiffBinary    = "binary"
+	noDiffUnchanged = "unchanged"
+	noDiffLimit     = "file limit reached"
+)
+
+// isMedia reports whether a file is an image, a font, or sound or video, by
+// its extension.
+func isMedia(name string) bool {
+	switch strings.ToLower(path.Ext(name)) {
+	case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".icns", ".tif", ".tiff", ".avif", ".heic",
+		".woff", ".woff2", ".ttf", ".otf", ".eot",
+		".mp3", ".mp4", ".m4a", ".mov", ".avi", ".wav", ".ogg", ".flac", ".webm", ".mkv":
+		return true
+	}
+	return false
+}
+
 // fillPatches gives each file in files that GitHub sent no patch for a patch
 // built from its contents, or, where that can't be done, a NoDiff saying why.
 // Deleted and ignored files are left alone. Files are rebuilt until there
@@ -70,7 +90,7 @@ func (b *Bot) fillPatches(ctx context.Context, cl *github.Client, st settings.Se
 				have++
 			}
 		case binaryExts[strings.ToLower(path.Ext(f.Filename))]:
-			files[i].NoDiff = "binary"
+			files[i].NoDiff = noDiffBinary
 		default:
 			todo = append(todo, i)
 			needBase = needBase || f.Status != "added"
@@ -82,7 +102,7 @@ func (b *Bot) fillPatches(ctx context.Context, cl *github.Client, st settings.Se
 	room := max(st.Review.MaxFiles-have, 0)
 	if room == 0 {
 		for _, i := range todo {
-			files[i].NoDiff = "file limit reached"
+			files[i].NoDiff = noDiffLimit
 		}
 		return
 	}
@@ -107,7 +127,7 @@ func (b *Bot) fillPatches(ctx context.Context, cl *github.Client, st settings.Se
 		defer mu.Unlock()
 		switch {
 		case rebuilt >= room:
-			return "file limit reached"
+			return noDiffLimit
 		case failed >= maxFailedRebuilds:
 			return "GitHub sent no diff, and the review stopped rebuilding after " + strconv.Itoa(maxFailedRebuilds) + " files it couldn't use"
 		}
@@ -119,7 +139,14 @@ func (b *Bot) fillPatches(ctx context.Context, cl *github.Client, st settings.Se
 		wg.Go(func() {
 			for i := range work {
 				f := &files[i]
-				f.Patch, f.Additions, f.Deletions, f.NoDiff = rebuildPatch(ctx, cl, pr.Repo, *f, mergeBase, head)
+				var failure error
+				func() {
+					defer b.recovered(pr.Repo, pr.Number, "rebuilding a diff", &failure)
+					f.Patch, f.Additions, f.Deletions, f.NoDiff = rebuildPatch(ctx, cl, pr.Repo, *f, mergeBase, head)
+				}()
+				if failure != nil {
+					f.Patch, f.NoDiff = "", failure.Error()
+				}
 				mu.Lock()
 				if takesSlot(f.Patch) {
 					rebuilt++
@@ -174,7 +201,7 @@ func rebuildPatch(ctx context.Context, cl *github.Client, repo string, f github.
 		case err != nil:
 			return "", unread
 		case gitBinary(text):
-			return "", "binary"
+			return "", noDiffBinary
 		case len(text) > maxRebuildBytes:
 			return "", "too large for a diff"
 		}
@@ -196,7 +223,7 @@ func rebuildPatch(ctx context.Context, cl *github.Client, repo string, f github.
 	}
 	patch, added, removed = diff.Unified(oldText, newText, patchContext)
 	if patch == "" {
-		return "", 0, 0, "unchanged"
+		return "", 0, 0, noDiffUnchanged
 	}
 	return patch, added, removed, ""
 }

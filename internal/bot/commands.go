@@ -144,7 +144,11 @@ func fenceRun(line string) (run, rest string) {
 // a maintainer too, whom GitHub reports as "write". A review asked for this way
 // passes the per-PR review limit, so on a public repository it can't be left
 // to anyone who can comment.
-func canAskForReview(permission string) bool {
+func canAskForReview(permission string) bool { return canWrite(permission) }
+
+// canWrite reports whether a permission, as GitHub reports it, is write access
+// or more.
+func canWrite(permission string) bool {
 	return permission == "admin" || permission == "write"
 }
 

@@ -222,6 +222,7 @@ func (b *Bot) announceDailyLimit(ctx context.Context, st settings.Settings, pr *
 // each wake-up; a try that's due is pushed back first, so a slow one isn't
 // started twice.
 func (b *Bot) retryDailyNotices(st settings.Settings) {
+	defer b.recovered("", 0, "posting the daily-limit comments", nil)
 	now := time.Now()
 	var due []prRef
 	b.mu.Lock()

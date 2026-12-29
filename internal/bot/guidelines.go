@@ -2,6 +2,7 @@ package bot
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path"
 	"regexp"
@@ -35,15 +36,28 @@ const (
 	// A CodeRabbit config is read up to this many bytes. A longer one is
 	// read up to its last whole line, so its rules near the top still count.
 	maxConfigBytes = 128 << 10
-	maxConfigRules = 50 // patterns taken from it
+	maxConfigRules = 50 // entries taken from it
+	// Patterns taken from it in all, those of applyTo included: each is
+	// matched against every file of the repository.
+	maxConfigPatterns = 100
+	// Files that may hold guidelines, whichever PR asks. A review reads at
+	// most maxDocFiles of them.
+	maxDocCandidates = 2000
 )
+
+// errConfigPatterns: a CodeRabbit config has more patterns than are used.
+var errConfigPatterns = fmt.Errorf("it has more than %d patterns, so only the entries up to there are used", maxConfigPatterns)
 
 type projectDoc struct {
 	Path, Content string
-	// ApplyTo limits a doc that a CodeRabbit config scopes (applyTo) to the
-	// PRs that change a file matching one of these patterns. Empty: every PR.
-	ApplyTo []string
+	// scopes limits a doc that a CodeRabbit config scopes (applyTo) to the
+	// PRs that change a file one of them matches. Empty: every PR. Docs named
+	// by the same rule share its scope.
+	scopes []*docScope
 }
+
+// docScope is one rule's applyTo patterns, compiled.
+type docScope struct{ patterns []*regexp.Regexp }
 
 // coderabbitConfigs are the files where a repository tells CodeRabbit which of
 // its documents hold its coding guidelines. The same documents are the rules
@@ -61,7 +75,9 @@ type guidelineRule struct {
 // entry is a pattern, or a mapping with "files" and an optional "applyTo".
 // Anything it can't make sense of gives no rules, and a config that isn't YAML
 // is an error: guidelines are best effort, but a repository whose rules are
-// all skipped is worth a line in the log.
+// all skipped is worth a line in the log. So is one with more patterns than are
+// used: its error (errConfigPatterns) comes with the rules up to there. The
+// patterns are counted as read, so a YAML alias counts each time it's used.
 func configGuidelines(config string) ([]guidelineRule, error) {
 	var cfg struct {
 		KnowledgeBase struct {
@@ -79,6 +95,7 @@ func configGuidelines(config string) ([]guidelineRule, error) {
 		return nil, nil
 	}
 	var rules []guidelineRule
+	left := maxConfigPatterns
 	for _, e := range cg.FilePatterns {
 		var r guidelineRule
 		switch v := e.(type) {
@@ -88,6 +105,10 @@ func configGuidelines(config string) ([]guidelineRule, error) {
 			r.files, r.applyTo = patternList(v["files"]), patternList(v["applyTo"])
 		}
 		if len(r.files) > 0 {
+			if left -= len(r.files) + len(r.applyTo); left < 0 {
+				// Not part of it: a rule cut short would apply to other files.
+				return rules, errConfigPatterns
+			}
 			rules = append(rules, r)
 		}
 		if len(rules) == maxConfigRules {
@@ -99,7 +120,8 @@ func configGuidelines(config string) ([]guidelineRule, error) {
 
 // patternList reads a YAML value that is one string of comma-separated
 // patterns, as CodeRabbit's config takes them, or a list of such strings. A
-// negated pattern ("!x") isn't a file to read, so it's left out.
+// negated pattern ("!x") isn't a file to read, so it's left out. It stops at
+// one more than maxConfigPatterns, which is too many already.
 func patternList(v any) []string {
 	var out []string
 	add := func(s any) {
@@ -108,7 +130,7 @@ func patternList(v any) []string {
 			return
 		}
 		for _, p := range splitGlobs(str) {
-			if !strings.HasPrefix(p, "!") && len(p) <= 300 {
+			if len(out) <= maxConfigPatterns && !strings.HasPrefix(p, "!") && len(p) <= 300 {
 				out = append(out, p)
 			}
 		}
@@ -144,19 +166,20 @@ func splitGlobs(s string) []string {
 	return out
 }
 
-// appliesTo reports whether a doc scoped to patterns applies to a change of
-// paths (no patterns: always).
-func appliesTo(patterns, paths []string) bool {
-	if len(patterns) == 0 {
-		return true
-	}
-	res := compileGlobs(patterns)
-	for _, p := range paths {
-		if matchAny(res, p) {
-			return true
+// scopeMatcher returns a func that reports whether a doc with the scopes given
+// applies to a change of paths (no scopes: always). Each scope is matched once,
+// however many docs share it.
+func scopeMatcher(ctx context.Context, paths []string) func(scopes []*docScope) bool {
+	known := map[*docScope]bool{}
+	matches := func(s *docScope) bool {
+		m, ok := known[s]
+		if !ok {
+			m = slices.ContainsFunc(paths, func(p string) bool { return ctx.Err() == nil && matchAny(s.patterns, p) })
+			known[s] = m
 		}
+		return m
 	}
-	return false
+	return func(scopes []*docScope) bool { return len(scopes) == 0 || slices.ContainsFunc(scopes, matches) }
 }
 
 // docsEntry is what is known of a repository's guideline files at a ref:
@@ -166,7 +189,7 @@ func appliesTo(patterns, paths []string) bool {
 // is chosen when it asks, not stored here.
 type docsEntry struct {
 	at    time.Time
-	cands []projectDoc      // root docs first; Path and ApplyTo only
+	cands []projectDoc      // root docs first; Path and scopes only
 	read  map[string]string // by path; guarded by Bot.docsMu
 }
 
@@ -219,11 +242,12 @@ func (b *Bot) projectDocs(ctx context.Context, st settings.Settings, cl *github.
 		b.docsMu.Unlock()
 	}
 	var chosen []projectDoc
+	applies := scopeMatcher(ctx, changed)
 	for _, c := range e.cands {
 		if len(chosen) == maxDocFiles {
 			break
 		}
-		if docApplies(c.Path, changed) && appliesTo(c.ApplyTo, changed) {
+		if docApplies(c.Path, changed) && applies(c.scopes) {
 			chosen = append(chosen, c)
 		}
 	}
@@ -261,30 +285,37 @@ func (b *Bot) guidelineCandidates(ctx context.Context, st settings.Settings, cl 
 	// The settings' patterns apply to every PR. So do the ones a CodeRabbit
 	// config names, unless it scopes them (applyTo) to some files.
 	type source struct {
-		files   []*regexp.Regexp
-		applyTo []string
+		files []*regexp.Regexp
+		scope *docScope // nil: every PR
 	}
 	sources := []source{{files: compileGlobs(st.Review.GuidelineFiles)}}
 	for _, r := range b.configuredGuidelines(ctx, cl, repo, number, ref, paths) {
-		sources = append(sources, source{files: compileGlobs(r.files), applyTo: r.applyTo})
+		s := source{files: compileGlobs(r.files)}
+		if len(r.applyTo) > 0 {
+			s.scope = &docScope{compileGlobs(r.applyTo)}
+		}
+		sources = append(sources, s)
 	}
 	ignore := compileGlobs(st.Review.IgnorePatterns)
 	var cands []projectDoc
 	for _, p := range paths {
+		if ctx.Err() != nil {
+			return nil, false
+		}
 		if matchAny(ignore, p) {
 			continue
 		}
 		matched, everywhere := false, false
-		var scope []string
+		var scopes []*docScope
 		for _, s := range sources {
 			if !matchAny(s.files, p) {
 				continue
 			}
 			matched = true
-			if len(s.applyTo) == 0 {
+			if s.scope == nil {
 				everywhere = true
 			} else {
-				scope = append(scope, s.applyTo...)
+				scopes = append(scopes, s.scope)
 			}
 		}
 		if !matched {
@@ -292,9 +323,9 @@ func (b *Bot) guidelineCandidates(ctx context.Context, st settings.Settings, cl 
 		}
 		// A doc named by a rule without applyTo applies to every PR.
 		if everywhere {
-			scope = nil
+			scopes = nil
 		}
-		cands = append(cands, projectDoc{Path: p, ApplyTo: scope})
+		cands = append(cands, projectDoc{Path: p, scopes: scopes})
 	}
 	sort.Slice(cands, func(i, j int) bool {
 		di, dj := strings.Count(cands[i].Path, "/"), strings.Count(cands[j].Path, "/")
@@ -303,6 +334,10 @@ func (b *Bot) guidelineCandidates(ctx context.Context, st settings.Settings, cl 
 		}
 		return cands[i].Path < cands[j].Path
 	})
+	if len(cands) > maxDocCandidates {
+		b.logf("info", repo, number, "%d files match the project guideline patterns; only the %d nearest the repository's root are considered", len(cands), maxDocCandidates)
+		cands = slices.Clone(cands[:maxDocCandidates])
+	}
 	return cands, true
 }
 
@@ -340,7 +375,10 @@ func (b *Bot) configuredGuidelines(ctx context.Context, cl *github.Client, repo 
 			b.logf("info", repo, number, "%s is longer than %d bytes, so only its first lines are read for project guidelines", name, maxConfigBytes)
 		}
 		rules, err := configGuidelines(config)
-		if err != nil {
+		switch {
+		case errors.Is(err, errConfigPatterns):
+			b.logf("info", repo, number, "%s: %v", name, err)
+		case err != nil:
 			b.logf("warn", repo, number, "could not parse %s to find project guidelines: %v", name, err)
 		}
 		return rules
@@ -352,8 +390,9 @@ func (b *Bot) configuredGuidelines(ctx context.Context, cl *github.Client, repo 
 // truncating the last one that only partly fits.
 func selectDocs(docs []projectDoc, paths []string, budget int) (text string, used, left []string) {
 	var sb strings.Builder
+	applies := scopeMatcher(context.Background(), paths)
 	for _, d := range docs {
-		if !docApplies(d.Path, paths) || !appliesTo(d.ApplyTo, paths) {
+		if !docApplies(d.Path, paths) || !applies(d.scopes) {
 			continue
 		}
 		head, tail := "\n\n## File: "+d.Path+"\n<<<\n", "\n>>>"

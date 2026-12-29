@@ -57,13 +57,15 @@ func accountKey(cfg settings.LLM) string {
 
 // normBaseURL is a server address as a key: its scheme and host in lower case,
 // with no trailing slash. The path keeps its case, as two paths that differ
-// only in case can be different endpoints.
+// only in case can be different endpoints. A user name or password is left out:
+// the key is stored and shown.
 func normBaseURL(s string) string {
 	s = strings.TrimRight(strings.TrimSpace(s), "/")
 	u, err := url.Parse(s)
 	if err != nil || u.Host == "" {
 		return s
 	}
+	u.User = nil
 	u.Scheme, u.Host = strings.ToLower(u.Scheme), strings.ToLower(u.Host)
 	return u.String()
 }

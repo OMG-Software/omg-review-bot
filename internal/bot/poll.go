@@ -3,6 +3,7 @@ package bot
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -52,18 +53,19 @@ func (b *Bot) poll(ctx context.Context, st settings.Settings) error {
 		b.syncAsked != b.syncDone) &&
 		time.Since(b.syncTried) >= b.syncGap
 	b.mu.Unlock()
+	var firstErr error
 	if needSync {
 		if _, err := b.syncRepos(ctx, st, app); err != nil {
-			return fmt.Errorf("sync repositories: %w", err)
+			// The repositories known already are polled all the same.
+			firstErr = fmt.Errorf("sync repositories: %w", err)
 		}
 	}
 	repos, err := b.store.ListRepos(store.AllAccounts)
 	if err != nil {
 		return err
 	}
-	var firstErr error
 	for _, r := range repos {
-		if !r.Enabled || !allowedRepo(st, r.FullName) {
+		if !r.Enabled || !allowedRepo(st, r.FullName) || b.isSuspended(r.InstallationID) {
 			continue
 		}
 		if ctx.Err() != nil {
@@ -80,7 +82,9 @@ func (b *Bot) poll(ctx context.Context, st settings.Settings) error {
 }
 
 // syncRepos refreshes the organizations and repositories from the App's
-// installations. Each installation's account becomes an organization.
+// installations. Each installation's account becomes an organization. One that
+// is suspended, or whose repositories GitHub won't list, keeps what is stored
+// for it, and doesn't hold up the others.
 func (b *Bot) syncRepos(ctx context.Context, st settings.Settings, app *github.App) (int, error) {
 	b.mu.Lock()
 	b.syncTried = time.Now() // requestSync's minute counts failed attempts too
@@ -94,14 +98,30 @@ func (b *Bot) syncRepos(ctx context.Context, st settings.Settings, app *github.A
 	if err != nil {
 		return 0, err
 	}
+	insts, unknown, err := b.missingInstallations(ctx, app, insts, stored)
+	if err != nil {
+		return 0, err
+	}
 	type found struct {
 		in    github.Installation
 		repos []github.Repo
 	}
 	var all []found
 	var keep, orgs []int64
+	orgs = append(orgs, unknown.orgs...)
+	keep = append(keep, unknown.repos...)
+	suspended := map[int64]bool{}
 	current := map[int64]store.RepoTarget{}
 	for _, in := range insts {
+		keepStored := func() {
+			// Those of its installation too: a repository stored before
+			// organizations existed may not have its account yet.
+			for _, r := range stored {
+				if r.InstallationID == in.ID || (in.Account.ID != 0 && r.AccountID == in.Account.ID) {
+					keep = append(keep, r.ID)
+				}
+			}
+		}
 		if in.Account.ID != 0 {
 			// Still installed, even if the allow-list below skips it: only an
 			// organization whose installation is gone is marked uninstalled.
@@ -110,20 +130,26 @@ func (b *Bot) syncRepos(ctx context.Context, st settings.Settings, app *github.A
 		if len(st.GitHub.Accounts) > 0 && !containsFold(st.GitHub.Accounts, in.Account.Login) {
 			// Excluded by the allow-list, not uninstalled: its repositories
 			// stay as they are (with their watch settings and PRs), paused,
-			// until the account is allowed again. Those of its installation
-			// too: a repository stored before organizations existed may not
-			// have its account yet.
-			for _, r := range stored {
-				if r.InstallationID == in.ID || (in.Account.ID != 0 && r.AccountID == in.Account.ID) {
-					keep = append(keep, r.ID)
-				}
-			}
+			// until the account is allowed again.
+			keepStored()
 			continue
 		}
-		repos, err := app.Installation(in.ID).Repos(ctx)
-		if err != nil {
-			return 0, fmt.Errorf("list repos for %s: %w", in.Account.Login, err)
+		if in.SuspendedAt != nil {
+			suspended[in.ID] = true
+			keepStored()
+			b.noteInstallation(in, "the App's installation is suspended, so its repositories aren't watched until it isn't")
+			continue
 		}
+		repos, err := installationRepos(ctx, app, in, stored)
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
+		if err != nil {
+			keepStored()
+			b.noteInstallation(in, "couldn't list the installation's repositories, so the ones known already are kept: "+err.Error())
+			continue
+		}
+		b.noteInstallation(in, "")
 		all = append(all, found{in, repos})
 		for _, r := range repos {
 			if !r.Archived {
@@ -164,8 +190,129 @@ func (b *Bot) syncRepos(ctx context.Context, st settings.Settings, app *github.A
 	}
 	b.mu.Lock()
 	b.lastRepoSync, b.syncDone = time.Now(), asked
+	b.suspended = suspended
 	b.mu.Unlock()
 	return len(keep), nil
+}
+
+// isSuspended reports whether an installation was suspended at the last sync:
+// nothing on GitHub can be read or written for it.
+func (b *Bot) isSuspended(installation int64) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.suspended[installation]
+}
+
+// noteInstallation logs a problem with one installation ("" for none) in its
+// organization's activity, once until it changes.
+func (b *Bot) noteInstallation(in github.Installation, problem string) {
+	b.mu.Lock()
+	same := b.instTrouble[in.ID] == problem
+	if problem == "" {
+		delete(b.instTrouble, in.ID)
+	} else {
+		b.instTrouble[in.ID] = problem
+	}
+	b.mu.Unlock()
+	switch {
+	case same:
+	case problem == "":
+		b.logAs(in.Account.ID, "info", "", 0, "%s: the App's installation works again", in.Account.Login)
+	default:
+		b.logAs(in.Account.ID, "warn", "", 0, "%s: %s", in.Account.Login, problem)
+	}
+}
+
+// unknownInstallations is what is stored for installations that aren't in
+// GitHub's list, and that it couldn't say more about.
+type unknownInstallations struct{ repos, orgs []int64 }
+
+// missingInstallations asks GitHub about each installation the bot knows that
+// isn't in insts. GitHub lists them page by page, and one listed on a later
+// page can be missed if another is removed meanwhile; taking it as uninstalled
+// would drop its repositories' settings. Only a 404 for it says it's gone. It
+// returns insts with those that are still there.
+func (b *Bot) missingInstallations(ctx context.Context, app *github.App, insts []github.Installation, stored []store.Repo) ([]github.Installation, unknownInstallations, error) {
+	var unknown unknownInstallations
+	orgs, err := b.store.ListOrgs()
+	if err != nil {
+		return nil, unknown, err
+	}
+	asked := map[int64]bool{0: true}
+	for _, in := range insts {
+		asked[in.ID] = true
+	}
+	var missing []int64
+	add := func(id int64) {
+		if !asked[id] {
+			asked[id] = true
+			missing = append(missing, id)
+		}
+	}
+	for _, r := range stored {
+		add(r.InstallationID)
+	}
+	for _, o := range orgs {
+		if o.Active {
+			add(o.InstallationID)
+		}
+	}
+	for _, id := range missing {
+		in, err := app.GetInstallation(ctx, id)
+		switch {
+		case err == nil:
+			insts = append(insts, *in)
+		case github.IsStatus(err, 404): // uninstalled
+		default:
+			if ctx.Err() != nil {
+				return nil, unknown, ctx.Err()
+			}
+			b.log.Warn("couldn't check an installation that isn't listed; keeping its repositories", "installation", id, "err", err)
+			for _, r := range stored {
+				if r.InstallationID == id {
+					unknown.repos = append(unknown.repos, r.ID)
+				}
+			}
+			for _, o := range orgs {
+				if o.InstallationID == id {
+					unknown.orgs = append(unknown.orgs, o.ID)
+				}
+			}
+		}
+	}
+	return insts, unknown, nil
+}
+
+// listPage is how many entries GitHub gives per page of a list. A list that
+// spans pages can miss an entry that moves between them while it's read, so
+// an entry missing from one is looked for in a second reading.
+const listPage = 100
+
+// installationRepos lists in's repositories. With more than a page of them,
+// one that's stored but not listed is only taken as gone if a second listing
+// doesn't have it either.
+func installationRepos(ctx context.Context, app *github.App, in github.Installation, stored []store.Repo) ([]github.Repo, error) {
+	repos, err := app.Installation(in.ID).Repos(ctx)
+	if err != nil || len(repos) < listPage {
+		return repos, err
+	}
+	listed := map[int64]bool{}
+	for _, r := range repos {
+		listed[r.ID] = true
+	}
+	if !slices.ContainsFunc(stored, func(r store.Repo) bool { return r.InstallationID == in.ID && !listed[r.ID] }) {
+		return repos, nil
+	}
+	again, err := app.Installation(in.ID).Repos(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, r := range again {
+		if !listed[r.ID] {
+			repos = append(repos, r)
+		}
+	}
+	return repos, nil
 }
 
 func (b *Bot) pollRepo(ctx context.Context, st settings.Settings, app *github.App, r store.Repo) error {
@@ -177,6 +324,9 @@ func (b *Bot) pollRepo(ctx context.Context, st settings.Settings, app *github.Ap
 	}
 	if notModified {
 		return nil
+	}
+	if pulls, err = b.missingPulls(ctx, cl, r.FullName, pulls); err != nil {
+		return err
 	}
 	firstSync := !r.Synced
 	open := map[int]bool{}
@@ -200,7 +350,7 @@ func (b *Bot) pollRepo(ctx context.Context, st settings.Settings, app *github.Ap
 		if u.isNew && !u.baseline {
 			newPRs = append(newPRs, fmt.Sprintf("#%d", p.Number))
 		}
-		if u.activity && conversationsOn(st) {
+		if (u.activity || u.rebased) && conversationsOn(st) {
 			replyJobs = append(replyJobs, job{kind: jobReplies, repo: r.FullName, number: p.Number, org: r.AccountID})
 		}
 	}
@@ -222,6 +372,36 @@ func (b *Bot) pollRepo(ctx context.Context, st settings.Settings, app *github.Ap
 		b.enqueue(j)
 	}
 	return b.store.SetRepoPolled(r.ID, etag)
+}
+
+// missingPulls adds to pulls, a repository's open pull requests as just listed,
+// those a second listing has and this one missed. It's only read if the list
+// spans pages and lacks a pull request the bot has as open.
+func (b *Bot) missingPulls(ctx context.Context, cl *github.Client, repo string, pulls []github.PullRequest) ([]github.PullRequest, error) {
+	if len(pulls) < listPage {
+		return pulls, nil
+	}
+	listed := map[int]bool{}
+	for _, p := range pulls {
+		listed[p.Number] = true
+	}
+	tracked, err := b.store.OpenPRs(repo)
+	if err != nil {
+		return nil, err
+	}
+	if !slices.ContainsFunc(tracked, func(pr store.PR) bool { return !listed[pr.Number] }) {
+		return pulls, nil
+	}
+	again, _, _, err := cl.OpenPulls(ctx, repo, "")
+	if err != nil {
+		return nil, err
+	}
+	for _, p := range again {
+		if !listed[p.Number] {
+			pulls = append(pulls, p)
+		}
+	}
+	return pulls, nil
 }
 
 // closeMissing marks tracked open PRs that aren't in a poll's list of open
@@ -260,6 +440,7 @@ type pullUpdate struct {
 	isNew    bool // first time the PR was seen
 	baseline bool // recorded as already reviewed (open before the repo was watched)
 	pushed   bool // the head commit changed
+	rebased  bool // moved to another base branch
 	activity bool // updated since last seen (possible new comments)
 	stale    bool // older than what's stored; nothing was changed
 	refetch  bool // maybe older; the poll mustn't save the ETag, so it fetches again
@@ -317,6 +498,20 @@ func (b *Bot) applyPull(st settings.Settings, r store.Repo, p *github.PullReques
 	pr.InstallationID = r.InstallationID
 	pr.AccountID = r.AccountID
 	pr.Title, pr.Author, pr.URL = p.Title, p.User.Login, p.HTMLURL
+	if !u.isNew && p.Base.Ref != "" && pr.BaseRef != p.Base.Ref {
+		// Against another base the pull request is another change: whatever
+		// was reviewed or approved, it wasn't that. (One recorded as a
+		// baseline wasn't reviewed at all, and stays as it is.) syncApproval
+		// withdraws the approval.
+		u.rebased = pr.BaseRef != ""
+		if u.rebased && pr.Status != "baseline" {
+			pr.ReviewedSHA, pr.AttemptSHA, pr.Attempts = "", "", 0
+			if pr.Status == "error" {
+				pr.Status = "pending"
+			}
+			pr.NotBefore = now + int64(st.Review.DebounceSeconds)
+		}
+	}
 	pr.BaseRef, pr.HeadRef = p.Base.Ref, p.Head.Ref
 	pr.Draft, pr.Open = p.Draft, p.State != "closed"
 	pr.Labels = pr.Labels[:0]
@@ -426,6 +621,10 @@ func (b *Bot) enqueueDue(st settings.Settings) {
 	if b.Stopped() {
 		return // due PRs stay pending, and are queued once work resumes
 	}
+	if !b.storeReady() {
+		return // a review that can't be recorded isn't started
+	}
+	b.settleLeftReviews()
 	b.releaseLimited(st) // first, so a PR it frees is queued now
 	b.releaseDailyCapped(st)
 	go b.retryDailyNotices(st) // off the run loop: it calls GitHub
@@ -434,12 +633,24 @@ func (b *Bot) enqueueDue(st settings.Settings) {
 		b.log.Warn("due PRs", "err", err)
 		return
 	}
-	for _, p := range prs {
+	var interrupted []store.PR
+	queue := func(p *store.PR) {
+		b.enqueue(job{kind: jobReview, repo: p.Repo, number: p.Number, org: p.AccountID})
+	}
+	for i := range prs {
+		p := &prs[i]
 		if !allowedRepo(st, p.Repo) || (!p.ForceRetry && !b.settingsFor(st, p.AccountID).Review.Enabled) ||
-			b.modelsUnset(st, p.AccountID) {
+			b.modelsUnset(st, p.AccountID) || b.isSuspended(p.InstallationID) {
 			continue
 		}
-		b.enqueue(job{kind: jobReview, repo: p.Repo, number: p.Number, org: p.AccountID})
+		if b.wasInterrupted(p) {
+			interrupted = append(interrupted, *p)
+			continue
+		}
+		queue(p)
+	}
+	if p := b.interruptedTurn(interrupted); p != nil {
+		queue(p)
 	}
 }
 
@@ -461,7 +672,8 @@ func (b *Bot) maybeSweep(st settings.Settings) {
 	}
 	cutoff := time.Now().Add(-14 * 24 * time.Hour)
 	for _, p := range prs {
-		if !conversationsOn(b.settingsFor(st, p.AccountID)) || !allowedRepo(st, p.Repo) || b.modelsUnset(st, p.AccountID) {
+		if !conversationsOn(b.settingsFor(st, p.AccountID)) || !allowedRepo(st, p.Repo) || b.modelsUnset(st, p.AccountID) ||
+			b.isSuspended(p.InstallationID) {
 			continue
 		}
 		// Quiet PRs are skipped to save API calls; activity there changes the ETag anyway.

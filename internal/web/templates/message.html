@@ -2,6 +2,7 @@
 <div class="narrow card">
   <h1>{{.D.Heading}}</h1>
   <p>{{.D.Text}}</p>
+  {{if .D.More}}<p class="hint">{{.D.More}}</p>{{end}}
   <p><a href="/">← Home</a></p>
 </div>
 {{end}}

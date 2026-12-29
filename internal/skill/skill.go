@@ -287,12 +287,27 @@ func InstallZip(data []byte, dest string) error {
 		return err
 	}
 	dest = filepath.Clean(dest)
-	tmp := dest + ".new"
-	_ = os.RemoveAll(tmp)
+	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+		return err
+	}
+	// A new folder next to dest, on the same disk so the skill can be moved
+	// into place. Its name is made up: one built from dest's could be a
+	// folder of the user's.
+	work, err := os.MkdirTemp(filepath.Dir(dest), ".prbot-skill-*")
+	if err != nil {
+		return err
+	}
+	keep := false
+	defer func() {
+		if !keep {
+			_ = os.RemoveAll(work)
+		}
+	}()
+	tmp := filepath.Join(work, "new")
 	if err := os.MkdirAll(tmp, 0o755); err != nil {
 		return err
 	}
-	var total int64
+	left := int64(maxZipTotal)
 	for _, f := range zr.File {
 		if f.FileInfo().IsDir() {
 			continue
@@ -312,17 +327,48 @@ func InstallZip(data []byte, dest string) error {
 		if !strings.HasPrefix(target, tmp+string(os.PathSeparator)) {
 			continue
 		}
-		total += int64(f.UncompressedSize64)
-		if total > maxZipTotal {
-			_ = os.RemoveAll(tmp)
-			return errors.New("skill archive is larger than 20 MB uncompressed")
-		}
-		if err := extract(f, target); err != nil {
-			_ = os.RemoveAll(tmp)
+		n, err := extract(f, target, left)
+		if err != nil {
 			return err
 		}
+		left -= n
 	}
-	return swapDir(tmp, dest)
+	keep, err = swapDir(tmp, dest, filepath.Join(work, "old"))
+	return err
+}
+
+// skillFileNames are the files without a reference's extension that a skill
+// folder often holds.
+var skillFileNames = map[string]bool{"license": true, "notice": true, "copying": true, ".ds_store": true, ".gitignore": true}
+
+// OnlySkill reports, as an error, why InstallZip must not replace dir: it
+// holds something other than a skill's SKILL.md and text files, which would
+// be deleted. A folder that's empty or doesn't exist is fine.
+func OnlySkill(dir string) error {
+	if fi, err := os.Lstat(dir); err == nil && fi.Mode()&fs.ModeSymlink != 0 {
+		return nil // only the link is replaced, not what it leads to
+	}
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, fs.ErrNotExist) || err == nil && len(entries) == 0 {
+		return nil
+	}
+	const advice = "so the upload won't replace it: empty the folder, or clear Settings → Skill folder to install into the bot's own"
+	if err != nil {
+		return fmt.Errorf("the skill folder %s can't be read (%w), %s", dir, err, advice)
+	}
+	if !HasSkillFile(dir) {
+		return fmt.Errorf("the skill folder %s isn't empty and has no %s, %s", dir, skillFileName, advice)
+	}
+	return filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return fmt.Errorf("the skill folder %s can't be read (%w), %s", dir, err, advice)
+		}
+		name := strings.ToLower(d.Name())
+		if d.IsDir() || d.Type().IsRegular() && (refExts[filepath.Ext(name)] || skillFileNames[name]) {
+			return nil
+		}
+		return fmt.Errorf("the skill folder %s holds a file that isn't part of a skill's text (%s), %s", dir, p, advice)
+	})
 }
 
 // zipSkillRoot finds the skill inside an archive: the shallowest folder with a
@@ -358,38 +404,52 @@ func zipSkillRoot(files []*zip.File) (string, error) {
 	return "", fmt.Errorf("zip contains %d skills (%s); upload a zip with just one", len(roots), strings.Join(roots, ", "))
 }
 
-func extract(f *zip.File, target string) error {
+var errZipTooLarge = errors.New("skill archive is larger than 20 MB uncompressed")
+
+// extract writes f to target and returns its size. It counts the bytes that
+// come out, as the size the archive states may be wrong, and fails once they
+// pass left.
+func extract(f *zip.File, target string, left int64) (int64, error) {
 	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-		return err
+		return 0, err
 	}
 	rc, err := f.Open()
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer rc.Close()
 	out, err := os.Create(target)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	if _, err := io.Copy(out, io.LimitReader(rc, maxZipTotal)); err != nil {
-		out.Close()
-		return err
+	n, err := io.Copy(out, io.LimitReader(rc, left+1))
+	if cerr := out.Close(); err == nil {
+		err = cerr
 	}
-	return out.Close()
+	if n > left {
+		return n, errZipTooLarge
+	}
+	return n, err
 }
 
-func swapDir(tmp, dest string) error {
-	old := dest + ".old"
-	_ = os.RemoveAll(old)
-	if _, err := os.Stat(dest); err == nil {
+// swapDir moves tmp to dest, and what was there to old, which the caller
+// deletes. It reports whether old has to be kept instead, as the only copy
+// left of the earlier skill.
+func swapDir(tmp, dest, old string) (keep bool, err error) {
+	replaced := false
+	if _, err := os.Lstat(dest); err == nil {
 		if err := os.Rename(dest, old); err != nil {
-			return err
+			return false, err
 		}
+		replaced = true
 	}
 	if err := os.Rename(tmp, dest); err != nil {
-		_ = os.Rename(old, dest)
-		return err
+		if replaced {
+			if rerr := os.Rename(old, dest); rerr != nil {
+				return true, fmt.Errorf("couldn't install the skill (%w), nor put the earlier one back: it's in %s", err, old)
+			}
+		}
+		return false, err
 	}
-	_ = os.RemoveAll(old)
-	return nil
+	return false, nil
 }

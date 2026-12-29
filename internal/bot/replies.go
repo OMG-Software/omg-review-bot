@@ -84,6 +84,21 @@ func (b *Bot) replyThreads(ctx context.Context, st settings.Settings, mc *jobCli
 	if err != nil {
 		return err
 	}
+	// What the bot's findings say, and their levels, are as posted: a comment
+	// can be edited since.
+	posted, err := b.bindPosted(pr, comments, login)
+	if err != nil {
+		return err
+	}
+	asPosted := map[int64]string{}
+	for _, f := range posted {
+		asPosted[f.CommentID] = f.Body
+	}
+	for i := range comments {
+		if body, ok := asPosted[comments[i].ID]; ok {
+			comments[i].Body = body
+		}
+	}
 	byID := map[int64]*github.ReviewComment{}
 	threads := map[int64][]*github.ReviewComment{}
 	for i := range comments {
@@ -135,7 +150,14 @@ func (b *Bot) replyThreads(ctx context.Context, st settings.Settings, mc *jobCli
 		if denied {
 			return resolveDenied, t.ID
 		}
+		// Owed a reopen until the reply that says why is posted: the bot may
+		// be stopped between the two.
+		if err := b.store.Set(reopenOwedKey(root.ID), t.ID); err != nil {
+			b.logf("warn", pr.Repo, pr.Number, "could not resolve the thread on %s:%d: %v", root.Path, root.AnyLine(), err)
+			return resolveFailed, t.ID
+		}
 		if err := cl.ResolveReviewThread(ctx, t.ID); err != nil {
+			b.clearReopenOwed(pr, root)
 			if errors.Is(err, github.ErrThreadAccess) {
 				denied = true
 				b.logResolveDenied(pr, root, err)
@@ -200,13 +222,24 @@ func (b *Bot) replyThreads(ctx context.Context, st settings.Settings, mc *jobCli
 		if isOwed && !b.reopenThread(ctx, cl, pr, root, owed) {
 			continue
 		}
+		try := store.ReplyTry{CommentID: last.ID, Kind: "thread", AccountID: pr.AccountID, Repo: pr.Repo, Number: pr.Number, Author: last.User.Login}
+		if ok, err := b.startTry(try); err != nil {
+			return err
+		} else if !ok {
+			continue
+		}
 		b.setCurrent(ctx, pr, "Replying to @%s on %s#%d", last.User.Login, pr.Repo, pr.Number)
 		text, resolved, err := b.threadReply(ctx, st, mc, cl, pr, root, list, login, last)
 		if err != nil {
+			b.failTry(ctx, try, err)
 			return err
 		}
 		body := sanitizeModelText(text)
 		outcome, threadID := resolveFailed, ""
+		if resolved && !b.maySettle(ctx, st, cl, pr, root, pending) {
+			resolved = false
+			body += "\n\n" + settleNote
+		}
 		if resolved {
 			// Resolve before replying, so the reply can say what happened
 			// rather than what the model hoped would: GitHub may refuse. The
@@ -224,6 +257,10 @@ func (b *Bot) replyThreads(ctx context.Context, st settings.Settings, mc *jobCli
 			}
 			return err
 		}
+		if outcome == resolveDone {
+			b.clearReopenOwed(pr, root)
+			b.recordResolved(pr, rootID, true)
+		}
 		for _, c := range pending {
 			_ = b.store.MarkHandled(c.ID, "thread", pr.Repo, pr.Number, posted.ID)
 		}
@@ -236,6 +273,39 @@ func (b *Bot) replyThreads(ctx context.Context, st settings.Settings, mc *jobCli
 		b.logf("info", pr.Repo, pr.Number, "%d thread repl(ies) wait for the review of %s, whose fix check may resolve them", waiting, short(pr.HeadSHA))
 	}
 	return nil
+}
+
+// settleNote closes a reply that agrees a finding is settled when nobody the
+// bot answered may settle it (see maySettle).
+const settleNote = "This finding decides whether I approve, so I leave the thread open. Someone with write access to this repository can resolve it, or agree here."
+
+// maySettle reports whether the bot may resolve root's thread because a
+// discussion settled it. Anyone can comment on a public repository, so a
+// finding that holds back approval, or requests changes, is closed that way
+// only if one of the people being answered can write to the repository. One
+// whose code is fixed is closed by the next review's fix check instead.
+func (b *Bot) maySettle(ctx context.Context, st settings.Settings, cl *github.Client, pr *store.PR, root *github.ReviewComment, pending []*github.ReviewComment) bool {
+	if !holdsBack(st, findingSeverity(root.Body)) {
+		return true
+	}
+	asked := map[string]bool{}
+	for _, c := range pending {
+		who := c.User.Login
+		if asked[who] {
+			continue
+		}
+		asked[who] = true
+		perm, err := cl.Permission(ctx, pr.Repo, who)
+		if err != nil {
+			b.logf("warn", pr.Repo, pr.Number, "reading @%s's access to settle the thread on %s:%d: %v", who, root.Path, root.AnyLine(), err)
+			continue
+		}
+		if canWrite(perm) {
+			return true
+		}
+	}
+	b.logf("info", pr.Repo, pr.Number, "the thread on %s:%d stays open: nobody with write access has settled it", root.Path, root.AnyLine())
+	return false
 }
 
 // resolveOutcome is what came of resolving a thread after discussion.
@@ -293,6 +363,13 @@ func (b *Bot) reopenThread(ctx context.Context, cl *github.Client, pr *store.PR,
 	return true
 }
 
+// clearReopenOwed drops the reopen owed to root's thread.
+func (b *Bot) clearReopenOwed(pr *store.PR, root *github.ReviewComment) {
+	if err := b.store.Delete(reopenOwedKey(root.ID)); err != nil {
+		b.logf("warn", pr.Repo, pr.Number, "could not clear the reopen owed to the thread on %s:%d: %v", root.Path, root.AnyLine(), err)
+	}
+}
+
 // reopenOwedKey is the store key that records a reopen owed to the thread
 // whose first comment is rootID, holding the thread's ID. Comment IDs are
 // unique across GitHub, so the key needs no repository.
@@ -343,6 +420,14 @@ var threadSchema = map[string]any{
 	},
 }
 
+// replyGuidelines renders the project docs for a reply. Like a review, it
+// reads them at the base's commit, not by the branch's name, which a tag can
+// have too.
+func (b *Bot) replyGuidelines(ctx context.Context, st settings.Settings, cl *github.Client, pr *store.PR, gp *github.PullRequest, paths []string) string {
+	guide, _ := b.guidelinesFor(ctx, st, cl, pr.Repo, pr.Number, gp.Base.SHA, gp.Base.Ref, paths, 10)
+	return guide
+}
+
 func (b *Bot) threadReply(ctx context.Context, st settings.Settings, mc *jobClient, cl *github.Client, pr *store.PR,
 	root *github.ReviewComment, thread []*github.ReviewComment, login string, last *github.ReviewComment) (text string, resolved bool, err error) {
 	sk := b.loadSkill(st)
@@ -383,7 +468,10 @@ func (b *Bot) threadReply(ctx context.Context, st settings.Settings, mc *jobClie
 		fmt.Fprintf(&sb, "\n--- %s:\n%s\n", who, textutil.Truncate(stripFooter(c.Body), 4000))
 	}
 	fmt.Fprintf(&sb, "\nWrite your reply to @%s's latest message. Respond with the JSON object only.", last.User.Login)
-	guide, _ := b.guidelinesFor(ctx, st, cl, pr.Repo, pr.Number, pr.BaseRef, pr.BaseRef, []string{root.Path}, 10)
+	guide := ""
+	if gp, err := cl.Pull(ctx, pr.Repo, pr.Number); err == nil {
+		guide = b.replyGuidelines(ctx, st, cl, pr, gp, []string{root.Path})
+	}
 	system := threadSystemPrompt(sk.Name, skillText, guide)
 
 	lc, err := mc.get()
@@ -428,6 +516,7 @@ func (b *Bot) replyMentions(ctx context.Context, st settings.Settings, mc *jobCl
 	}
 	re, cmd := mentionRE(slug), reviewCommandRE(slug)
 	var modelErr error
+	may, limited, which := &writers{cl: cl, repo: pr.Repo}, 0, ""
 	for i, c := range ics {
 		if c.User.Login == login || isBotUser(c.User) || !re.MatchString(c.Body) || b.store.IsHandled(c.ID) {
 			continue
@@ -447,21 +536,38 @@ func (b *Bot) replyMentions(ctx context.Context, st settings.Settings, mc *jobCl
 			}
 			continue
 		}
-		if !answer || modelErr != nil {
+		if b.mentionAnswered(pr, c.ID) || !answer || modelErr != nil {
+			continue
+		}
+		try := store.ReplyTry{CommentID: c.ID, Kind: "mention", AccountID: pr.AccountID, Repo: pr.Repo, Number: pr.Number, Author: c.User.Login}
+		ok, limit, err := b.startMention(ctx, st, may, &try)
+		if err != nil {
+			modelErr = err // as below; a later check tries this one again
+			continue
+		}
+		if limit != "" {
+			limited, which = limited+1, limit
+		}
+		if !ok {
 			continue
 		}
 		b.setCurrent(ctx, pr, "Answering @%s on %s#%d", c.User.Login, pr.Repo, pr.Number)
 		text, err := b.mentionReply(ctx, st, mc, cl, pr, ics[:i+1], login)
 		if err != nil {
+			b.failTry(ctx, try, err)
 			modelErr = err // the review requests after it are still acted on
 			continue
 		}
 		posted, err := cl.CreateIssueComment(ctx, pr.Repo, pr.Number, afterPrefix("@"+c.User.Login, sanitizeModelText(text)))
 		if err != nil {
+			b.failTry(ctx, try, err)
 			return err
 		}
-		_ = b.store.MarkHandled(c.ID, "mention", pr.Repo, pr.Number, posted.ID)
+		b.markAnswered(pr, c.ID, posted.ID)
 		b.logf("info", pr.Repo, pr.Number, "answered mention from @%s", c.User.Login)
+	}
+	if limited > 0 {
+		b.logf("warn", pr.Repo, pr.Number, "left %d mention(s) unanswered: the most the bot answers in 24 hours is %s", limited, which)
 	}
 	return modelErr
 }
@@ -492,7 +598,8 @@ func (b *Bot) mentionReply(ctx context.Context, st settings.Settings, mc *jobCli
 	skillText, _, _ := sk.Prompt(paths, totalChars*25/100)
 
 	var sb strings.Builder
-	if gp, err := cl.Pull(ctx, pr.Repo, pr.Number); err == nil {
+	gp, gpErr := cl.Pull(ctx, pr.Repo, pr.Number)
+	if gpErr == nil {
 		sb.WriteString(prHeader(gp))
 	} else {
 		fmt.Fprintf(&sb, "Pull request %s#%d: %s\n", pr.Repo, pr.Number, pr.Title)
@@ -524,7 +631,10 @@ func (b *Bot) mentionReply(ctx context.Context, st settings.Settings, mc *jobCli
 	for _, f := range files {
 		changed = append(changed, f.Filename)
 	}
-	guide, _ := b.guidelinesFor(ctx, st, cl, pr.Repo, pr.Number, pr.BaseRef, pr.BaseRef, changed, 10)
+	guide := ""
+	if gpErr == nil {
+		guide = b.replyGuidelines(ctx, st, cl, pr, gp, changed)
+	}
 	lc, err := mc.get()
 	if err != nil {
 		return "", err

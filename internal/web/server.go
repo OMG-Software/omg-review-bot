@@ -4,16 +4,19 @@ package web
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
 	"embed"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"html/template"
+	"io"
 	"io/fs"
 	"log/slog"
 	"net/http"
 	"net/url"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -41,6 +44,14 @@ type Server struct {
 	// settingsMu makes each change to the instance's settings, from reading
 	// them to saving them, one step, so two can't undo each other's.
 	settingsMu sync.Mutex
+	guard      *guard // limits guessing the administrator password
+	// hosts are the further names the bot may be reached under (AllowHosts).
+	hosts map[string]bool
+	// webhookReads holds a place for each webhook body being read.
+	webhookReads chan struct{}
+	// active counts the requests being answered (see Close).
+	active    atomic.Int64
+	closeWait time.Duration // how long Close waits for them (tests shorten it)
 	// modelLocks holds a *sync.Mutex per organization, doing the same for
 	// changes to its own models (see modelsLock).
 	modelLocks sync.Map
@@ -76,10 +87,11 @@ type Server struct {
 }
 
 func New(st *store.Store, b *bot.Bot, log *slog.Logger) (*Server, error) {
-	s := &Server{store: st, bot: b, log: log, pages: map[string]*template.Template{}}
+	s := &Server{store: st, bot: b, log: log, pages: map[string]*template.Template{},
+		guard: newGuard(), webhookReads: make(chan struct{}, webhookReadsAtOnce)}
 	s.syncAccess, s.endSessions = s.syncMemberships, st.BumpUserEpoch
 	s.saveSecret = func(v string) error { return st.Set(secretKey, v) }
-	s.retryWait = 15 * time.Second
+	s.retryWait, s.closeWait = 15*time.Second, 5*time.Second
 	s.pending.path = filepath.Join(b.DataDir(), "pending-session-ends.json")
 	s.runMarker = filepath.Join(b.DataDir(), "running")
 	if err := s.loadSecret(); err != nil {
@@ -190,8 +202,24 @@ func (s *Server) routes() {
 // publicPaths are reachable without signing in (once an admin password exists).
 var publicPaths = map[string]bool{"/login": true, "/admin-login": true, "/auth/github": true, "/auth/github/callback": true}
 
-// ServeHTTP applies security headers, CSRF protection and authentication.
+const (
+	// maxForm is the largest body of a request other than a skill upload or
+	// a webhook, which have limits of their own.
+	maxForm = 1 << 20
+	// formTimeout is how long such a body may take to arrive.
+	formTimeout = time.Minute
+	// answerTimeout is how long a request may take in all, its answer sent;
+	// modelAnswerTimeout is for the models pages, where testing a model
+	// waits for it as long as its own timeout says (an hour at most).
+	answerTimeout      = 15 * time.Minute
+	modelAnswerTimeout = 70 * time.Minute
+)
+
+// ServeHTTP applies security headers, limits on the request, CSRF protection
+// and authentication.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.active.Add(1)
+	defer s.active.Add(-1)
 	h := w.Header()
 	h.Set("X-Frame-Options", "DENY")
 	h.Set("X-Content-Type-Options", "nosniff")
@@ -199,18 +227,49 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.Set("Content-Security-Policy", "default-src 'self'; img-src 'self' data: https:; style-src 'self'; script-src 'self'; frame-ancestors 'none'")
 
 	path := r.URL.Path
+	limit := answerTimeout
+	if strings.Contains(path, "/models/") {
+		limit = modelAnswerTimeout
+	}
+	rc := http.NewResponseController(w) // its errors: a test's recorder has no deadlines
+	_ = rc.SetWriteDeadline(time.Now().Add(limit))
 	if path == "/webhooks/github" {
 		// Authenticated by its signature, not a session; GitHub sends no Origin.
 		s.webhook(w, r)
 		return
 	}
-	if r.Method != http.MethodGet && r.Method != http.MethodHead && !sameOrigin(r) {
+	upload := path == "/skill/upload"
+	if !upload && r.Body != nil && r.Body != http.NoBody {
+		r.Body = http.MaxBytesReader(w, r.Body, maxForm)
+		_ = rc.SetReadDeadline(time.Now().Add(formTimeout))
+	}
+	if strings.HasPrefix(path, "/static/") {
+		s.mux.ServeHTTP(w, r)
+		return
+	}
+	// Pages can hold private code and settings: no copy is kept by the
+	// browser, or by a proxy on the way.
+	h.Set("Cache-Control", "no-store")
+
+	has, err := s.hasPassword()
+	if err != nil {
+		s.unreadable(w, "read the administrator password", err)
+		return
+	}
+	if ok, err := s.hostAllowed(r.Host, has); err != nil {
+		s.unreadable(w, "read the settings", err)
+		return
+	} else if !ok {
+		s.unknownHost(w, r)
+		return
+	}
+	changes := r.Method != http.MethodGet && r.Method != http.MethodHead
+	if changes && !s.sameOrigin(r) {
 		http.Error(w, "cross-origin request blocked", http.StatusForbidden)
 		return
 	}
 	switch {
-	case strings.HasPrefix(path, "/static/"):
-	case !s.hasPassword():
+	case !has:
 		if path != "/setup" {
 			http.Redirect(w, r, "/setup", http.StatusSeeOther)
 			return
@@ -235,7 +294,43 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		r = withViewer(r, v)
 	}
+	if changes && !upload && !readForm(w, r) {
+		return
+	}
 	s.mux.ServeHTTP(w, r)
+}
+
+// readForm reads the whole form before its handler runs, and answers the
+// request itself if it can't: to the handler, a form that was too large or
+// broke off would look like one whose fields were left blank.
+func readForm(w http.ResponseWriter, r *http.Request) bool {
+	err := r.ParseForm()
+	if err == nil {
+		// Within maxForm, so it's all kept in memory, with no temporary files.
+		if err = r.ParseMultipartForm(2 * maxForm); errors.Is(err, http.ErrNotMultipart) {
+			err = nil
+		}
+	}
+	if err == nil && r.Body != nil {
+		_, err = io.Copy(io.Discard, r.Body) // what follows a multipart form's end
+	}
+	var tooLarge *http.MaxBytesError
+	switch {
+	case err == nil:
+		return true
+	case errors.As(err, &tooLarge):
+		http.Error(w, "The form is too large, so nothing was saved.", http.StatusRequestEntityTooLarge)
+	default:
+		http.Error(w, "The form didn't arrive whole, so nothing was saved. Go back and try again.", http.StatusBadRequest)
+	}
+	return false
+}
+
+// unreadable answers a request that can't be let through or refused while
+// the database can't be read.
+func (s *Server) unreadable(w http.ResponseWriter, what string, err error) {
+	s.log.Error(what, "err", err)
+	http.Error(w, "The bot can't read its database right now. Try again in a moment; if it keeps happening, check the bot's log.", http.StatusServiceUnavailable)
 }
 
 // adminOnly restricts a handler to administrators.
@@ -262,6 +357,7 @@ func (s *Server) notFound(w http.ResponseWriter, r *http.Request) {
 
 type page struct {
 	Title  string
+	Code   int // the HTTP status, if not 200
 	Nav    string
 	Msg    string
 	Err    string
@@ -280,10 +376,10 @@ func (p page) CanManage() bool { return p.Role == "admin" || p.Role == store.Rol
 func (s *Server) render(w http.ResponseWriter, r *http.Request, name string, p page) {
 	q := r.URL.Query()
 	if p.Msg == "" {
-		p.Msg = q.Get("msg")
+		p.Msg = s.flashed(r, q, "msg")
 	}
 	if p.Err == "" {
-		p.Err = q.Get("err")
+		p.Err = s.flashed(r, q, "err")
 	}
 	p.V = me(r)
 	p.Auth = p.V != nil
@@ -303,23 +399,53 @@ func (s *Server) render(w http.ResponseWriter, r *http.Request, name string, p p
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if p.Code != 0 {
+		w.WriteHeader(p.Code)
+	}
 	_, _ = buf.WriteTo(w)
 }
 
-func redirectMsg(w http.ResponseWriter, r *http.Request, to, msg string) {
-	http.Redirect(w, r, withQuery(to, "msg", msg), http.StatusSeeOther)
+func (s *Server) redirectMsg(w http.ResponseWriter, r *http.Request, to, msg string) {
+	http.Redirect(w, r, s.withFlash(r, to, "msg", msg), http.StatusSeeOther)
 }
 
-func redirectErr(w http.ResponseWriter, r *http.Request, to string, err error) {
-	http.Redirect(w, r, withQuery(to, "err", err.Error()), http.StatusSeeOther)
+func (s *Server) redirectErr(w http.ResponseWriter, r *http.Request, to string, err error) {
+	http.Redirect(w, r, s.withFlash(r, to, "err", err.Error()), http.StatusSeeOther)
 }
 
-func withQuery(to, k, v string) string {
-	sep := "?"
-	if strings.Contains(to, "?") {
-		sep = "&"
+// withFlash adds a message (k "msg" or "err") to the address to, for the
+// page there to show. It's signed for the person it's meant for, so a link
+// made by anyone else can't put words on the bot's pages.
+func (s *Server) withFlash(r *http.Request, to, k, v string) string {
+	u, err := url.Parse(to)
+	if err != nil {
+		return to
 	}
-	return to + sep + k + "=" + url.QueryEscape(v)
+	q := u.Query()
+	q.Del("msg")
+	q.Del("err")
+	q.Set(k, v)
+	q.Set("sig", s.sign(flashPayload(r, k, v)))
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
+// flashed returns the message k of the address, if the bot put it there for
+// this viewer.
+func (s *Server) flashed(r *http.Request, q url.Values, k string) string {
+	v := q.Get(k)
+	if v == "" || !hmac.Equal([]byte(q.Get("sig")), []byte(s.sign(flashPayload(r, k, v)))) {
+		return ""
+	}
+	return v
+}
+
+func flashPayload(r *http.Request, k, v string) string {
+	who := "nobody"
+	if m := me(r); m != nil {
+		who = strconv.FormatInt(m.ID, 10)
+	}
+	return "flash|" + who + "|" + k + "|" + v
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {

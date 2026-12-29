@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -30,6 +31,7 @@ func env(key, def string) string {
 func main() {
 	listen := flag.String("listen", env("PRBOT_LISTEN", "127.0.0.1:8080"), "address for the web UI (use 0.0.0.0:8080 to allow other machines)")
 	data := flag.String("data", env("PRBOT_DATA", "data"), "data directory for the database and skill")
+	hosts := flag.String("hosts", env("PRBOT_HOSTS", ""), "further host names the web UI may be opened under, separated by commas (IP addresses, localhost and the Public URL always work)")
 	resetPw := flag.Bool("reset-password", false, "clear the admin password (set a new one in the web UI), then exit")
 	showVersion := flag.Bool("version", false, "print the version, then exit")
 	flag.Parse()
@@ -39,13 +41,13 @@ func main() {
 		return
 	}
 
-	if err := run(*listen, *data, *resetPw); err != nil {
+	if err := run(*listen, *data, *hosts, *resetPw); err != nil {
 		fmt.Fprintln(os.Stderr, "prbot:", err)
 		os.Exit(1)
 	}
 }
 
-func run(listen, dataDir string, resetPw bool) error {
+func run(listen, dataDir, hosts string, resetPw bool) error {
 	service := isService()
 	if !filepath.IsAbs(dataDir) && service {
 		// Services start in a system directory; keep data next to the binary.
@@ -54,6 +56,10 @@ func run(listen, dataDir string, resetPw bool) error {
 		}
 	}
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		return err
+	}
+	warning, err := makePrivate(dataDir)
+	if err != nil {
 		return err
 	}
 
@@ -67,8 +73,11 @@ func run(listen, dataDir string, resetPw bool) error {
 		out = f
 	}
 	logger := slog.New(slog.NewTextHandler(out, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	if warning != "" {
+		logger.Warn(warning)
+	}
 
-	st, err := store.Open(filepath.Join(dataDir, "prbot.db"))
+	st, err := store.Open(filepath.Join(dataDir, dbFile))
 	if err != nil {
 		return err
 	}
@@ -82,6 +91,13 @@ func run(listen, dataDir string, resetPw bool) error {
 		return nil
 	}
 
+	// Before anything is changed: a second copy started by mistake stops here.
+	ln, err := net.Listen("tcp", listen)
+	if err != nil {
+		return err
+	}
+	defer ln.Close()
+
 	logger.Info("starting prbot", "version", version.String())
 	b := bot.New(st, dataDir, logger)
 	srv, err := web.New(st, b, logger)
@@ -89,28 +105,53 @@ func run(listen, dataDir string, resetPw bool) error {
 		return err
 	}
 
+	if err := srv.AllowHosts(hosts); err != nil {
+		return errors.Join(fmt.Errorf("-hosts: %w", err), srv.Close())
+	}
+
 	return runPlatform(func(ctx context.Context) error {
 		go b.Run(ctx)
-		hs := &http.Server{Addr: listen, Handler: srv, ReadHeaderTimeout: 10 * time.Second}
+		limit := newConnLimiter(ln, maxConns)
+		// There's no WriteTimeout, as testing a model can take an hour: the
+		// web server sets a deadline for each answer. It does the same for
+		// each form, so ReadTimeout only has to allow the largest upload, a
+		// 25 MB skill, on a slow link.
+		hs := &http.Server{Handler: srv, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 10 * time.Minute,
+			IdleTimeout: 2 * time.Minute, ConnState: limit.connState}
 		errc := make(chan error, 1)
 		go func() {
 			logger.Info("web UI listening", "url", "http://"+listen, "data", dataDir)
-			errc <- hs.ListenAndServe()
+			errc <- hs.Serve(limit)
 		}()
 		select {
 		case <-ctx.Done():
-			sctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
 			logger.Info("shutting down")
-			if err := hs.Shutdown(sctx); err != nil {
-				return err
-			}
-			return srv.Close()
+			defer b.Shutdown(5 * time.Second) // before the store closes
+			return shutDown(hs, srv, shutdownWait, logger)
 		case err := <-errc:
-			if errors.Is(err, http.ErrServerClosed) {
-				return nil
-			}
-			return err
+			_ = hs.Close()
+			return errors.Join(err, srv.Close())
 		}
 	})
+}
+
+// maxConns is how many connections to the web UI are open at once. It leaves
+// most of even a low limit on open files to the database, git and the calls
+// to GitHub and the models.
+const maxConns = 512
+
+// shutdownWait is how long requests under way have to finish at a stop.
+const shutdownWait = 10 * time.Second
+
+// shutDown stops hs, cutting off requests that take longer than wait, and
+// then closes srv, which records a clean stop. A client that never finishes
+// its request can't keep that from happening.
+func shutDown(hs *http.Server, srv io.Closer, wait time.Duration, logger *slog.Logger) error {
+	ctx, cancel := context.WithTimeout(context.Background(), wait)
+	defer cancel()
+	if err := hs.Shutdown(ctx); err != nil {
+		logger.Warn("closing the connections of requests that didn't finish", "err", err)
+		_ = hs.Close()
+	}
+	return srv.Close()
 }
