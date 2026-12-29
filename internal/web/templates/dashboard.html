@@ -18,7 +18,7 @@
   <form method="post" action="/reviews/resume"><button>Resume reviews</button></form>
 </div>
 {{else if .StopUnsaved}}
-<div class="card warn" id="stopped">
+<div class="card warn" id="resume-unsaved">
   <h3>Reviews are resumed, but that isn't recorded</h3>
   <p>A restart would stop them again. Check the disk the bot's data is on, then try again.</p>
   <form method="post" action="/reviews/resume"><button>Try again</button></form>
