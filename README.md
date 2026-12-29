@@ -142,7 +142,9 @@ In **Settings → Models → Manage models**:
    99.9th percentile of their time (at least 5 minutes). The stopped call counts as a failed call
    and, with **Failover**, the next model takes over. The limits are read again every hour, and a
    limit is applied only if it is lower than your **Max output tokens** or **Timeout**. Limits are
-   kept apart per server, so a model pointed at another server learns afresh. A **Sign in with
+   kept apart per server, so a model pointed at another server learns afresh. The time limit is also
+   learned afresh when you raise the number of review slots, or one org's share of them, as a busier
+   server may answer more slowly: until 200 calls have succeeded since, only your **Timeout** applies. A **Sign in with
    ChatGPT** model gets only the time limit, as its requests carry no output cap. An answer cut off
    at its output cap isn't learned from: it shows only the cap, not what the answer needed. The
    activity log says when a model's limits first apply or change. **Test model** ignores them.
@@ -352,10 +354,15 @@ to one. Its keys are stored encrypted with a key kept outside the database: `sec
 folder, or `PRBOT_SECRET_KEY` (64 hex characters) if set. Back the key up with the database: without
 it, orgs have to enter their keys again.
 
-**Sharing the review slots.** The bot runs four jobs at once. One org's jobs may hold at most 50%
-of them (two) at a time; its others wait for one of its own to finish, even when no other org has
-work. Change the share in **Settings → Sharing the review slots**. If the bot only serves one
-org, set it to 100% so all four slots are used.
+**Review slots.** The bot runs up to four jobs (reviews or replies) at once by default. Set the
+slider in **Settings → Review slots** to anything from 1 to 16. The change applies as soon as it's
+saved: with more slots, waiting jobs start at once; with fewer, the jobs already running finish, and
+no new ones start until fewer than the new number are left. More slots send your models more requests at a time, so
+pick a number your model server, or your provider's rate limit, can take.
+
+**Sharing the review slots.** One org's jobs may hold at most 50% of the slots (two of four) at a
+time; its others wait for one of its own to finish, even when no other org has work. Change the
+share in the same section. If the bot only serves one org, set it to 100% so every slot is used.
 
 ### Adding more organizations
 
@@ -617,11 +624,15 @@ event checks it for replies, so polling only catches anything missed.
 **Reviewing.**
 
 1. When a PR's head commit changes, the PR becomes `pending`. After the *wait after push*
-   delay, it's queued. Every push, seen by the poll or a webhook, restarts that wait. Up to four jobs (reviews or replies) run at once, each on a different PR, so
-   the model never gets more than four requests at a time. A PR's own jobs run one after another.
-   The dashboard shows the four review slots, each with the PR it's working on or `Idle`, and how many
+   delay, it's queued. Every push, seen by the poll or a webhook, restarts that wait. As many jobs (reviews or replies) run at once as there are review slots (four
+   unless you change it), each on a different PR. A PR's own jobs run one after another.
+   The dashboard shows the review slots, each with the PR it's working on or `Idle`, and how many
    jobs are waiting for one, split into reviews and reply checks (looking through a PR's comments for
-   replies and mentions to answer). A PR can have one of each waiting. A PR's own
+   replies and mentions to answer). A PR can have one of each waiting. **See the order** there opens
+   the *Review queue* page (administrators only), which lists the waiting jobs in the order they're
+   expected to run: normally the order they were queued in. It also says when a job waits for another
+   one on its PR, or for its org's share of the slots; jobs behind such a one can go first. PRs still
+   in their *wait after push* aren't in the queue yet. A PR's own
    page shows a progress card while the bot has work for it: `Queued` while it waits for a slot, then
    what the bot is doing, how long that step and the whole job have taken, and, in a review, a cell
    for each part of the diff (done, being reviewed, waiting; up to 24 parts, past which the part is

@@ -93,7 +93,7 @@ func TestPagesRender(t *testing.T) {
 	}
 
 	form := url.Values{
-		"gh_app_id": {"42"}, "gh_api_base": {"https://api.github.com"}, "lim_org_slot_percent": {"75"},
+		"gh_app_id": {"42"}, "gh_api_base": {"https://api.github.com"}, "lim_slots": {"12"}, "lim_org_slot_percent": {"75"},
 		"rv_enabled": {"on"}, "rv_ignore": {"*.lock\nvendor/"},
 		"rv_comment_level": {"P4"}, "rv_approval_level": {"P5"}, // approval broader than comments: clamped to P4
 		"rv_request_changes_level": {"P5"}, // broader than the approval level: clamped to P4 too
@@ -102,10 +102,25 @@ func TestPagesRender(t *testing.T) {
 	}
 	post("/settings", form, ts.URL)
 	got, _ := settings.Load(st)
-	if got.GitHub.AppID != 42 || got.Limits.OrgSlotPercent != 75 || got.Limits.OrgSlots(4) != 3 ||
+	if got.GitHub.AppID != 42 || got.Limits.OrgSlotPercent != 75 || got.Limits.Slots != 12 || got.Limits.OrgSlots() != 9 ||
 		len(got.Review.IgnorePatterns) != 2 || got.Replies.Enabled || got.Review.CommentLevel != "P4" || got.Review.ApprovalLevel != "P4" ||
 		got.Review.RequestChangesLevel != "P4" || got.Review.MaxRounds != 30 || len(got.Review.GuidelineFiles) != 2 || got.Review.GuidelineFiles[1] != "/CONTRIBUTING.md" {
 		t.Errorf("settings not saved as submitted: %+v", got)
+	}
+	// Raising the slots is dated, as model calls may take longer since; a
+	// save that doesn't raise them keeps the date.
+	raised := got.Limits.RaisedAt
+	if raised == 0 {
+		t.Error("raising the review slots from 4 to 12 wasn't dated")
+	}
+	got.Limits.RaisedAt = 1000 // long ago
+	if err := settings.Save(st, got); err != nil {
+		t.Fatal(err)
+	}
+	form.Set("lim_slots", "6")
+	post("/settings", form, ts.URL)
+	if got, _ = settings.Load(st); got.Limits.Slots != 6 || got.Limits.RaisedAt != 1000 {
+		t.Errorf("after lowering: %+v, want 6 slots and the date kept", got.Limits)
 	}
 	// The instance's models: a second one is added, they're used in turn,
 	// and the last one can't be removed.

@@ -530,3 +530,87 @@ func TestCutoffIsKeptApartPerServer(t *testing.T) {
 		t.Error("a configuration pointed at another server reused the old server's cut-off")
 	}
 }
+
+// Once more jobs may run at once, the time cut-off learned before then no
+// longer applies, however often it's read, and is learned afresh from the
+// calls made since. The output cap stays.
+func TestRaisedLoadRelearnsTimeCutoff(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	raised := now.Add(time.Minute).Unix()
+	sinceRaise := store.ModelCallStats{ConfigID: "m1", Provider: "openai", Model: "x"}
+	load := func(since int64) ([]store.ModelCallStats, error) {
+		if since >= raised {
+			return []store.ModelCallStats{sinceRaise}, nil
+		}
+		return []store.ModelCallStats{{ConfigID: "m1", Provider: "openai", Model: "x", Calls: 2000, CompletionP999: 20000, DurationMSP999: (3 * time.Minute).Milliseconds()}}, nil
+	}
+	c := &cutoffCache{now: func() time.Time { return now }, load: load}
+	u := modelUse{cfg: settings.LLM{ID: "m1", Provider: "openai", Model: "x", TimeoutSeconds: 600}, cutoffs: c}
+	if v, _ := u.learned(); v.duration != 6*time.Minute {
+		t.Fatalf("before: %+v", v)
+	}
+	expect := func(when string, want time.Duration) {
+		t.Helper()
+		v, ok := u.learned()
+		if !ok || v.duration != want || v.outputTokens != 30720 || u.cutoffTimeout(v) != want {
+			t.Errorf("%s: %+v (%v), want %s and the output cap kept", when, v, ok, want)
+		}
+	}
+	now = now.Add(time.Minute)
+	c.loadRaised(raised)
+	expect("at once", 0)
+	now = now.Add(cutoffRefresh)
+	sinceRaise.Calls, sinceRaise.DurationMSP999 = cutoffMinCalls-1, (4 * time.Minute).Milliseconds()
+	expect("with too few calls since", 0)
+	c.loadRaised(raised) // the settings read again, unchanged
+	now = now.Add(cutoffRefresh)
+	sinceRaise.Calls = cutoffMinCalls
+	expect("with enough calls since", 8*time.Minute)
+	c.loadRaised(raised)
+	expect("with the settings read again", 8*time.Minute)
+
+	// A restart remembers when the load was raised, so it doesn't go back to
+	// the old calls.
+	c = &cutoffCache{now: c.now, load: load}
+	c.loadRaised(raised)
+	u.cutoffs = c
+	expect("after a restart", 8*time.Minute)
+}
+
+// The load raised while the cut-offs are being read: what that reading learned
+// from the calls before isn't kept.
+func TestLoadRaisedDuringRead(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	raised := now.Unix()
+	var c *cutoffCache
+	c = &cutoffCache{now: func() time.Time { return now }, load: func(since int64) ([]store.ModelCallStats, error) {
+		c.loadRaised(raised)
+		if since >= raised {
+			return nil, nil
+		}
+		return []store.ModelCallStats{{ConfigID: "m1", Provider: "openai", Model: "x", Calls: 2000, CompletionP999: 20000, DurationMSP999: 1000}}, nil
+	}}
+	u := modelUse{cfg: settings.LLM{ID: "m1", Provider: "openai", Model: "x"}, cutoffs: c}
+	if v, ok := u.learned(); ok {
+		t.Errorf("kept a reading from before the load was raised: %+v", v)
+	}
+	if v, ok := u.learned(); !ok || v.duration != 0 || v.outputTokens != 30720 {
+		t.Errorf("next reading = %+v (%v), want the output cap alone", v, ok)
+	}
+}
+
+// Saving more review slots reaches the bot's learned time cut-offs.
+func TestMoreSlotsDropTimeCutoffs(t *testing.T) {
+	b := newProgressBot(t)
+	u := modelUse{cfg: settings.LLM{ID: "m1", Provider: "openai", Model: "x"}}
+	b.cutoffs = seeded(u, modelCutoff{outputTokens: 30720, duration: 5 * time.Minute})
+	cfg := b.Settings()
+	cfg.Limits.Slots, cfg.Limits.RaisedAt = 16, time.Now().Unix()
+	if err := settings.Save(b.store, cfg); err != nil {
+		t.Fatal(err)
+	}
+	b.SettingsSaved()
+	if v, ok := b.cutoffs.get(u); !ok || v.duration != 0 || v.outputTokens != 30720 {
+		t.Errorf("cut-off = %+v (%v), want the time dropped and the output cap kept", v, ok)
+	}
+}

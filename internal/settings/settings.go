@@ -122,18 +122,40 @@ type Poll struct {
 
 // Limits share the instance between organizations.
 type Limits struct {
+	// Slots is how many jobs (reviews and replies) the bot runs at once, from
+	// MinSlots to MaxSlots.
+	Slots int `json:"slots"`
 	// OrgSlotPercent is the largest share of the review slots (workers) one
 	// organization's jobs may hold at once, so one busy organization can't
 	// keep the others waiting. At least one slot is always allowed.
 	OrgSlotPercent int `json:"org_slot_percent"`
+	// RaisedAt is when more jobs than before were last let run at once (Unix
+	// seconds; 0 = never), overall or for one organization. How long model
+	// calls took before then says little about how long they take since, as a
+	// busier model server may answer more slowly.
+	RaisedAt int64 `json:"raised_at,omitempty"`
 }
+
+// The review slots an administrator can choose from, and how many there are
+// until one does.
+const (
+	MinSlots     = 1
+	MaxSlots     = 16
+	DefaultSlots = 4
+)
 
 // DefaultOrgSlotPercent is Limits.OrgSlotPercent unless an administrator changes it.
 const DefaultOrgSlotPercent = 50
 
-// OrgSlots is how many of slots one organization's jobs may hold at once.
-func (l Limits) OrgSlots(slots int) int {
-	return max(1, min(slots, slots*l.OrgSlotPercent/100))
+// OrgSlots is how many of the slots one organization's jobs may hold at once.
+func (l Limits) OrgSlots() int {
+	return max(1, min(l.Slots, l.Slots*l.OrgSlotPercent/100))
+}
+
+// RaisedFrom reports whether l lets more jobs run at once than old did,
+// overall or for one organization.
+func (l Limits) RaisedFrom(old Limits) bool {
+	return l.Slots > old.Slots || l.OrgSlots() > old.OrgSlots()
 }
 
 type Settings struct {
@@ -339,7 +361,7 @@ func Defaults() Settings {
 		},
 		Replies: Replies{Enabled: true, Mentions: true, MaxPerThread: 5},
 		Poll:    Poll{IntervalSeconds: 60, RepoRefreshMinutes: 15, WebhookIntervalSeconds: 900},
-		Limits:  Limits{OrgSlotPercent: DefaultOrgSlotPercent},
+		Limits:  Limits{Slots: DefaultSlots, OrgSlotPercent: DefaultOrgSlotPercent},
 		// Models is left empty: Normalize makes LLM above the only model, and
 		// settings saved before there were several keep theirs the same way.
 	}
@@ -365,6 +387,10 @@ func (s *Settings) Normalize() {
 	}
 	s.Models.Normalize()
 	s.LLM = s.Models.Primary()
+	if s.Limits.Slots == 0 {
+		s.Limits.Slots = DefaultSlots // saved before the setting existed
+	}
+	s.Limits.Slots = clamp(s.Limits.Slots, MinSlots, MaxSlots)
 	if s.Limits.OrgSlotPercent == 0 {
 		s.Limits.OrgSlotPercent = DefaultOrgSlotPercent // saved before the setting existed
 	}

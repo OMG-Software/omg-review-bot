@@ -1939,3 +1939,34 @@ func TestDailyLimitAdminOnly(t *testing.T) {
 		t.Errorf("settings page with the usage unreadable = %d:\n%s", code, body)
 	}
 }
+
+// TestQueuePage: administrators see the waiting jobs in the order they're
+// due, and nobody else sees the page, as it covers every organization.
+func TestQueuePage(t *testing.T) {
+	s := newTestSite(t)
+	s.seedOrgs()
+	s.signIn()
+	if code, body, _ := s.get("/queue"); code == http.StatusOK || strings.Contains(body, "Review queue") {
+		t.Fatalf("an organization's member got the queue: %d", code)
+	}
+	if err := s.st.SetUserAdmin(aliceID, true); err != nil {
+		t.Fatal(err)
+	}
+	if code, body, _ := s.get("/queue"); code != http.StatusOK || !strings.Contains(body, "Nothing is waiting.") {
+		t.Fatalf("empty queue = %d: %s", code, body)
+	}
+	// The bot isn't running, so these stay queued.
+	for _, err := range []error{s.b.CheckReplies("other/secret", 3, otherID), s.b.ReviewNow("acme/web", 7, acmeID)} {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, body, _ := s.get("/queue")
+	first, second := strings.Index(body, "Secret change"), strings.Index(body, "Acme change")
+	if first < 0 || second < first || !strings.Contains(body[first:second], "Reply check") || !strings.Contains(body[second:], "requested") {
+		t.Errorf("the queue isn't listed in order: %s", body)
+	}
+	if _, body, _ := s.get("/"); !strings.Contains(body, `href="/queue"`) {
+		t.Error("the dashboard doesn't link to the queue")
+	}
+}

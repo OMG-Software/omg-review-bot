@@ -61,6 +61,15 @@
     for (const el of form.querySelectorAll("[data-signin-note]")) el.hidden = !signIn;
   });
 
+  // A slider shows its value as it moves (and at once: the browser may have
+  // restored another one than the page was sent with).
+  for (const slider of document.querySelectorAll("input[data-value-out]")) {
+    const out = document.getElementById(slider.dataset.valueOut);
+    const show = () => { out.textContent = slider.value; };
+    slider.addEventListener("input", show);
+    show();
+  }
+
   // "Generate" fills a secret field with a random value and shows it, so it
   // can be copied into the GitHub App's settings before saving.
   document.addEventListener("click", (e) => {

@@ -208,6 +208,38 @@ func (s *Server) dashboardData() map[string]any {
 
 // ---------- pull requests and reviews ----------
 
+// queueShown is the most waiting jobs the queue page lists.
+const queueShown = 200
+
+// queueRow is one waiting job on the queue page.
+type queueRow struct {
+	bot.QueuedJob
+	Title string
+}
+
+// WaitsForPR and WaitsForShare say what holds the job back besides the jobs
+// ahead of it.
+func (q queueRow) WaitsForPR() bool    { return q.Waits == bot.WaitPR }
+func (q queueRow) WaitsForShare() bool { return q.Waits == bot.WaitShare }
+
+// queuePage lists the jobs waiting for a review slot, in the order they're
+// expected to run.
+func (s *Server) queuePage(w http.ResponseWriter, r *http.Request) {
+	jobs := s.bot.Queue()
+	rows := make([]queueRow, 0, min(len(jobs), queueShown))
+	for _, j := range jobs[:min(len(jobs), queueShown)] {
+		row := queueRow{QueuedJob: j}
+		// The name may have passed to another account's PR since.
+		if pr, err := s.store.GetPR(j.Repo, j.Number); err == nil && pr != nil && (j.Account == 0 || j.Account == pr.AccountID) {
+			row.Title = pr.Title
+		}
+		rows = append(rows, row)
+	}
+	s.render(w, r, "queue.html", page{Title: "Review queue", Nav: "queue", D: map[string]any{
+		"Rows": rows, "More": len(jobs) - len(rows),
+	}})
+}
+
 // prStatuses are the PR statuses the pull request list can be filtered by.
 var prStatuses = []string{"pending", "reviewing", "reviewed", "baseline", "draft", "skipped", "error", "limit", "daily", "closed"}
 
@@ -471,7 +503,7 @@ func (s *Server) settingsPage(w http.ResponseWriter, r *http.Request) {
 		"HasClientSecret": st.GitHub.ClientSecret != "", "HasWebhookSecret": st.GitHub.WebhookSecret != "",
 		"CallbackURL": base + "/auth/github/callback", "WebhookURL": base + "/webhooks/github",
 		"Providers": settings.Providers, "Severities": settings.Severities,
-		"SkillDir": s.bot.SkillDir(st), "Instance": true, "Workers": bot.Workers,
+		"SkillDir": s.bot.SkillDir(st), "Instance": true, "MinSlots": settings.MinSlots, "MaxSlots": settings.MaxSlots,
 	}})
 }
 
@@ -548,6 +580,7 @@ func parseSettings(r *http.Request, cur settings.Settings) settings.Settings {
 	v.Poll.IntervalSeconds = num("poll_interval", v.Poll.IntervalSeconds)
 	v.Poll.RepoRefreshMinutes = num("poll_refresh", v.Poll.RepoRefreshMinutes)
 	v.Poll.WebhookIntervalSeconds = num("poll_webhook_interval", v.Poll.WebhookIntervalSeconds)
+	v.Limits.Slots = num("lim_slots", v.Limits.Slots)
 	v.Limits.OrgSlotPercent = num("lim_org_slot_percent", v.Limits.OrgSlotPercent)
 	v.Normalize()
 	return v
@@ -556,7 +589,11 @@ func parseSettings(r *http.Request, cur settings.Settings) settings.Settings {
 func (s *Server) settingsSubmit(w http.ResponseWriter, r *http.Request) {
 	s.settingsMu.Lock()
 	defer s.settingsMu.Unlock()
-	v := parseSettings(r, s.bot.Settings())
+	cur := s.bot.Settings()
+	v := parseSettings(r, cur)
+	if v.Limits.RaisedFrom(cur.Limits) {
+		v.Limits.RaisedAt = time.Now().Unix()
+	}
 	if err := settings.CheckPublicURL(v.GitHub.PublicURL); err != nil {
 		redirectErr(w, r, "/settings", err)
 		return
