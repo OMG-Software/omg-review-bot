@@ -3,8 +3,6 @@ package bot
 import (
 	"context"
 	"fmt"
-	"io"
-	"log/slog"
 	"strings"
 	"testing"
 	"time"
@@ -311,7 +309,7 @@ func TestOwedReopenComesBeforeTheNextReply(t *testing.T) {
 	}
 
 	// The bot restarts: what it owes the thread is kept in the store.
-	e.b = New(e.st, t.TempDir(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	e.b = newTestBot(t, e.st, t.TempDir())
 
 	// Replies post again, and the model no longer agrees, but the reopen
 	// still fails: the thread isn't answered.

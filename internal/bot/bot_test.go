@@ -10,7 +10,6 @@ import (
 	"encoding/pem"
 	"fmt"
 	"io"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -641,7 +640,7 @@ func newReviewEnv(t *testing.T, review string, tune func(*settings.Settings)) *r
 	if err := settings.Save(st, cfg); err != nil {
 		t.Fatal(err)
 	}
-	b := New(st, dir, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	b := newTestBot(t, st, dir)
 	return &reviewEnv{gh: gh, lm: lm, st: st, cfg: cfg, b: b, ctx: context.Background()}
 }
 
@@ -1368,7 +1367,7 @@ func TestStaleSnapshotIgnored(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	b := New(st, t.TempDir(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	b := newTestBot(t, st, t.TempDir())
 	cfg := settings.Defaults()
 	r := store.Repo{ID: 1, InstallationID: 10, AccountID: 500, FullName: "acme/web", Enabled: true, Synced: true}
 	pull := func(sha, updated string) *github.PullRequest {
@@ -1449,7 +1448,7 @@ func TestAllowListDoesntUninstall(t *testing.T) {
 	if err := settings.Save(st, cfg); err != nil {
 		t.Fatal(err)
 	}
-	b := New(st, dir, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	b := newTestBot(t, st, dir)
 	ctx := context.Background()
 	active := func(id int64) bool {
 		o, err := st.GetOrg(id)
@@ -1523,7 +1522,7 @@ func TestRepoSyncThrottled(t *testing.T) {
 	if err := settings.Save(st, cfg); err != nil {
 		t.Fatal(err)
 	}
-	b := New(st, dir, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	b := newTestBot(t, st, dir)
 	ctx := context.Background()
 	syncs := func() int {
 		gh.mu.Lock()
@@ -1562,7 +1561,7 @@ func TestReusedRepoName(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	b := New(st, t.TempDir(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	b := newTestBot(t, st, t.TempDir())
 	cfg := settings.Defaults()
 	pull := func(sha, updated string) *github.PullRequest {
 		p := &github.PullRequest{Number: 7, State: "open", UpdatedAt: updated}
@@ -1690,7 +1689,7 @@ func TestSyncRequestDuringSync(t *testing.T) {
 		if err := settings.Save(st, cfg); err != nil {
 			t.Fatal(err)
 		}
-		b = New(st, dir, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		b = newTestBot(t, st, dir)
 		return b, st, func() { st.Close(); ghSrv.Close() }
 	})()
 	defer cleanup()
@@ -1735,7 +1734,7 @@ func TestLastWebhookSurvivesRestart(t *testing.T) {
 	if _, err := st.RecordDelivery(store.Delivery{ID: "d1", Event: "ping", ReceivedAt: at}); err != nil {
 		t.Fatal(err)
 	}
-	b := New(st, dir, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	b := newTestBot(t, st, dir)
 	if got := b.Status().LastWebhook; got.Unix() != at {
 		t.Errorf("last webhook after a restart = %v, want %v", got, time.Unix(at, 0))
 	}
@@ -1782,7 +1781,7 @@ func TestDelayedSyncRequestDuringSync(t *testing.T) {
 	if err := settings.Save(st, cfg); err != nil {
 		t.Fatal(err)
 	}
-	b := New(st, dir, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	b := newTestBot(t, st, dir)
 	b.syncGap = 100 * time.Millisecond
 	ctx := context.Background()
 	syncs := func() int {
@@ -1849,7 +1848,7 @@ func TestPausedOrgNotReviewedOrRepliedIn(t *testing.T) {
 	if err := st.SavePR(&store.PR{Repo: "acme/web", Number: 7, Open: true, Status: "pending", AccountID: 500}); err != nil {
 		t.Fatal(err)
 	}
-	b := New(st, dir, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	b := newTestBot(t, st, dir)
 	if err := b.ReviewNow("acme/web", 7, 500); err == nil || !strings.Contains(err.Error(), "paused") {
 		t.Errorf("manual review of a paused organization's PR = %v; want it refused", err)
 	}
@@ -1880,7 +1879,7 @@ func TestInterruptedReviewReusesNotice(t *testing.T) {
 	if err := settings.Save(st, cfg); err != nil {
 		t.Fatal(err)
 	}
-	b := New(st, dir, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	b := newTestBot(t, st, dir)
 	ctx := context.Background()
 	app, err := b.getApp(ctx, b.Settings())
 	if err != nil {
@@ -1936,7 +1935,7 @@ func TestUnreadablePolicyFailsClosed(t *testing.T) {
 	if err := settings.Save(st, cfg); err != nil {
 		t.Fatal(err)
 	}
-	b := New(st, dir, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	b := newTestBot(t, st, dir)
 	if got := b.settingsFor(cfg, 500); !got.Review.Enabled {
 		t.Fatal("an organization with no policy of its own doesn't get the instance's settings")
 	}
@@ -1966,7 +1965,7 @@ func TestNoticeLookupFailureSkipsNotice(t *testing.T) {
 	if err := settings.Save(st, cfg); err != nil {
 		t.Fatal(err)
 	}
-	b := New(st, dir, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	b := newTestBot(t, st, dir)
 	ctx := context.Background()
 	app, err := b.getApp(ctx, b.Settings())
 	if err != nil {
@@ -2008,7 +2007,7 @@ func TestExcludedInstallationKeepsLegacyRepos(t *testing.T) {
 	if err := st.UpsertRepo(300, 10, 0, "acme/legacy", false); err != nil { // no account yet
 		t.Fatal(err)
 	}
-	b := New(st, dir, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	b := newTestBot(t, st, dir)
 	if _, err := b.SyncRepos(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -2030,7 +2029,7 @@ func TestManualActionsBoundToAccount(t *testing.T) {
 	if err := st.SavePR(&store.PR{Repo: "acme/web", Number: 7, Open: true, Status: "pending", AccountID: 500}); err != nil {
 		t.Fatal(err)
 	}
-	b := New(st, dir, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	b := newTestBot(t, st, dir)
 	if err := b.ReviewNow("acme/web", 7, 600); err == nil {
 		t.Error("manual review for another account's PR accepted")
 	}
@@ -2122,7 +2121,7 @@ func forcedRetryBot(t *testing.T, queueLen int) (*Bot, func() (job, bool), func(
 	if err := st.SavePR(&store.PR{Repo: "acme/web", Number: 7, Open: true, AccountID: 500}); err != nil {
 		t.Fatal(err)
 	}
-	b := New(st, dir, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	b := newTestBot(t, st, dir)
 	b.jobs = make(chan job, queueLen)
 	b.policyRetry = 10 * time.Millisecond
 	if err := b.ReviewNow("acme/web", 7, 500); err != nil {
@@ -2167,7 +2166,7 @@ func TestReviewThreadWebhookHasPR(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	b := New(st, t.TempDir(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	b := newTestBot(t, st, t.TempDir())
 	// Abridged from GitHub's documented pull_request_review_thread payload.
 	body := `{"action":"unresolved",
 	  "pull_request":{"number":7,"state":"open","head":{"sha":"aaa"},"base":{"ref":"main"}},
@@ -2206,7 +2205,7 @@ func newGitHubBot(t *testing.T) (*Bot, *store.Store, *github.App) {
 	if err := settings.Save(st, cfg); err != nil {
 		t.Fatal(err)
 	}
-	b := New(st, dir, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	b := newTestBot(t, st, dir)
 	app, err := b.getApp(context.Background(), b.Settings())
 	if err != nil {
 		t.Fatal(err)

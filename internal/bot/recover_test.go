@@ -4,8 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"io"
-	"log/slog"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -52,7 +50,7 @@ func newCrashEnv(t *testing.T, prs ...int) *crashEnv {
 // the PRs whose review is queued then.
 func (e *crashEnv) start() []int {
 	e.t.Helper()
-	e.b = New(e.st, e.t.TempDir(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	e.b = newTestBot(e.t, e.st, e.t.TempDir())
 	e.b.recoverInterrupted()
 	return e.due()
 }
@@ -334,7 +332,7 @@ func (e *reviewEnv) stopWhilePosting(t *testing.T, posted bool) {
 	if !posted {
 		e.gh.reviewLog = nil
 	}
-	e.b = New(e.st, e.b.dataDir, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	e.b = newTestBot(t, e.st, e.b.dataDir)
 	e.b.recoverInterrupted()
 	pr, _ = e.st.GetPR("acme/web", 7)
 	pr.NotBefore = 0

@@ -2,8 +2,6 @@ package bot
 
 import (
 	"database/sql"
-	"io"
-	"log/slog"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -204,7 +202,7 @@ func TestQueuedNoticeReusedAfterRestart(t *testing.T) {
 	}
 
 	// A new bot on the same data: the old one's queue is gone.
-	b2 := New(e.st, t.TempDir(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	b2 := newTestBot(t, e.st, t.TempDir())
 	b2.pollOnce(e.ctx)
 	drain(e.ctx, b2)
 	if len(e.gh.posted) != 1 {
