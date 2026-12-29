@@ -862,6 +862,7 @@ func (b *Bot) refreshSlots() {
 		b.log.Error("load settings; keeping the number of review slots", "err", err)
 		return
 	}
+	b.cutoffs.loadRaised(st.Limits.RaisedAt) // before the first job of the higher load
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	slots, share := st.Limits.Slots, st.Limits.OrgSlots()

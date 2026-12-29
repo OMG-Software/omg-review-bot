@@ -129,6 +129,11 @@ type Limits struct {
 	// organization's jobs may hold at once, so one busy organization can't
 	// keep the others waiting. At least one slot is always allowed.
 	OrgSlotPercent int `json:"org_slot_percent"`
+	// RaisedAt is when more jobs than before were last let run at once (Unix
+	// seconds; 0 = never), overall or for one organization. How long model
+	// calls took before then says little about how long they take since, as a
+	// busier model server may answer more slowly.
+	RaisedAt int64 `json:"raised_at,omitempty"`
 }
 
 // The review slots an administrator can choose from, and how many there are
@@ -145,6 +150,12 @@ const DefaultOrgSlotPercent = 50
 // OrgSlots is how many of the slots one organization's jobs may hold at once.
 func (l Limits) OrgSlots() int {
 	return max(1, min(l.Slots, l.Slots*l.OrgSlotPercent/100))
+}
+
+// RaisedFrom reports whether l lets more jobs run at once than old did,
+// overall or for one organization.
+func (l Limits) RaisedFrom(old Limits) bool {
+	return l.Slots > old.Slots || l.OrgSlots() > old.OrgSlots()
 }
 
 type Settings struct {

@@ -107,6 +107,21 @@ func TestPagesRender(t *testing.T) {
 		got.Review.RequestChangesLevel != "P4" || got.Review.MaxRounds != 30 || len(got.Review.GuidelineFiles) != 2 || got.Review.GuidelineFiles[1] != "/CONTRIBUTING.md" {
 		t.Errorf("settings not saved as submitted: %+v", got)
 	}
+	// Raising the slots is dated, as model calls may take longer since; a
+	// save that doesn't raise them keeps the date.
+	raised := got.Limits.RaisedAt
+	if raised == 0 {
+		t.Error("raising the review slots from 4 to 12 wasn't dated")
+	}
+	got.Limits.RaisedAt = 1000 // long ago
+	if err := settings.Save(st, got); err != nil {
+		t.Fatal(err)
+	}
+	form.Set("lim_slots", "6")
+	post("/settings", form, ts.URL)
+	if got, _ = settings.Load(st); got.Limits.Slots != 6 || got.Limits.RaisedAt != 1000 {
+		t.Errorf("after lowering: %+v, want 6 slots and the date kept", got.Limits)
+	}
 	// The instance's models: a second one is added, they're used in turn,
 	// and the last one can't be removed.
 	if code, body := get("/settings/models"); code != http.StatusOK || !strings.Contains(body, "Add a model") {

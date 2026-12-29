@@ -557,7 +557,11 @@ func parseSettings(r *http.Request, cur settings.Settings) settings.Settings {
 func (s *Server) settingsSubmit(w http.ResponseWriter, r *http.Request) {
 	s.settingsMu.Lock()
 	defer s.settingsMu.Unlock()
-	v := parseSettings(r, s.bot.Settings())
+	cur := s.bot.Settings()
+	v := parseSettings(r, cur)
+	if v.Limits.RaisedFrom(cur.Limits) {
+		v.Limits.RaisedAt = time.Now().Unix()
+	}
 	if err := settings.CheckPublicURL(v.GitHub.PublicURL); err != nil {
 		redirectErr(w, r, "/settings", err)
 		return

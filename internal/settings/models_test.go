@@ -66,6 +66,20 @@ func TestSlotsNormalize(t *testing.T) {
 	}
 }
 
+// TestLimitsRaisedFrom: more slots, or a larger share of them, let more jobs
+// run at once; fewer, or the same, don't.
+func TestLimitsRaisedFrom(t *testing.T) {
+	old := Limits{Slots: 4, OrgSlotPercent: 50}
+	for _, tc := range []struct {
+		slots, pct int
+		want       bool
+	}{{4, 50, false}, {5, 50, true}, {4, 100, true}, {2, 100, false}, {3, 100, true}, {1, 50, false}, {8, 25, true}} {
+		if got := (Limits{Slots: tc.slots, OrgSlotPercent: tc.pct}).RaisedFrom(old); got != tc.want {
+			t.Errorf("%d slots at %d%%: raised = %v, want %v", tc.slots, tc.pct, got, tc.want)
+		}
+	}
+}
+
 func TestCheckOwn(t *testing.T) {
 	ok := LLM{BaseURL: "https://api.openai.com/v1", Model: "gpt"}
 	if err := CheckOwn(ok); err != nil {

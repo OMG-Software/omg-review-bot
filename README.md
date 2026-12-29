@@ -142,7 +142,9 @@ In **Settings → Models → Manage models**:
    99.9th percentile of their time (at least 5 minutes). The stopped call counts as a failed call
    and, with **Failover**, the next model takes over. The limits are read again every hour, and a
    limit is applied only if it is lower than your **Max output tokens** or **Timeout**. Limits are
-   kept apart per server, so a model pointed at another server learns afresh. A **Sign in with
+   kept apart per server, so a model pointed at another server learns afresh. The time limit is also
+   learned afresh when you raise the number of review slots, or one org's share of them, as a busier
+   server may answer more slowly: until 200 calls have succeeded since, only your **Timeout** applies. A **Sign in with
    ChatGPT** model gets only the time limit, as its requests carry no output cap. An answer cut off
    at its output cap isn't learned from: it shows only the cap, not what the answer needed. The
    activity log says when a model's limits first apply or change. **Test model** ignores them.

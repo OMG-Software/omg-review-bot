@@ -58,9 +58,13 @@ const (
 // cutoffCache.refresh), even when too few of its calls are left in the
 // window to learn from. A restart learns afresh from the window, which
 // lowers it by one step at most.
+//
+// The time cut-off is dropped, though, when more jobs may run at once: the
+// calls it was learned from didn't share the model server with as many
+// others (see cutoffCache.loadRaised).
 type modelCutoff struct {
 	outputTokens int
-	duration     time.Duration
+	duration     time.Duration // 0: too few calls to learn it from yet
 }
 
 // learnCutoff works out a model's cut-off from its successful calls. It
@@ -111,6 +115,7 @@ type cutoffCache struct {
 	m         map[string]modelCutoff
 	next      time.Time // when to read again
 	loading   bool
+	raised    int64             // durations are learned only from calls since then (Unix seconds)
 	announced map[string]string // the log line last written for each model
 }
 
@@ -133,6 +138,28 @@ func (c *cutoffCache) get(u modelUse) (modelCutoff, bool) {
 	return v, ok
 }
 
+// loadRaised says that more jobs may run at once since at (Unix seconds) than
+// before. A model server that queues requests answers more slowly under a
+// higher load, so the time cut-offs learned before then could stop calls that
+// would have succeeded. They're dropped, and learned afresh from the calls
+// made since; until there are enough of those, the configured timeout applies.
+// The output caps stay: what an answer needs doesn't depend on the load.
+func (c *cutoffCache) loadRaised(at int64) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if at <= c.raised {
+		return
+	}
+	c.raised = at
+	for k, v := range c.m {
+		v.duration = 0
+		c.m[k] = v
+	}
+}
+
 // refresh reads the cut-offs again if they're due. The read happens with no
 // lock held, so calls in the meantime go on with what was known; only one
 // read runs at a time. A failed read keeps what was known and is tried again
@@ -145,12 +172,31 @@ func (c *cutoffCache) refresh() {
 		return
 	}
 	c.loading = true
+	raised := c.raised
 	c.mu.Unlock()
 
-	stats, err := c.load(now.Add(-cutoffWindow).Unix())
+	since := now.Add(-cutoffWindow).Unix()
+	stats, err := c.load(since)
+	// The durations come from a reading of their own if the load was raised
+	// within the window.
+	var durations map[string]time.Duration
+	if err == nil && raised > since {
+		var recent []store.ModelCallStats
+		recent, err = c.load(raised)
+		durations = make(map[string]time.Duration, len(recent))
+		for _, st := range recent {
+			if v, ok := learnCutoff(st); ok {
+				durations[statsKey(st.ModelSet, st.ConfigID, st.Provider, st.Server, st.Model)] = v.duration
+			}
+		}
+	}
 
 	c.mu.Lock()
 	c.loading = false
+	if c.raised != raised {
+		c.mu.Unlock() // raised meanwhile: these durations are out of date, so the next call reads again
+		return
+	}
 	if err != nil {
 		c.next = now.Add(cutoffRetry)
 		c.mu.Unlock()
@@ -170,6 +216,9 @@ func (c *cutoffCache) refresh() {
 	for _, st := range stats {
 		if v, ok := learnCutoff(st); ok {
 			k := statsKey(st.ModelSet, st.ConfigID, st.Provider, st.Server, st.Model)
+			if durations != nil {
+				v.duration = durations[k] // 0 if there are too few since
+			}
 			if old, ok := m[k]; ok {
 				v.outputTokens = max(v.outputTokens, old.outputTokens)
 				v.duration = max(v.duration, old.duration)
@@ -224,7 +273,8 @@ func (u modelUse) learned() (modelCutoff, bool) {
 }
 
 // cutoffTimeout is the time a call to u may take: the learned cut-off if it
-// is lower than the configuration's timeout, else zero.
+// is lower than the configuration's timeout, else zero (also if none has been
+// learned yet).
 func (u modelUse) cutoffTimeout(v modelCutoff) time.Duration {
 	if u.cfg.TimeoutSeconds > 0 && v.duration >= time.Duration(u.cfg.TimeoutSeconds)*time.Second {
 		return 0

@@ -560,3 +560,23 @@ func TestChangingSlotsLosesNothing(t *testing.T) {
 		t.Errorf("jobs for the same PR overlapped: %v", e.overlap)
 	}
 }
+
+// A job for a PR that already has one held is held behind it, even if its
+// organization has room now.
+func TestJobWaitsBehindHeldJobForSamePR(t *testing.T) {
+	b := newProgressBot(t)
+	running := job{kind: jobReview, repo: "acme/web", number: 1, org: 500}
+	first := job{kind: jobReview, repo: "acme/web", number: 2, org: 500}
+	second := job{kind: jobReplies, repo: "acme/web", number: 2, org: 500}
+	if !b.claimPR(running, 1) || b.claimPR(first, 1) {
+		t.Fatal("want the first PR claimed and the second held")
+	}
+	if b.claimPR(second, 2) {
+		t.Fatal("the PR's second job overtook its held one")
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if h := b.orgHeld[500]; len(h) != 2 || h[0].key() != first.key() || h[1].key() != second.key() {
+		t.Errorf("held = %+v, want both jobs in order", h)
+	}
+}
