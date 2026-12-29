@@ -31,10 +31,13 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
+      sums: ${{ steps.sums.outputs.sums }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-go@v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache-dependency-path: |
@@ -75,7 +78,20 @@ jobs:
         # upgrades the previous one: 0.1.0-41 -> 0.1.0-42.
         run: packaging/build-packages.sh "${{ steps.version.outputs.version }}" "$GITHUB_RUN_NUMBER" dist/bin dist/out
 
-      - uses: actions/upload-artifact@v7
+      - name: Record checksums
+        id: sums
+        # The publish job checks what it downloads against these. Between the
+        # two, the packages are an artifact that other jobs, which run the
+        # distributions' own images, have access to.
+        run: |
+          cd dist/out
+          {
+            echo "sums<<EOF"
+            sha256sum -- *
+            echo "EOF"
+          } >>"$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: linux-packages
           path: dist/out/
@@ -108,7 +124,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     container: ${{ matrix.image }}
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: linux-packages
           path: pkgs
@@ -198,15 +214,25 @@ jobs:
       GH_REPO: ${{ github.repository }}
       VERSION: ${{ needs.build.outputs.version }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           sparse-checkout: packaging/publish-latest.sh
           sparse-checkout-cone-mode: false
 
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: linux-packages
           path: dist
+
+      - name: Check the packages are the ones that were built
+        env:
+          SUMS: ${{ needs.build.outputs.sums }}
+        run: |
+          cd dist
+          printf '%s\n' "$SUMS" | sha256sum --check --strict
+          # And nothing besides.
+          diff <(printf '%s\n' "$SUMS" | cut -c67- | sort) <(find . -mindepth 1 -printf '%P\n' | sort)
 
       - name: Write release notes
         run: |

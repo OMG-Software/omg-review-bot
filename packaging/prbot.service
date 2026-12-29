@@ -1,5 +1,6 @@
 # systemd unit installed by the deb, rpm and Arch packages.
-# The listen address and other settings go in /etc/prbot/prbot.env.
+# The listen address and other settings go in /etc/prbot/prbot.env. systemd
+# reads it as root, so the prbot user needn't be able to.
 #   sudo systemctl enable --now prbot
 #   journalctl -u prbot -f
 # For a manual install under /opt, use deploy/prbot.service instead.
@@ -25,6 +26,7 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
+UMask=0077
 
 [Install]
 WantedBy=multi-user.target
