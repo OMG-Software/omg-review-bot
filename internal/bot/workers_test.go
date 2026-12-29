@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/OMG-Software/omg-review-bot/internal/settings"
 	"github.com/OMG-Software/omg-review-bot/internal/store"
 )
 
@@ -99,12 +100,9 @@ func (e *workerEnv) quiet() {
 
 func replies(repo string, n int) job { return job{kind: jobReplies, repo: repo, number: n} }
 
-// Four jobs for different PRs run at the same time, and the dashboard shows
+// By default, four jobs for different PRs run at the same time, and the dashboard shows
 // each in its own slot; a fifth waits until one of them is done.
 func TestFourJobsRunAtOnce(t *testing.T) {
-	if workers != 4 {
-		t.Fatalf("workers = %d, want 4", workers)
-	}
 	e := newWorkerEnv(t)
 	queued := []job{replies("acme/web", 1), replies("acme/web", 2), replies("acme/api", 3), replies("acme/api", 4)}
 	last := replies("acme/docs", 5)
@@ -250,7 +248,7 @@ func TestWorkingOrderedByJobStart(t *testing.T) {
 		t.Fatalf("working = %+v, want the first job still listed first", w)
 	}
 	// Slots stay in worker order, whichever job started first.
-	if len(s.Slots) != workers || s.Slots[0].What != "second" || s.Slots[1].What != "first, part 2" || s.Slots[2].What != "" {
+	if len(s.Slots) != settings.DefaultSlots || s.Slots[0].What != "second" || s.Slots[1].What != "first, part 2" || s.Slots[2].What != "" {
 		t.Fatalf("slots = %+v, want each job in its own worker's slot and the rest idle", s.Slots)
 	}
 	if !w[0].Since.After(before) {
@@ -392,5 +390,173 @@ func TestAdmitIsTheStopBarrier(t *testing.T) {
 	b.ResumeReviews()
 	if !<-done {
 		t.Fatal("not admitted after resuming")
+	}
+}
+
+// setSlots saves the number of review slots and one organization's share, as
+// the settings page does.
+func (e *workerEnv) setSlots(slots, percent int) {
+	e.t.Helper()
+	cfg := e.b.Settings()
+	cfg.Limits.Slots, cfg.Limits.OrgSlotPercent = slots, percent
+	if err := settings.Save(e.b.store, cfg); err != nil {
+		e.t.Fatal(err)
+	}
+	e.b.SettingsSaved()
+}
+
+func (e *workerEnv) enqueue(jobs ...job) {
+	e.t.Helper()
+	for _, j := range jobs {
+		if !e.b.enqueue(j) {
+			e.t.Fatalf("%s not queued", j.key())
+		}
+	}
+}
+
+// waitWorking waits until n jobs show as running.
+func (e *workerEnv) waitWorking(n int) {
+	e.t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for len(e.b.Status().Working) != n {
+		if time.Now().After(deadline) {
+			e.t.Fatalf("working = %+v, want %d jobs", e.b.Status().Working, n)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// Raising the number of review slots starts waiting jobs at once, up to the
+// most there can be.
+func TestRaisingSlotsStartsWaitingJobs(t *testing.T) {
+	e := newWorkerEnv(t)
+	e.setSlots(settings.MinSlots, 100)
+	for n := range settings.MaxSlots + 1 {
+		e.enqueue(replies("acme/web", n+1))
+	}
+	e.next()
+	e.quiet()
+	if s := e.b.Status(); len(s.Slots) != 1 || s.QueueLen != settings.MaxSlots {
+		t.Fatalf("with one slot: %d slots, %d queued", len(s.Slots), s.QueueLen)
+	}
+	e.setSlots(settings.MaxSlots, 100)
+	for range settings.MaxSlots - 1 {
+		e.next()
+	}
+	e.quiet()
+	if s := e.b.Status(); len(s.Slots) != settings.MaxSlots || len(s.Working) != settings.MaxSlots || s.QueueLen != 1 {
+		t.Fatalf("with every slot: %d slots, %d working, %d queued", len(s.Slots), len(s.Working), s.QueueLen)
+	}
+}
+
+// Lowering it cuts no job short, but none starts until fewer than the new
+// number run, whichever workers the running ones are on.
+func TestLoweringSlotsLetsRunningJobsFinish(t *testing.T) {
+	e := newWorkerEnv(t)
+	var running []job
+	for n := range 4 {
+		e.enqueue(replies("acme/web", n+1))
+		running = append(running, e.next())
+	}
+	// One of them has another job for its PR waiting, which isn't lost if
+	// its worker is let go.
+	again := job{kind: jobReview, repo: "acme/web", number: running[0].number}
+	e.enqueue(again)
+	e.setSlots(1, 100)
+	other := replies("acme/api", 9)
+	e.enqueue(other)
+	for i, j := range running {
+		e.quiet()
+		if s := e.b.Status(); len(s.Working) != 4-i || len(s.Slots) != 4-i || s.QueueLen != 2 {
+			t.Fatalf("with %d left: %d working, %d slots, %d queued", 4-i, len(s.Working), len(s.Slots), s.QueueLen)
+		}
+		e.finish(j)
+		if i < 3 {
+			e.waitWorking(3 - i)
+		}
+	}
+	for range 2 {
+		j := e.next()
+		e.quiet() // one at a time from now on
+		e.finish(j)
+	}
+	e.waitWorking(0)
+	if s := e.b.Status(); s.QueueLen != 0 || len(s.Slots) != 1 {
+		t.Errorf("at the end: %d queued, %d slots", s.QueueLen, len(s.Slots))
+	}
+	e.b.mu.Lock()
+	defer e.b.mu.Unlock()
+	if len(e.b.active) != 0 || len(e.b.orgHeld) != 0 || len(e.b.orgBusy) != 0 {
+		t.Errorf("left claimed: %v, held %v, busy %v", e.b.active, e.b.orgHeld, e.b.orgBusy)
+	}
+}
+
+// Jobs an organization's share held back start as soon as more slots, or a
+// larger share, make room for them; and after both are lowered the
+// organization is back within its share.
+func TestOrgShareFollowsSlots(t *testing.T) {
+	e := newWorkerEnv(t)
+	e.setSlots(2, 50)
+	acme := func(n int) job { return job{kind: jobReplies, repo: "acme/web", number: n, org: 500} }
+	for n := range 8 {
+		e.enqueue(acme(n + 1))
+	}
+	running := []job{e.next()}
+	e.quiet()
+	e.setSlots(8, 50)
+	for range 3 {
+		running = append(running, e.next())
+	}
+	e.quiet()
+	e.setSlots(4, 25)
+	for i, j := range running {
+		e.finish(j)
+		if i < 3 {
+			e.quiet() // still at or over its share of one
+		}
+	}
+	for range 4 {
+		j := e.next()
+		e.quiet()
+		e.finish(j)
+	}
+	e.waitWorking(0)
+}
+
+// Changing the number while jobs come and go neither loses a job nor runs two
+// for one PR at once.
+func TestChangingSlotsLosesNothing(t *testing.T) {
+	e := newWorkerEnv(t)
+	const prs = 60
+	done := make(chan int)
+	go func() {
+		n := 0
+		for n < 2*prs {
+			select {
+			case j := <-e.started:
+				e.finish(j)
+				n++
+			case <-time.After(10 * time.Second):
+				done <- n
+				return
+			}
+		}
+		done <- n
+	}()
+	for n := range prs {
+		org := int64(n % 3) // 0: not tracked
+		e.enqueue(job{kind: jobReview, repo: "acme/web", number: n, org: org}, job{kind: jobReplies, repo: "acme/web", number: n, org: org})
+		if n%3 == 0 {
+			e.setSlots(1+(n*7)%settings.MaxSlots, 25+n)
+		}
+	}
+	if n := <-done; n != 2*prs {
+		t.Fatalf("%d jobs ran, want %d", n, 2*prs)
+	}
+	e.waitWorking(0)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(e.overlap) != 0 {
+		t.Errorf("jobs for the same PR overlapped: %v", e.overlap)
 	}
 }

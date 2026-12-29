@@ -52,11 +52,14 @@
 </section>
 
 <section class="card">
-  <h2>Sharing the review slots</h2>
+  <h2>Review slots</h2>
   <div class="row">
-    <label class="grow">One organization may use at most (% of the {{.D.Workers}} review slots)
+    <label class="grow">Reviews and replies to run at once: <output id="slots-value" for="slots">{{$s.Limits.Slots}}</output>
+      <input id="slots" name="lim_slots" type="range" min="{{.D.MinSlots}}" max="{{.D.MaxSlots}}" step="1" value="{{$s.Limits.Slots}}" data-value-out="slots-value">
+      <small>From {{.D.MinSlots}} to {{.D.MaxSlots}}, each on a different pull request. More slots send your models more requests at a time, so pick what your model server or its rate limit can take. A change applies as soon as it's saved; with fewer slots, what's running still finishes.</small></label>
+    <label class="grow">One organization may use at most (% of the review slots)
       <input name="lim_org_slot_percent" type="number" min="1" max="100" value="{{$s.Limits.OrgSlotPercent}}">
-      <small>Now {{$s.Limits.OrgSlots .D.Workers}} of {{.D.Workers}} at once. Its other reviews and replies wait for one of its own to finish, so one busy organization can't hold up the rest, even when no other has work. At least one is always allowed. Serving only one organization? Use 100%.</small></label>
+      <small>As saved, that's {{$s.Limits.OrgSlots}} of {{$s.Limits.Slots}} at once. Its other reviews and replies wait for one of its own to finish, so one busy organization can't hold up the rest, even when no other has work. At least one is always allowed. Serving only one organization? Use 100%.</small></label>
   </div>
 </section>
 

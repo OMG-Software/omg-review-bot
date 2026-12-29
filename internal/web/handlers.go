@@ -471,7 +471,7 @@ func (s *Server) settingsPage(w http.ResponseWriter, r *http.Request) {
 		"HasClientSecret": st.GitHub.ClientSecret != "", "HasWebhookSecret": st.GitHub.WebhookSecret != "",
 		"CallbackURL": base + "/auth/github/callback", "WebhookURL": base + "/webhooks/github",
 		"Providers": settings.Providers, "Severities": settings.Severities,
-		"SkillDir": s.bot.SkillDir(st), "Instance": true, "Workers": bot.Workers,
+		"SkillDir": s.bot.SkillDir(st), "Instance": true, "MinSlots": settings.MinSlots, "MaxSlots": settings.MaxSlots,
 	}})
 }
 
@@ -548,6 +548,7 @@ func parseSettings(r *http.Request, cur settings.Settings) settings.Settings {
 	v.Poll.IntervalSeconds = num("poll_interval", v.Poll.IntervalSeconds)
 	v.Poll.RepoRefreshMinutes = num("poll_refresh", v.Poll.RepoRefreshMinutes)
 	v.Poll.WebhookIntervalSeconds = num("poll_webhook_interval", v.Poll.WebhookIntervalSeconds)
+	v.Limits.Slots = num("lim_slots", v.Limits.Slots)
 	v.Limits.OrgSlotPercent = num("lim_org_slot_percent", v.Limits.OrgSlotPercent)
 	v.Normalize()
 	return v

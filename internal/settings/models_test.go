@@ -16,7 +16,7 @@ func TestSingleModelMigrates(t *testing.T) {
 	v.Normalize()
 	m := v.Models
 	if len(m.Configs) != 1 || m.Configs[0].ID != "m1" || m.Configs[0].Model != "qwen" || m.Configs[0].BaseURL != "http://gpu:11434" ||
-		m.Strategy != StrategySingle || m.Active != "m1" || v.LLM.Model != "qwen" || v.Limits.OrgSlotPercent != DefaultOrgSlotPercent {
+		m.Strategy != StrategySingle || m.Active != "m1" || v.LLM.Model != "qwen" || v.Limits.OrgSlotPercent != DefaultOrgSlotPercent || v.Limits.Slots != DefaultSlots {
 		t.Errorf("migrated settings = %+v", v)
 	}
 }
@@ -47,8 +47,21 @@ func TestModelsNormalize(t *testing.T) {
 
 func TestOrgSlots(t *testing.T) {
 	for _, tc := range []struct{ pct, want int }{{50, 2}, {25, 1}, {1, 1}, {75, 3}, {100, 4}} {
-		if got := (Limits{OrgSlotPercent: tc.pct}).OrgSlots(4); got != tc.want {
+		if got := (Limits{Slots: 4, OrgSlotPercent: tc.pct}).OrgSlots(); got != tc.want {
 			t.Errorf("%d%% of 4 slots = %d, want %d", tc.pct, got, tc.want)
+		}
+	}
+}
+
+// TestSlotsNormalize: the number of review slots stays within the slider's
+// range, and settings saved before it existed get the default.
+func TestSlotsNormalize(t *testing.T) {
+	for _, tc := range []struct{ in, want int }{{0, DefaultSlots}, {-3, 1}, {1, 1}, {9, 9}, {16, 16}, {17, 16}} {
+		v := Defaults()
+		v.Limits.Slots = tc.in
+		v.Normalize()
+		if v.Limits.Slots != tc.want {
+			t.Errorf("%d slots normalized to %d, want %d", tc.in, v.Limits.Slots, tc.want)
 		}
 	}
 }

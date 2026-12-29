@@ -668,8 +668,8 @@ func TestSlotLimitFollowsSettings(t *testing.T) {
 		b.SettingsSaved()
 	}
 	save(100)
-	if got := b.orgSlots(); got != workers {
-		t.Fatalf("at 100%%: orgSlots = %d, want %d", got, workers)
+	if got := b.orgSlots(); got != settings.DefaultSlots {
+		t.Fatalf("at 100%%: orgSlots = %d, want %d", got, settings.DefaultSlots)
 	}
 	j := func(n int) job { return job{kind: jobReview, repo: "acme/web", number: n, org: 500} }
 	if !b.claimPR(j(1), b.orgSlots()) {

@@ -352,10 +352,15 @@ to one. Its keys are stored encrypted with a key kept outside the database: `sec
 folder, or `PRBOT_SECRET_KEY` (64 hex characters) if set. Back the key up with the database: without
 it, orgs have to enter their keys again.
 
-**Sharing the review slots.** The bot runs four jobs at once. One org's jobs may hold at most 50%
-of them (two) at a time; its others wait for one of its own to finish, even when no other org has
-work. Change the share in **Settings → Sharing the review slots**. If the bot only serves one
-org, set it to 100% so all four slots are used.
+**Review slots.** The bot runs up to four jobs (reviews or replies) at once by default. Set the
+slider in **Settings → Review slots** to anything from 1 to 16. The change applies as soon as it's
+saved: with more slots, waiting jobs start at once; with fewer, the jobs already running finish, and
+no new ones start until fewer than the new number are left. More slots send your models more requests at a time, so
+pick a number your model server, or your provider's rate limit, can take.
+
+**Sharing the review slots.** One org's jobs may hold at most 50% of the slots (two of four) at a
+time; its others wait for one of its own to finish, even when no other org has work. Change the
+share in the same section. If the bot only serves one org, set it to 100% so every slot is used.
 
 ### Adding more organizations
 
@@ -617,9 +622,9 @@ event checks it for replies, so polling only catches anything missed.
 **Reviewing.**
 
 1. When a PR's head commit changes, the PR becomes `pending`. After the *wait after push*
-   delay, it's queued. Every push, seen by the poll or a webhook, restarts that wait. Up to four jobs (reviews or replies) run at once, each on a different PR, so
-   the model never gets more than four requests at a time. A PR's own jobs run one after another.
-   The dashboard shows the four review slots, each with the PR it's working on or `Idle`, and how many
+   delay, it's queued. Every push, seen by the poll or a webhook, restarts that wait. As many jobs (reviews or replies) run at once as there are review slots (four
+   unless you change it), each on a different PR. A PR's own jobs run one after another.
+   The dashboard shows the review slots, each with the PR it's working on or `Idle`, and how many
    jobs are waiting for one, split into reviews and reply checks (looking through a PR's comments for
    replies and mentions to answer). A PR can have one of each waiting. A PR's own
    page shows a progress card while the bot has work for it: `Queued` while it waits for a slot, then
