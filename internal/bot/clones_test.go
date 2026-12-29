@@ -591,6 +591,27 @@ func TestLeftoversTakeUpRoom(t *testing.T) {
 	}
 }
 
+// A clone that couldn't be removed counts from then on, not from the next sweep.
+func TestFailedRemovalTakesUpRoomAtOnce(t *testing.T) {
+	src := newSrcRepo(t, nil, time.Time{})
+	m := testClones(t, src, nil)
+	dir := filepath.Join(m.root, "acme_web-7-123")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "pack"), make([]byte, 100<<10), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := maxClonesBytes
+	maxClonesBytes = 96 << 10
+	removeTree = func(string) error { return errors.New("in use") }
+	t.Cleanup(func() { maxClonesBytes, removeTree = old, removeTreeNow })
+	m.remove(&prClone{repo: "acme/web", number: 7}, dir, "")
+	if _, _, err := m.acquire(context.Background(), nil, "acme/web", 8, src.head, src.base); !errors.Is(err, errClonesFull) {
+		t.Errorf("a clone beside it: %v, want no room", err)
+	}
+}
+
 // A scan for leftovers running while reviews make their clones never takes a
 // new clone for one: none is queued for removal or removed under a review.
 func TestLeftoverScanSparesClonesBeingMade(t *testing.T) {

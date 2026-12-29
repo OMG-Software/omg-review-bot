@@ -418,6 +418,18 @@ func TestStopReviewsSaysWhenItIsNotRecorded(t *testing.T) {
 	if b := newTestBot(t, e.st, e.b.dataDir); !b.Stopped() {
 		t.Error("the restarted bot isn't stopped")
 	}
+
+	work = e.failWrites(t, "DELETE ON kv", "WHEN OLD.key='"+stoppedKey+"'")
+	if err := e.b.ResumeReviews(); err == nil || e.b.Stopped() || !e.b.Status().StopUnsaved {
+		t.Fatalf("resuming: err = %v, stopped %v, unsaved %v", err, e.b.Stopped(), e.b.Status().StopUnsaved)
+	}
+	work()
+	if err := e.b.ResumeReviews(); err != nil || e.b.Status().StopUnsaved {
+		t.Fatalf("resuming again: %v, unsaved %v", err, e.b.Status().StopUnsaved)
+	}
+	if b := newTestBot(t, e.st, e.b.dataDir); b.Stopped() {
+		t.Error("the restarted bot is still stopped")
+	}
 }
 
 // A panic in a goroutine of a review's own ends that piece of work with an

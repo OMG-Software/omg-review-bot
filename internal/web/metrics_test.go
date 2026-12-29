@@ -2,6 +2,7 @@ package web
 
 import (
 	"bytes"
+	"database/sql"
 	"fmt"
 	"net/http"
 	"strings"
@@ -318,9 +319,29 @@ func TestStopReviewsButton(t *testing.T) {
 	if strings.Contains(body, `action="/reviews/stop"`) {
 		t.Error("stopped dashboard still offers Stop reviews")
 	}
+	// Resuming works though it can't be recorded, and can be tried again.
+	db, err := sql.Open("sqlite", s.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	if _, err := db.Exec(`CREATE TRIGGER no_delete BEFORE DELETE ON kv WHEN OLD.key='reviews_stopped' BEGIN SELECT RAISE(ABORT, 'disk full'); END`); err != nil {
+		t.Fatal(err)
+	}
 	s.post("/reviews/resume", nil)
 	if s.b.Stopped() {
 		t.Fatal("reviews not resumed")
+	}
+	const unsaved = "Reviews are resumed, but that isn't recorded"
+	if _, body, _ := s.get("/"); !strings.Contains(body, unsaved) || !strings.Contains(body, `action="/reviews/resume"`) {
+		t.Error("the dashboard doesn't say that resuming wasn't recorded, with a way to try again")
+	}
+	if _, err := db.Exec(`DROP TRIGGER no_delete`); err != nil {
+		t.Fatal(err)
+	}
+	s.post("/reviews/resume", nil)
+	if _, body, _ := s.get("/"); strings.Contains(body, unsaved) {
+		t.Error("resuming still isn't recorded")
 	}
 }
 

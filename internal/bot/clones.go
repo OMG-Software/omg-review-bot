@@ -711,6 +711,7 @@ func (m *cloneManager) remove(c *prClone, dir, why string) {
 		m.mu.Lock()
 		m.undeleted[dir] = true
 		m.mu.Unlock()
+		m.measureUndeleted(dir)
 		return
 	}
 	m.gone(dir)

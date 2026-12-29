@@ -1230,7 +1230,7 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 		partial.followUp = followUpLine(force, round, st.Review.MaxRounds)
 	}
 	for _, f := range leftToReview {
-		if partial != nil || p.unseen(files, f.Path) { // it may not have got to it, or it didn't look there
+		if partial != nil || p.unseen(files, f) { // it may not have got to it, or it didn't look there
 			carried = append(carried, f)
 		}
 	}
@@ -1306,7 +1306,35 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 	if github.FilesCut(files) {
 		rec.Skipped = append(slices.Clone(rec.Skipped), unlistedFiles)
 	}
+	// The findings a review saves before it's posted: those it holds back, and
+	// until it's posted the earlier held ones it posts (they have Seen), so a
+	// bot stopped between the two doesn't lose them. So do the notes that hold
+	// back approval: posted, they have no thread, and stay with the held ones.
+	save := func(ri reviewInfo) error {
+		keep := append(append([]finding{}, held...), still...)
+		for _, f := range ri.inline {
+			if f.Seen != "" {
+				keep = append(keep, f)
+			}
+		}
+		for _, f := range ri.notes {
+			if f.Seen != "" || holdsBack(st, f.Severity) {
+				keep = append(keep, f)
+			}
+		}
+		noteCode(p, head, keep)
+		if err := b.saveHeld(pr, head, keep); err != nil {
+			return fmt.Errorf("keep %d finding(s) for the next review: %w", len(keep), err)
+		}
+		return nil
+	}
+	sent := false // the last review to post was asked of GitHub
 	post := func(ri reviewInfo, event string) (*github.Review, []github.DraftComment, error) {
+		sent = false
+		// If they can't be saved, the review that promises them isn't posted.
+		if err := save(ri); err != nil {
+			return nil, nil, err
+		}
 		ri.verdict = verdictLine(st, event, blocking, requesting, withheld)
 		drafts := make([]github.DraftComment, 0, len(ri.inline))
 		for _, f := range ri.inline {
@@ -1316,34 +1344,14 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 		if err := b.markPosting(rec, ri, event); err != nil {
 			return nil, nil, err
 		}
+		sent = true
 		rv, err := cl.CreateReview(postCtx, pr.Repo, pr.Number, req)
 		return rv, drafts, err
 	}
-	// The held findings are saved before the review that promises them is
-	// posted: if they can't be, nothing is posted and the review is retried.
-	// Until it's posted, the earlier held findings it posts (they have Seen)
-	// stay saved too, so a bot stopped between the two doesn't lose them.
 	// If posting fails, the findings held before are put back for the retry.
 	prevHeld, prevHead, err := b.store.HeldFindings(pr.AccountID, pr.Repo, pr.Number)
 	if err != nil {
 		return nil, fmt.Errorf("read the findings held for this review: %w", err)
-	}
-	// So do the notes that hold back approval: posted, they have no thread, and
-	// stay with the held findings.
-	keep := append(append([]finding{}, held...), still...)
-	for _, f := range ri.inline {
-		if f.Seen != "" {
-			keep = append(keep, f)
-		}
-	}
-	for _, f := range ri.notes {
-		if f.Seen != "" || holdsBack(st, f.Severity) {
-			keep = append(keep, f)
-		}
-	}
-	noteCode(p, head, keep)
-	if err := b.saveHeld(pr, head, keep); err != nil {
-		return nil, fmt.Errorf("keep %d finding(s) for the next review: %w", len(held), err)
 	}
 	rv, drafts, err := post(ri, event)
 	if err != nil && github.IsStatus(err, 422) && len(ri.inline) > 0 {
@@ -1360,7 +1368,7 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 		event = "COMMENT"
 		rv, drafts, err = post(ri, event)
 	}
-	if unheard = mayBePosted(err); unheard {
+	if unheard = sent && mayBePosted(err); unheard {
 		// What it posts stays saved, as if the bot had stopped here.
 		return nil, fmt.Errorf("post review: %w", err)
 	}
@@ -1374,7 +1382,7 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 	b.recordVerdict(pr, rv.ID, event)
 	// Posted now, so only the findings this review held back stay, and the
 	// serious ones in its body or an earlier one's.
-	keep = append(append([]finding{}, held...), still...)
+	keep := append(append([]finding{}, held...), still...)
 	for _, f := range ri.notes {
 		if holdsBack(st, f.Severity) {
 			f.Posted = true
@@ -1489,19 +1497,20 @@ func stillOpen(p plan, carried, found []finding) (still, all []finding) {
 	return still, all
 }
 
-// unseen reports whether the review leaves out the file at path (its name now
-// or before), though nobody chose that, or can't tell as the list is cut short.
-func (p plan) unseen(files []github.PRFile, path string) bool {
+// unseen reports whether the review leaves out f's file (listed under its name
+// now or before), though nobody chose that, or may: the list is cut short, or
+// it isn't known which file of the pull request it is.
+func (p plan) unseen(files []github.PRFile, f finding) bool {
 	listed := false
-	for _, f := range files {
-		if f.Filename == path || path != "" && f.PreviousFilename == path {
+	for _, pf := range files {
+		if pf.Filename == f.Path || f.Path != "" && pf.PreviousFilename == f.Path {
 			listed = true
-			if slices.Contains(p.left, store.SkippedFile{Path: f.Filename, Holds: true}) {
+			if slices.Contains(p.left, store.SkippedFile{Path: pf.Filename, Holds: true}) {
 				return true
 			}
 		}
 	}
-	return !listed && github.FilesCut(files)
+	return !listed && (github.FilesCut(files) || !f.Repo && holding(p.left) > 0)
 }
 
 // noteCode notes the code each finding is on. The line of one last seen on an

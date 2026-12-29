@@ -477,26 +477,37 @@ func (b *Bot) confirmPosted(ctx context.Context, st settings.Settings, pr *store
 		rec.Status, rec.Error = "error", "This review didn't reach GitHub."
 		return false, b.store.UpdateReview(rec)
 	}
+	// The rest, a newer commit or the change to a new base is still due.
+	covered = len(rec.Unreviewed) == 0 && rec.HeadSHA == pr.HeadSHA && sameBase(rec, pr)
+	if covered {
+		// Saved before the record: if either fails, the review is still looked
+		// for next time, and isn't made again.
+		if err := b.saveCovered(pr, rec); err != nil {
+			return false, err
+		}
+	}
 	rec.Status, rec.Error, rec.GHReviewID, rec.URL = "posted", "", found.ID, found.HTMLURL
 	if err := b.store.UpdateReview(rec); err != nil {
 		return false, err
 	}
 	b.recordVerdict(pr, found.ID, rec.Event)
 	b.logf("info", pr.Repo, pr.Number, "the review of %s had reached GitHub, though the bot didn't hear so then", short(rec.HeadSHA))
-	if len(rec.Unreviewed) > 0 || rec.HeadSHA != pr.HeadSHA || !sameBase(rec, pr) {
-		return false, nil // the rest, the newer commit or the change to the new base is still due
-	}
+	return covered, nil
+}
+
+// saveCovered records, in pr and its stored row, that rec reviewed its commit.
+func (b *Bot) saveCovered(pr *store.PR, rec *store.Review) error {
 	b.prMu.Lock()
 	defer b.prMu.Unlock()
-	pr.ReviewedSHA = rec.HeadSHA
 	cur, err := b.store.GetPR(pr.Repo, pr.Number)
-	if err != nil || cur == nil || cur.AccountID != pr.AccountID {
-		return true, err
+	if err != nil {
+		return err
 	}
-	if cur.HeadSHA != pr.HeadSHA || !sameBase(rec, cur) {
-		return true, nil // moved on since pr was read: that's due by itself
+	pr.ReviewedSHA = rec.HeadSHA
+	if cur == nil || cur.AccountID != pr.AccountID || cur.HeadSHA != pr.HeadSHA || !sameBase(rec, cur) {
+		return nil // moved on since pr was read: that's due by itself
 	}
 	cur.ReviewedSHA = rec.HeadSHA
 	cur.ForceRetry = false // a review asked for by hand has been given
-	return true, b.store.SavePR(cur)
+	return b.store.SavePR(cur)
 }

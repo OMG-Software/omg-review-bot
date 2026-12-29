@@ -65,6 +65,54 @@ func TestReviewPostedThoughTheAnswerWasLost(t *testing.T) {
 	}
 }
 
+// Findings GitHub won't take inline go in the review's text, and are saved as
+// such before that's posted: nobody could resolve them there.
+func TestFallbackNotesAreSavedBeforePosting(t *testing.T) {
+	e := newReviewEnv(t, reviewOf(seriousFinding), approvals)
+	e.github(func(gh *fakeGitHub) {
+		gh.rejectInline, gh.onReview = true, func() { panic(http.ErrAbortHandler) }
+	})
+	e.run()
+	if len(e.gh.reviews) != 1 || len(e.gh.reviews[0].Comments) != 0 {
+		t.Fatalf("reviews = %+v, want one without inline comments", e.gh.reviews)
+	}
+	var held []finding
+	data, _, _ := e.st.HeldFindings(500, "acme/web", 7)
+	if _ = json.Unmarshal([]byte(data), &held); len(held) != 1 || held[0].Path != "main.go" {
+		t.Errorf("held = %q, want the finding", data)
+	}
+}
+
+// A review found on GitHub stays to be found until the PR has it too.
+func TestFoundReviewIsLookedForUntilThePRIsSaved(t *testing.T) {
+	e := newReviewEnv(t, cleanReview, noApproval)
+	e.run()
+	r := lastReview(t, e.st)
+	r.Status, r.GHReviewID = store.ReviewUnconfirmed, 0
+	if err := e.st.UpdateReview(&r); err != nil {
+		t.Fatal(err)
+	}
+	pr, _ := e.st.GetPR("acme/web", 7)
+	pr.ReviewedSHA = ""
+	if err := e.st.SavePR(pr); err != nil {
+		t.Fatal(err)
+	}
+	work := e.failWrites(t, "INSERT ON pulls", "")
+	if covered, err := e.b.confirmPosted(e.ctx, e.cfg, pr); covered || err == nil {
+		t.Fatalf("covered = %v, %v; want the failed write", covered, err)
+	}
+	if r := lastReview(t, e.st); r.Status != store.ReviewUnconfirmed {
+		t.Errorf("record = %s though the PR couldn't be saved", r.Status)
+	}
+	work()
+	if covered, err := e.b.confirmPosted(e.ctx, e.cfg, pr); !covered || err != nil {
+		t.Errorf("again: covered = %v, %v", covered, err)
+	}
+	if pr, _ := e.st.GetPR("acme/web", 7); pr.ReviewedSHA != "aaa111" || lastReview(t, e.st).Status != "posted" {
+		t.Errorf("reviewed %q, record %s", pr.ReviewedSHA, lastReview(t, e.st).Status)
+	}
+}
+
 // Even if the records of an earlier run couldn't be closed at start.
 func TestPostedReviewFoundThoughItsRecordIsStillOpen(t *testing.T) {
 	e := newReviewEnv(t, cleanReview, noApproval)
@@ -264,6 +312,47 @@ func TestNoteOnAFileLeftOutIsKept(t *testing.T) {
 	}
 }
 
+// Nor one whose file has another name now, or may have.
+func TestNoteOnARenamedFileLeftOutIsKept(t *testing.T) {
+	file := func(name, was string) any {
+		return map[string]any{"filename": name, "previous_filename": was, "status": "renamed", "additions": 1, "patch": "@@ -1 +1 @@\n-package a\n+package late"}
+	}
+	for _, c := range []struct {
+		gone     bool // the commits can't be compared
+		maxFiles int
+		path     string // where the note is kept; "" = it isn't
+	}{{false, 1, "last.go"}, {true, 1, "late.go"}, {false, 10, ""}, {true, 10, ""}} {
+		t.Run(fmt.Sprintf("gone %v, %d files", c.gone, c.maxFiles), func(t *testing.T) {
+			e := newReviewEnv(t, reviewOf(strings.Replace(seriousNote, "main.go", "late.go", 1)), approvals)
+			e.gh.extraFiles = []any{file("late.go", "first.go")}
+			e.run()
+			e.wantEvents(t, "a note", "REQUEST_CHANGES")
+			e.cfg.Review.MaxFiles = c.maxFiles
+			if err := settings.Save(e.st, e.cfg); err != nil {
+				t.Fatal(err)
+			}
+			e.github(func(gh *fakeGitHub) {
+				gh.extraFiles = []any{file("last.go", "first.go")}
+				gh.compareFiles, gh.compareGone = []any{file("last.go", "late.go")}, c.gone
+			})
+			e.push("ccc333", e.gh.patch, e.gh.content, reviewOf(), "2026-01-01T00:10:00Z")
+			if err := e.b.ReviewNow("acme/web", 7, 500); err != nil {
+				t.Fatal(err)
+			}
+			drain(e.ctx, e.b)
+			var held []finding
+			data, _, _ := e.st.HeldFindings(500, "acme/web", 7)
+			_ = json.Unmarshal([]byte(data), &held)
+			if len(e.gh.reviews) != 2 || len(held) > 1 || (len(held) == 1) != (c.path != "") || len(held) == 1 && held[0].Path != c.path {
+				t.Errorf("%d reviews, held = %s; want the note on %q", len(e.gh.reviews), data, c.path)
+			}
+			if lifted := len(e.gh.dismissed) != 0 || e.events()[1] == "APPROVE"; lifted != (c.path == "") {
+				t.Errorf("the change request was lifted: %v (%v)", lifted, e.events())
+			}
+		})
+	}
+}
+
 // A held finding whose line is an earlier commit's keeps the code it had there.
 func TestUncheckedHeldFindingKeepsItsCode(t *testing.T) {
 	e := newReviewEnv(t, reviewOf(divFinding), func(cfg *settings.Settings) {
@@ -359,6 +448,34 @@ func TestThreadReplyCutShortIsNotCounted(t *testing.T) {
 	drain(ctx, e.b)
 	if n, _, err := e.st.ReplyTries(901, "thread"); n != 1 || err != nil {
 		t.Errorf("%d tries counted after one was cut short (%v), want 1", n, err)
+	}
+}
+
+// A thread left resolved by the last try at a reply is still opened again once
+// the reply has been given up on.
+func TestOwedReopenOutlivesTheReplyTries(t *testing.T) {
+	shortReplyRetries(t)
+	e := newReviewEnv(t, reviewOf(divFinding), noApproval)
+	e.run()
+	e.github(func(gh *fakeGitHub) {
+		gh.failReplies, gh.failUnresolve = true, true
+		gh.comments = append(gh.comments, map[string]any{"id": int64(901), "in_reply_to_id": firstFinding,
+			"user": map[string]any{"login": "alice", "type": "User"}, "body": "Why?",
+			"path": "main.go", "line": 11, "created_at": time.Now().Add(time.Minute).Format(time.RFC3339)})
+	})
+	e.model(func(lm *fakeLLM) { lm.thread = `{"reply":"Because.","resolved":false}` })
+	for range replyRetryWaits {
+		e.check(t)
+	}
+	e.model(func(lm *fakeLLM) { lm.thread = `{"reply":"Thanks, agreed.","resolved":true}` })
+	e.check(t)
+	if !e.st.IsHandled(901) || !e.gh.resolved[firstFinding] {
+		t.Fatalf("handled %v, resolved %v; want the last try to leave the thread resolved", e.st.IsHandled(901), e.gh.resolved)
+	}
+	e.github(func(gh *fakeGitHub) { gh.failReplies, gh.failUnresolve = false, false })
+	e.check(t)
+	if _, owed, _ := e.st.Get(reopenOwedKey(firstFinding)); owed || e.gh.resolved[firstFinding] || len(e.gh.replies) != 0 {
+		t.Errorf("owed %v, resolved %v, replies %q; want the thread open again", owed, e.gh.resolved, e.gh.replies)
 	}
 }
 

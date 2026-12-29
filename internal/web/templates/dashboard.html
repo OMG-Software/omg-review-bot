@@ -17,6 +17,12 @@
   {{else}}<p><b>Nothing is running: it's safe to upgrade and restart the bot.</b> Due reviews and replies are waiting, and start when you resume, not at the restart.</p>{{end}}
   <form method="post" action="/reviews/resume"><button>Resume reviews</button></form>
 </div>
+{{else if .StopUnsaved}}
+<div class="card warn" id="stopped">
+  <h3>Reviews are resumed, but that isn't recorded</h3>
+  <p>A restart would stop them again. Check the disk the bot's data is on, then try again.</p>
+  <form method="post" action="/reviews/resume"><button>Try again</button></form>
+</div>
 {{end}}
 <div class="stats">
   <div class="stat"><span class="label">Bot account</span><span class="value small">{{if .BotLogin}}{{.BotLogin}}{{else}}—{{end}}</span></div>

@@ -196,6 +196,16 @@ func (b *Bot) replyThreads(ctx context.Context, st settings.Settings, mc *jobCli
 		if len(pending) == 0 {
 			continue
 		}
+		// A thread resolved for a reply that never posted is opened first, also
+		// once that reply has been given up on. Until it is, it isn't answered,
+		// so no reply sits in it resolved.
+		owed, isOwed, err := b.store.Get(reopenOwedKey(rootID))
+		if err != nil {
+			return err // unreadable: answering now might leave a reply in a resolved thread
+		}
+		if isOwed && !b.reopenThread(ctx, cl, pr, root, owed) {
+			continue
+		}
 		last := pending[len(pending)-1]
 		if b.store.IsHandled(last.ID) {
 			continue
@@ -211,15 +221,6 @@ func (b *Bot) replyThreads(ctx context.Context, st settings.Settings, mc *jobCli
 		}
 		if waitForReview {
 			waiting++
-			continue
-		}
-		// A thread resolved for a reply that never posted is opened first;
-		// until it is, it isn't answered, so no reply sits in it resolved.
-		owed, isOwed, err := b.store.Get(reopenOwedKey(rootID))
-		if err != nil {
-			return err // unreadable: answering now might leave a reply in a resolved thread
-		}
-		if isOwed && !b.reopenThread(ctx, cl, pr, root, owed) {
 			continue
 		}
 		try := store.ReplyTry{CommentID: last.ID, Kind: "thread", AccountID: pr.AccountID, Repo: pr.Repo, Number: pr.Number, Author: last.User.Login}

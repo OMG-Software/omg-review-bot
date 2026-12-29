@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -273,7 +274,11 @@ func TestOnlySkill(t *testing.T) {
 	// What an upload installed can be replaced by the next, but not a file
 	// that has come since.
 	dir := filepath.Join(t.TempDir(), "skill")
-	if err := InstallZip(makeZip(t, map[string]string{"SKILL.md": "x", "scripts/run.sh": "x"}), dir); err != nil {
+	files := map[string]string{"SKILL.md": "x", "scripts/run.sh": "x"}
+	if runtime.GOOS == "linux" { // elsewhere a name must be valid Unicode
+		files["scripts/caf\xe9.sh"] = "x"
+	}
+	if err := InstallZip(makeZip(t, files), dir); err != nil {
 		t.Fatal(err)
 	}
 	if err := OnlySkill(dir); err != nil {

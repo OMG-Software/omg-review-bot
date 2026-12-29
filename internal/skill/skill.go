@@ -347,14 +347,14 @@ const installedName = ".prbot-installed.json"
 
 // writeInstalled lists dir's files in its installedName.
 func writeInstalled(dir string) error {
-	files := []string{}
+	files := [][]byte{} // as bytes (base64 in the file): a name needn't be valid UTF-8
 	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
 			return err
 		}
 		rel, err := filepath.Rel(dir, p)
 		if err == nil && rel != installedName {
-			files = append(files, filepath.ToSlash(rel))
+			files = append(files, []byte(filepath.ToSlash(rel)))
 		}
 		return err
 	})
@@ -372,11 +372,11 @@ func writeInstalled(dir string) error {
 // in it. Without a readable list, it's empty.
 func installedFiles(dir string) map[string]bool {
 	out := map[string]bool{}
-	var files []string
+	var files [][]byte
 	if j, err := os.ReadFile(filepath.Join(dir, installedName)); err == nil && json.Unmarshal(j, &files) == nil {
 		out[installedName] = true
 		for _, f := range files {
-			out[f] = true
+			out[string(f)] = true
 		}
 	}
 	return out

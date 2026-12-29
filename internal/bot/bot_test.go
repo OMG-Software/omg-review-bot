@@ -73,6 +73,7 @@ type fakeGitHub struct {
 	missingFiles  map[string]bool   // paths the repository doesn't have: reading one is a 404
 	fileReads     []string          // "ref:path" of each file read, guideline docs aside
 	failReview    bool              // posting a review fails (a 400)
+	rejectInline  bool              // posting a review with inline comments fails with a 422
 	onReview      func()            // runs once after recording a review, before responding
 	people        []map[string]any  // PR conversation comments by people, listed before the bot's
 	perms         map[string]string // login -> repository permission; others have "read"
@@ -181,6 +182,10 @@ func (f *fakeGitHub) handler(t *testing.T) http.Handler {
 		case p == "/repos/acme/web/pulls/7/reviews" && r.Method == http.MethodPost:
 			var req github.ReviewRequest
 			_ = json.NewDecoder(r.Body).Decode(&req)
+			if f.rejectInline && len(req.Comments) > 0 {
+				w.WriteHeader(http.StatusUnprocessableEntity)
+				return
+			}
 			f.reviews = append(f.reviews, req)
 			now := time.Now().Format(time.RFC3339)
 			for _, c := range req.Comments {

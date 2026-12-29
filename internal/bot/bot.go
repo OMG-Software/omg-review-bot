@@ -49,7 +49,7 @@ type Status struct {
 	// Stopped: an administrator stopped new work (StopReviews); the jobs in
 	// Working still run to the end.
 	Stopped       bool
-	StopUnsaved   bool // that couldn't be recorded, so a restart would undo it
+	StopUnsaved   bool // whether it's stopped couldn't be recorded, so a restart would undo that
 	RateRemaining int64
 	LastWebhook   time.Time
 	// WebhooksActive: deliveries arrived recently, so polling has slowed to a safety net.
@@ -202,7 +202,7 @@ type Bot struct {
 	// saved, so work stays stopped over a restart until it's resumed.
 	stopMu  sync.Mutex
 	stopped bool
-	// stopUnsaved: the store doesn't have it that work is stopped.
+	// stopUnsaved: the store may not have it right whether work is stopped.
 	stopUnsaved bool
 	resumed     chan struct{}
 
@@ -769,19 +769,22 @@ func (b *Bot) StopReviews() error {
 }
 
 // ResumeReviews undoes StopReviews. After an error, work goes on, but a
-// restart would stop it again.
+// restart would stop it again. Calling it again tries to record it.
 func (b *Bot) ResumeReviews() error {
 	defer b.kickDue()
 	b.stopMu.Lock()
 	defer b.stopMu.Unlock()
 	if b.stopped {
-		b.stopped, b.stopUnsaved = false, false
+		b.stopped, b.stopUnsaved = false, true
 		close(b.resumed)
 		b.log.Info("reviews resumed")
+	}
+	if b.stopUnsaved {
 		if err := b.store.Delete(stoppedKey); err != nil {
 			b.log.Warn("couldn't record that reviews are resumed; a restart would stop them again", "err", err)
 			return fmt.Errorf("reviews are resumed, but that couldn't be recorded, so a restart would stop them again: %w", err)
 		}
+		b.stopUnsaved = false
 	}
 	return nil
 }

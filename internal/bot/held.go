@@ -131,7 +131,7 @@ func (b *Bot) recheckHeld(ctx context.Context, st settings.Settings, lc llm.Clie
 	since := map[string]map[string]bool{} // path -> files changed since its findings that follow from code elsewhere
 	var paths []string
 	for _, f := range held {
-		if f.Posted && cov.byHand || f.Path == "" && cov.whole {
+		if f.Path == "" && cov.whole {
 			left = append(left, f)
 			continue
 		}
@@ -143,6 +143,13 @@ func (b *Bot) recheckHeld(ctx context.Context, st settings.Settings, lc llm.Clie
 		changed, moved, never := diffs(f.Seen)
 		f, inPR, keep := status.place(f, changed, moved)
 		switch {
+		case f.Posted && cov.byHand:
+			// Under its file's name now, if that can be told: the review may
+			// leave that file out.
+			if inPR || keep {
+				left = append(left, f)
+			}
+			continue
 		case !inPR && !keep:
 			continue
 		case !inPR && !f.Repo:
