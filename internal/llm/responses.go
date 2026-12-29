@@ -146,11 +146,9 @@ func (c *responses) Chat(ctx context.Context, req Request) (*Response, error) {
 				truncated = true
 				continue
 			}
-			id := it.CallID
-			if id == "" {
-				id = fmt.Sprintf("call_%d", len(calls))
+			if calls, err = addCall(calls, it.CallID, bareToolName(it.Name), it.Arguments); err != nil {
+				return nil, err
 			}
-			calls = append(calls, ToolCall{ID: id, Name: bareToolName(it.Name), Arguments: rawArgs(it.Arguments)})
 			turn.items = append(turn.items, raw)
 		case "reasoning":
 			for _, s := range it.Summary {
@@ -176,8 +174,8 @@ func (c *responses) Chat(ctx context.Context, req Request) (*Response, error) {
 		Content:          text.String(),
 		ToolCalls:        calls,
 		Reasoning:        reasoning.String(),
-		PromptTokens:     res.Usage.InputTokens,
-		CompletionTokens: res.Usage.OutputTokens,
+		PromptTokens:     int(res.Usage.InputTokens),
+		CompletionTokens: int(res.Usage.OutputTokens),
 		Truncated:        truncated,
 		Duration:         time.Since(start),
 	}
@@ -254,8 +252,8 @@ type responseObject struct {
 	} `json:"error"`
 	Output []json.RawMessage `json:"output"`
 	Usage  struct {
-		InputTokens  int `json:"input_tokens"`
-		OutputTokens int `json:"output_tokens"`
+		InputTokens  tokenCount `json:"input_tokens"`
+		OutputTokens tokenCount `json:"output_tokens"`
 	} `json:"usage"`
 }
 
@@ -295,8 +293,7 @@ func (c *responses) send(ctx context.Context, method, u string, body []byte, acc
 
 // failed reads a refused request's answer as an error.
 func failed(resp *http.Response, method, u string) error {
-	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	return planError(newHTTPError(method, u, resp.StatusCode, string(data), resp.Header))
+	return planError(newHTTPError(method, u, resp.StatusCode, string(readErrorBody(resp.Body)), resp.Header))
 }
 
 // stream posts body and reads the event stream up to its terminal event.
@@ -314,39 +311,70 @@ func (c *responses) stream(ctx context.Context, body map[string]any) (*responseO
 	if resp.StatusCode >= 300 {
 		return nil, failed(resp, http.MethodPost, u)
 	}
-	return readEvents(io.LimitReader(resp.Body, 64<<20), u)
+	return readEvents(resp.Body, u)
 }
 
 // readEvents reads server-sent events until the response is completed (or
 // incomplete), and returns it. A failure in the stream is an error.
 func readEvents(r io.Reader, u string) (*responseObject, error) {
+	var res *responseObject
+	done, err := readSSE(r, maxStream, func(_, data string) (done bool, err error) {
+		res, done, err = streamEvent(data, u)
+		return done, err
+	})
+	if err != nil {
+		return nil, err
+	}
+	if !done {
+		return nil, badAnswer{errors.New("the answer's stream ended before it was complete")}
+	}
+	return res, nil
+}
+
+// readSSE calls event with the name and data of each server-sent event in r
+// that has data, until it reports that it's done (or fails), or r ends. An
+// event may hold no more than limit bytes.
+func readSSE(r io.Reader, limit int, event func(name, data string) (done bool, err error)) (done bool, err error) {
 	br := bufio.NewReaderSize(r, 64<<10)
+	var name string
+	var line []byte
 	var data strings.Builder
 	for {
-		line, rerr := br.ReadString('\n')
-		line = strings.TrimRight(line, "\r\n")
-		switch {
-		case strings.HasPrefix(line, "data:"):
+		part, rerr := br.ReadSlice('\n')
+		if len(line)+len(part)+data.Len() > limit {
+			return false, tooLarge(int64(limit))
+		}
+		line = append(line, part...)
+		if errors.Is(rerr, bufio.ErrBufferFull) {
+			continue // the line goes on
+		}
+		if rerr != nil && rerr != io.EOF {
+			return false, fmt.Errorf("read the answer: %w", rerr)
+		}
+		text := strings.TrimRight(string(line), "\r\n")
+		line = line[:0]
+		field, value, _ := strings.Cut(text, ":")
+		value = strings.TrimPrefix(value, " ")
+		switch field {
+		case "event":
+			name = value
+		case "data":
 			if data.Len() > 0 {
 				data.WriteByte('\n')
 			}
-			data.WriteString(strings.TrimPrefix(strings.TrimPrefix(line, "data:"), " "))
-		case line == "" && data.Len() > 0:
-			if res, done, err := streamEvent(data.String(), u); done || err != nil {
-				return res, err
+			data.WriteString(value)
+		}
+		if text == "" || rerr == io.EOF {
+			if data.Len() > 0 {
+				if done, err := event(name, data.String()); done || err != nil {
+					return done, err
+				}
 			}
+			name = ""
 			data.Reset()
 		}
 		if rerr == io.EOF {
-			if data.Len() > 0 {
-				if res, done, err := streamEvent(data.String(), u); done || err != nil {
-					return res, err
-				}
-			}
-			return nil, errors.New("the answer's stream ended before it was complete")
-		}
-		if rerr != nil {
-			return nil, fmt.Errorf("read the answer: %w", rerr)
+			return false, nil
 		}
 	}
 }
@@ -368,13 +396,16 @@ func streamEvent(data, u string) (*responseObject, bool, error) {
 			Param   string `json:"param"`
 		} `json:"error"`
 	}
+	if err := docLimits.check([]byte(data)); err != nil {
+		return nil, false, err
+	}
 	if err := json.Unmarshal([]byte(data), &ev); err != nil {
 		return nil, false, nil // not an event the bot reads
 	}
 	switch ev.Type {
 	case "response.completed", "response.incomplete":
 		if ev.Response == nil {
-			return nil, true, errors.New("the server's last event had no response")
+			return nil, true, badAnswer{errors.New("the server's last event had no response")}
 		}
 		return ev.Response, true, nil
 	case "response.failed":
@@ -451,11 +482,11 @@ func (c *responses) getJSON(ctx context.Context, u string, out any) error {
 	if resp.StatusCode >= 300 {
 		return failed(resp, http.MethodGet, u)
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+	data, err := readLimited(resp.Body, c.cfg.jsonLimit())
 	if err != nil {
 		return err
 	}
-	if err := json.Unmarshal(data, out); err != nil {
+	if err := listLimits.decode(data, out); err != nil {
 		return fmt.Errorf("decode response from %s: %w", u, err)
 	}
 	return nil

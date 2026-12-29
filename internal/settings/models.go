@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/url"
 	"strings"
 
 	"github.com/OMG-Software/omg-review-bot/internal/netguard"
@@ -272,16 +271,18 @@ func CheckOwn(l LLM) error {
 }
 
 // CheckBaseURL reports what's wrong with raw as a model server's base URL:
-// it must be an http or https address with a host. Organizations' own
-// models must also pass CheckOwn.
+// it must be an http or https address with a host and no user name or
+// password, which error messages could show. Organizations' own models must
+// also pass CheckOwn.
 func CheckBaseURL(raw string) error {
 	if raw == "" {
 		return errors.New("enter the model server's base URL")
 	}
-	u, err := url.Parse(raw)
+	u, err := netguard.ParseURL(raw)
+	raw = netguard.WithoutUser(raw)
 	switch {
 	case err != nil:
-		return fmt.Errorf("%q isn't a valid address: %w", raw, err)
+		return err
 	case u.Scheme != "http" && u.Scheme != "https":
 		return fmt.Errorf("%q must start with http:// or https://", raw)
 	case u.Hostname() == "":

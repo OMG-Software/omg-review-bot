@@ -2,6 +2,7 @@ package github
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -66,5 +67,23 @@ func TestTokenStaysOnAPIHost(t *testing.T) {
 	}
 	if n := contents.Load(); n != 0 {
 		t.Errorf("refused paths still made %d contents request(s)", n)
+	}
+}
+
+// TestExchangeCodeRefusesRedirects: the client secret goes to the configured
+// site only, not on to where it redirects.
+func TestExchangeCodeRefusesRedirects(t *testing.T) {
+	for _, code := range []int{http.StatusFound, http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		reached := false
+		other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			reached = true
+			_, _ = io.WriteString(w, `{"access_token":"t"}`)
+		}))
+		site := httptest.NewServer(http.RedirectHandler(other.URL, code))
+		if tok, err := ExchangeCode(context.Background(), site.URL, "id", "secret", "code", "http://x/cb"); err == nil || reached {
+			t.Errorf("a %d redirect: token %q, error %v, followed %v", code, tok, err, reached)
+		}
+		site.Close()
+		other.Close()
 	}
 }

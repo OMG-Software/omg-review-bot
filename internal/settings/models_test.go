@@ -194,3 +194,22 @@ func TestProviders(t *testing.T) {
 		t.Errorf("unknown provider became %q", u.Provider)
 	}
 }
+
+// TestCheckBaseURLUser: a user name or password in the address is refused,
+// for the instance's models too, and the message doesn't repeat it.
+func TestCheckBaseURLUser(t *testing.T) {
+	for _, ok := range []string{"http://gpu:1234/v1", "https://api.example.com/v1/@cf"} {
+		if err := CheckBaseURL(ok); err != nil {
+			t.Errorf("CheckBaseURL(%s) = %v", ok, err)
+		}
+	}
+	for _, bad := range []string{"http://svc:hunter2@gpu:1234/v1", "http://svc@gpu/v1", "http://svc:hun/hunter2@gpu/v1", "svc:hunter2@gpu/v1"} {
+		c := NewLLM()
+		c.Provider, c.BaseURL, c.APIKey, c.Model = "openai", bad, "k", "m"
+		for name, err := range map[string]error{"CheckBaseURL": CheckBaseURL(bad), "CheckOwn": CheckOwn(c)} {
+			if err == nil || strings.Contains(err.Error(), "svc") || strings.Contains(err.Error(), "hun") {
+				t.Errorf("%s(%s) = %v, want an error without the user", name, bad, err)
+			}
+		}
+	}
+}
