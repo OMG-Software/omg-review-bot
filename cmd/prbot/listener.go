@@ -4,11 +4,14 @@ import (
 	"net"
 	"net/http"
 	"sync"
+	"time"
 )
 
 // connLimiter is a listener with at most max connections open. When they're
-// all in use, idle ones (kept open for a next request) are closed to make
-// room, so a client that only holds connections open can't keep others out.
+// all in use, one is closed to make room: an idle one (kept open for a next
+// request), or else the one that has gone longest without a whole request
+// since it was opened. So a client that only holds connections open can't keep
+// others out.
 type connLimiter struct {
 	net.Listener
 	slots chan struct{} // one per open connection
@@ -18,21 +21,34 @@ type connLimiter struct {
 	mu      sync.Mutex
 	waiting bool // Accept is waiting for a slot
 	idle    map[net.Conn]struct{}
+	silent  map[net.Conn]time.Time // when each that hasn't sent a request yet was opened
 }
 
+const (
+	// silentGrace is how long a new connection has to send its request before
+	// it may be closed to make room.
+	silentGrace = time.Second
+	// roomEvery is how often room is looked for again while there's none.
+	roomEvery = 100 * time.Millisecond
+)
+
 func newConnLimiter(l net.Listener, max int) *connLimiter {
-	return &connLimiter{Listener: l, slots: make(chan struct{}, max), done: make(chan struct{}), idle: map[net.Conn]struct{}{}}
+	return &connLimiter{Listener: l, slots: make(chan struct{}, max), done: make(chan struct{}), idle: map[net.Conn]struct{}{}, silent: map[net.Conn]time.Time{}}
 }
 
 func (l *connLimiter) Accept() (net.Conn, error) {
 	select {
 	case l.slots <- struct{}{}:
 	default:
-		l.makeRoom()
-		select {
-		case l.slots <- struct{}{}:
-		case <-l.done:
-			return nil, net.ErrClosed
+		for full := true; full; {
+			l.makeRoom()
+			select {
+			case l.slots <- struct{}{}:
+				full = false
+			case <-l.done:
+				return nil, net.ErrClosed
+			case <-time.After(roomEvery):
+			}
 		}
 		l.mu.Lock()
 		l.waiting = false
@@ -46,7 +62,8 @@ func (l *connLimiter) Accept() (net.Conn, error) {
 	return &limitedConn{Conn: c, free: func() { <-l.slots }}, nil
 }
 
-// makeRoom closes an idle connection, or has the next one to go idle closed.
+// makeRoom closes an idle connection, or else the oldest that has sent no
+// request, or has the next one to go idle closed.
 func (l *connLimiter) makeRoom() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -57,13 +74,30 @@ func (l *connLimiter) makeRoom() {
 		_ = c.Close()
 		return
 	}
+	var oldest net.Conn
+	for c, at := range l.silent {
+		if oldest == nil || at.Before(l.silent[oldest]) {
+			oldest = c
+		}
+	}
+	if oldest != nil && time.Since(l.silent[oldest]) >= silentGrace {
+		delete(l.silent, oldest)
+		l.waiting = false
+		_ = oldest.Close()
+	}
 }
 
 // connState is the server's ConnState hook: it keeps track of which
-// connections are idle.
+// connections are idle, and which have sent no request yet (the server has a
+// connection as new until the first one's header is read).
 func (l *connLimiter) connState(c net.Conn, state http.ConnState) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if state == http.StateNew {
+		l.silent[c] = time.Now()
+		return
+	}
+	delete(l.silent, c)
 	if state != http.StateIdle {
 		delete(l.idle, c)
 		return

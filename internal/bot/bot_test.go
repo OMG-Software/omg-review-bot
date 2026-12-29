@@ -68,6 +68,7 @@ type fakeGitHub struct {
 	resolvers     map[int64]string  // root comment ID -> who resolved its thread; "" = the bot
 	failThreads   bool              // reading the threads fails with a GraphQL error
 	noMain        bool              // main.go isn't among the PR's files
+	blobs         map[string]string // files in the repository's listing, by path, and the SHA of their contents
 	onFiles       func()            // runs as the PR's files are listed, under mu
 	fileAt        map[string]string // "ref:path" -> that file's contents; others get content
 	missingFiles  map[string]bool   // paths the repository doesn't have: reading one is a 404
@@ -307,6 +308,9 @@ func (f *fakeGitHub) handler(t *testing.T) http.Handler {
 			}
 			for name := range f.extraDocs {
 				tree = append(tree, map[string]any{"path": name, "type": "blob"})
+			}
+			for name, sha := range f.blobs {
+				tree = append(tree, map[string]any{"path": name, "type": "blob", "sha": sha})
 			}
 			send(map[string]any{"tree": tree, "truncated": false})
 		case strings.HasPrefix(p, "/repos/acme/web/contents/"):

@@ -8,6 +8,8 @@ import (
 	"net/url"
 	"strings"
 
+	"golang.org/x/net/idna"
+
 	"github.com/OMG-Software/omg-review-bot/internal/settings"
 )
 
@@ -34,7 +36,7 @@ func (s *Server) AllowHosts(names string) error {
 		if strings.ContainsAny(n, ":/*@ ") {
 			return fmt.Errorf("%q isn't a host name: give names only, separated by commas, such as prbot.example.com,nas.lan", n)
 		}
-		hosts[n] = true
+		hosts[asciiHost(n)] = true
 	}
 	s.hosts = hosts
 	return nil
@@ -83,7 +85,7 @@ func (s *Server) knownHost(host, publicURL string) bool {
 		return true
 	}
 	u, err := url.Parse(publicURL)
-	return err == nil && u.Host != "" && name == hostName(u.Host)
+	return err == nil && u.Host != "" && name == hostName(asciiHost(u.Host))
 }
 
 // hostName is a Host header's name: no port, brackets or final dot, and in
@@ -94,6 +96,25 @@ func hostName(host string) string {
 	}
 	host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
 	return strings.ToLower(strings.TrimSuffix(host, "."))
+}
+
+// asciiHost is host (with or without a port) as a browser sends it: a name with
+// other letters than ASCII's, such as bücher.example, in its xn-- form.
+func asciiHost(host string) string {
+	if strings.IndexFunc(host, func(r rune) bool { return r >= 0x80 }) < 0 {
+		return host
+	}
+	name, port, err := net.SplitHostPort(host)
+	if err != nil {
+		name, port = host, ""
+	}
+	if name, err = idna.Lookup.ToASCII(name); err != nil {
+		return host
+	}
+	if port != "" {
+		name = net.JoinHostPort(name, port)
+	}
+	return name
 }
 
 func (s *Server) unknownHost(w http.ResponseWriter, r *http.Request) {

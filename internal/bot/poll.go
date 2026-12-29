@@ -3,6 +3,7 @@ package bot
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -111,7 +112,7 @@ func (b *Bot) syncRepos(ctx context.Context, st settings.Settings, app *github.A
 	orgs = append(orgs, unknown.orgs...)
 	keep = append(keep, unknown.repos...)
 	suspended := map[int64]bool{}
-	failed := false // some installation's repositories couldn't be listed
+	failed := map[int64]bool{} // the installations whose repositories couldn't be listed
 	current := map[int64]store.RepoTarget{}
 	for _, in := range insts {
 		keepStored := func() {
@@ -146,7 +147,7 @@ func (b *Bot) syncRepos(ctx context.Context, st settings.Settings, app *github.A
 			return 0, ctx.Err()
 		}
 		if err != nil {
-			failed = true
+			failed[in.ID] = true
 			keepStored()
 			b.noteInstallation(in, "couldn't list the installation's repositories, so the ones known already are kept: "+err.Error())
 			continue
@@ -159,27 +160,44 @@ func (b *Bot) syncRepos(ctx context.Context, st settings.Settings, app *github.A
 			}
 		}
 	}
-	// Every rename first, then the names: see ParkRenamedRepos.
-	if err := b.store.ParkRenamedRepos(current); err != nil {
-		return 0, err
+	renamed := map[string]string{}
+	for _, r := range stored {
+		if t, ok := current[r.ID]; ok && t.FullName != r.FullName && (r.AccountID == t.AccountID || r.AccountID == 0) {
+			renamed[r.FullName] = t.FullName
+		}
 	}
-	for _, f := range all {
-		in := f.in
-		accountID := in.Account.ID
-		if accountID != 0 {
-			if err := b.store.UpsertOrg(accountID, in.Account.Login, in.Account.Type, in.ID); err != nil {
-				return 0, err
+	record := func() error {
+		// In one step to whoever looks at PRs: a review under way in a renamed
+		// repository mustn't look as if it had ended (see settleLeftReviews).
+		b.prMu.Lock()
+		defer b.prMu.Unlock()
+		// Every rename first, then the names: see ParkRenamedRepos.
+		if err := b.store.ParkRenamedRepos(current); err != nil {
+			return err
+		}
+		for _, f := range all {
+			in := f.in
+			accountID := in.Account.ID
+			if accountID != 0 {
+				if err := b.store.UpsertOrg(accountID, in.Account.Login, in.Account.Type, in.ID); err != nil {
+					return err
+				}
+			}
+			for _, r := range f.repos {
+				if r.Archived {
+					continue
+				}
+				if err := b.store.UpsertRepo(r.ID, in.ID, accountID, r.FullName, st.GitHub.NewReposEnabled); err != nil {
+					return err
+				}
+				keep = append(keep, r.ID)
 			}
 		}
-		for _, r := range f.repos {
-			if r.Archived {
-				continue
-			}
-			if err := b.store.UpsertRepo(r.ID, in.ID, accountID, r.FullName, st.GitHub.NewReposEnabled); err != nil {
-				return 0, err
-			}
-			keep = append(keep, r.ID)
-		}
+		b.renameRuns(renamed)
+		return nil
+	}
+	if err := record(); err != nil {
+		return 0, err
 	}
 	if err := b.store.PruneRepos(keep); err != nil {
 		return 0, err
@@ -198,21 +216,21 @@ func (b *Bot) syncRepos(ctx context.Context, st settings.Settings, app *github.A
 	return len(keep), nil
 }
 
-// retrySync asks for another sync soon after one that couldn't list some
-// installation's repositories: after syncGap, then twice as long each time it
-// fails again (GitHub may refuse for good), until the regular one, a refresh
-// interval later, comes first. The caller holds mu.
-func (b *Bot) retrySync(failed bool, refresh time.Duration) {
+// retrySync asks for another sync soon after one that couldn't list the
+// repositories of the installations in failed: after syncGap, then twice as
+// long each time the same one fails again (GitHub may refuse for good), until
+// the regular one, a refresh interval later, comes first. The caller holds mu.
+func (b *Bot) retrySync(failed map[int64]bool, refresh time.Duration) {
 	if b.syncRetry != nil {
 		b.syncRetry.Stop()
 		b.syncRetry = nil
 	}
-	if !failed {
-		b.syncFails = 0
-		return
+	maps.DeleteFunc(b.syncFails, func(id int64, _ int) bool { return !failed[id] })
+	wait := refresh
+	for id := range failed {
+		wait = min(wait, b.syncGap<<min(b.syncFails[id], 12))
+		b.syncFails[id]++
 	}
-	wait := b.syncGap << min(b.syncFails, 12)
-	b.syncFails++
 	if wait < refresh {
 		b.syncRetry = time.AfterFunc(wait, b.requestSync)
 	}

@@ -93,6 +93,7 @@ type PRFile struct {
 	Deletions        int    `json:"deletions"`
 	Patch            string `json:"patch"`
 	PreviousFilename string `json:"previous_filename"`
+	SHA              string `json:"sha"` // of its contents (the git blob)
 	// NoDiff says why the file has no patch, when the bot found out
 	// (it is binary, say); GitHub's own response never sets it.
 	NoDiff string `json:"-"`
@@ -742,10 +743,12 @@ func (c *Client) TreePaths(ctx context.Context, fullName, ref string) (paths []s
 	return paths, truncated, err
 }
 
-// TreeFile is a file in a repository's tree, and its size in bytes.
+// TreeFile is a file in a repository's tree, its size in bytes, and the SHA of
+// its contents (the git blob).
 type TreeFile struct {
 	Path string
 	Size int
+	SHA  string
 }
 
 // TreeFiles is TreePaths with each file's size.
@@ -755,6 +758,7 @@ func (c *Client) TreeFiles(ctx context.Context, fullName, ref string) (files []T
 			Path string `json:"path"`
 			Type string `json:"type"`
 			Size int    `json:"size"`
+			SHA  string `json:"sha"`
 		} `json:"tree"`
 		Truncated bool `json:"truncated"`
 	}
@@ -764,7 +768,7 @@ func (c *Client) TreeFiles(ctx context.Context, fullName, ref string) (files []T
 	}
 	for _, e := range r.Tree {
 		if e.Type == "blob" {
-			files = append(files, TreeFile{Path: e.Path, Size: e.Size})
+			files = append(files, TreeFile{Path: e.Path, Size: e.Size, SHA: e.SHA})
 		}
 	}
 	return files, r.Truncated, nil

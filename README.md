@@ -894,8 +894,8 @@ thread. It's given the diff hunk, the current code around the line (±30 lines) 
 thread (for an outdated comment, ±60 lines). It can agree that an issue is resolved, defend its
 comment, or answer the question. When it agrees the concern no longer applies, because the code
 now fixes it or the person showed it isn't a real problem, it resolves the thread and then says
-so in its reply. A finding that holds back approval is settled this way only in answer to someone
-with write access to the repository; for anyone else, the bot says that it leaves the thread open for a
+so in its reply. A finding that holds back approval is settled this way only if everyone the reply
+answers has write access to the repository; otherwise, the bot says that it leaves the thread open for a
 maintainer. The reply's last line says what happened to the thread, from GitHub's answer
 rather than the model's text: resolved, already resolved, or left open for the person to
 resolve. A thread left open says whether GitHub refused for lack of permission (see the
@@ -1019,8 +1019,9 @@ its `data` folder into the new one after the `icacls` command and before startin
 
 If you installed the service in `C:\prbot` as this page used to say, it runs as the system account
 from a folder other users may be able to change. Stop it, remove it with `sc.exe delete prbot`, and
-follow the steps above, moving `C:\prbot\data` across. If **Settings → Reviews → Skill folder** is in
-`C:\prbot` too (the clone of [Option A](#4-choose-your-skill-optional), say), move that folder as well, to one only
+follow the steps above, copying the contents of `C:\prbot\data` across. Copy, don't move: files moved
+on the same drive keep the permissions they had. If **Settings → Reviews → Skill folder** is in
+`C:\prbot` too (the clone of [Option A](#4-choose-your-skill-optional), say), copy that folder as well, to one only
 administrators can change, and enter its new path there: a skill folder that's gone is replaced by
 the built-in skill. Then delete `C:\prbot`.
 
@@ -1271,7 +1272,9 @@ Notes:
   passes the port the browser sent.
 - **Visitors' addresses.** After several wrong administrator passwords, the bot makes that address
   wait. It takes the address from the last entry of `X-Forwarded-For`, which Apache adds by itself
-  and the nginx configuration above sets. Without it, only the limit on all attempts together works.
+  and the nginx configuration above sets. Without it, the bot can't tell visitors apart: nobody
+  waits, but a flood of wrong passwords can keep a browser that hasn't signed in with the password
+  before from doing so while it lasts.
 - **Cookies.** The bot marks its cookies `Secure` when a request arrives on an `https://`
   **Public URL** (which is why the proxy must pass the `Host` header) or when it terminates TLS
   itself. A direct plain-HTTP visit, such as `http://127.0.0.1:8080` on the server, gets ordinary
@@ -1372,7 +1375,8 @@ a public issue.
   starts (it keeps a `running` file in the data directory while it runs).
 - The administrator password is entered only at `/admin-login`, which the normal sign-in page
   doesn't link to. Only a few passwords are checked at a time, over all visitors, and an address
-  that keeps getting it wrong waits longer and longer; you can also restrict the path in your
+  that keeps getting it wrong waits longer and longer. A browser that has signed in with the
+  password before isn't held up by others' attempts. You can also restrict the path in your
   reverse proxy.
 - Request bodies, the time a request may take and the number of open connections are limited.
 - The client secret and webhook secret are stored in `data/prbot.db` like the other keys.

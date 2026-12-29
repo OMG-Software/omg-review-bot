@@ -1,6 +1,7 @@
 package store
 
 import (
+	"errors"
 	"path/filepath"
 	"testing"
 	"time"
@@ -113,5 +114,18 @@ func TestUnreadableCommentCountsAsHandled(t *testing.T) {
 	_ = st.Close()
 	if !st.IsHandled(1) {
 		t.Error("a comment that can't be looked up counts as new")
+	}
+}
+
+// A verdict recorded again doesn't lose that the bot has withdrawn it.
+func TestVerdictStaysWithdrawn(t *testing.T) {
+	st := openTest(t)
+	if err := errors.Join(st.AddVerdict(500, "acme/web", 7, 501, "APPROVE"),
+		st.SetVerdictWithdrawn(500, "acme/web", 7, 501, "APPROVE", true),
+		st.AddVerdict(500, "acme/web", 7, 501, "APPROVE")); err != nil {
+		t.Fatal(err)
+	}
+	if vs, err := st.Verdicts(500, "acme/web", 7); err != nil || !vs[501].Withdrawn {
+		t.Errorf("verdicts = %+v, %v; want it withdrawn", vs, err)
 	}
 }

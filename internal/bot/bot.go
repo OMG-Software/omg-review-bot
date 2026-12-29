@@ -146,9 +146,9 @@ type Bot struct {
 	// be read is tried again (tests shorten it).
 	policyRetry time.Duration
 	syncTried   time.Time // the last repository sync started, successful or not
-	// syncFails counts the syncs in a row that couldn't list some
-	// installation's repositories, and syncRetry asks for the next one.
-	syncFails   int
+	// syncFails counts, for each installation, the syncs in a row that
+	// couldn't list its repositories, and syncRetry asks for the next one.
+	syncFails   map[int64]int
 	syncRetry   *time.Timer
 	syncPending bool // a repository sync is scheduled for when the minute since the last one ends
 	lastSweep   time.Time
@@ -282,6 +282,9 @@ type Bot struct {
 	// syncRepos).
 	suspended   map[int64]bool
 	instTrouble map[int64]string
+	// lostNoted is how many findings that can't be found on GitHub were last
+	// logged for each PR (prNumberKey), so it's said once, not at every check.
+	lostNoted map[string]int
 
 	jobs chan job
 	wake chan struct{} // poll GitHub now
@@ -326,6 +329,8 @@ func New(st *store.Store, dataDir string, log *slog.Logger) *Bot {
 		interrupted:     map[store.PRKey]bool{},
 		answered:        map[int64]int64{},
 		instTrouble:     map[int64]string{},
+		syncFails:       map[int64]int{},
+		lostNoted:       map[string]int{},
 		dailyNoticeWait: 5 * time.Minute,
 		// Deliveries are stored (only signed ones), so whether webhooks are
 		// arriving doesn't start over at every restart.

@@ -259,3 +259,49 @@ func TestRebuildsAddedFilesWithoutMergeBase(t *testing.T) {
 		t.Errorf("late.go should be listed as missing its merge base: %+v", e.gh.reviews)
 	}
 }
+
+// Files that were only renamed, or are new and empty, need no review and cost
+// no fetch, so any number of them leaves the pull request to be approved.
+func TestManyUnchangedFilesDontHoldBackApproval(t *testing.T) {
+	const empty = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+	e := newReviewEnv(t, cleanReview, approvals)
+	e.gh.mergeBase = "mmm333"
+	e.gh.blobs, e.gh.fileAt = map[string]string{"old/mode.sh": "m0de"}, map[string]string{}
+	e.gh.extraFiles = []any{map[string]any{"filename": "old/mode.sh", "status": "modified", "sha": "m0de"}}
+	for i := range maxFailedRebuilds + 10 {
+		was, now, sha := fmt.Sprintf("old/f%02d.go", i), fmt.Sprintf("new/f%02d.go", i), fmt.Sprintf("b10b%02d", i)
+		e.gh.blobs[was] = sha
+		e.gh.fileAt["mmm333:"+was], e.gh.fileAt["aaa111:"+now] = "package f\n", "package f\n"
+		e.gh.fileAt["aaa111:"+now+".keep"] = ""
+		e.gh.extraFiles = append(e.gh.extraFiles,
+			map[string]any{"filename": now, "previous_filename": was, "status": "renamed", "sha": sha},
+			map[string]any{"filename": now + ".keep", "status": "added", "sha": empty})
+	}
+	e.run()
+	e.wantEvents(t, "renames and empty files", "APPROVE")
+	for _, r := range e.gh.fileReads {
+		if strings.Contains(r, "/f") || strings.Contains(r, "mode.sh") {
+			t.Errorf("fetched %s, which hasn't changed", r)
+		}
+	}
+}
+
+// A renamed file whose contents changed is still reviewed, and one that can't
+// be told to be unchanged from the listing is compared.
+func TestRenamedFileWithChangesIsReviewed(t *testing.T) {
+	e := newReviewEnv(t, cleanReview, approvals)
+	e.gh.mergeBase = "mmm333"
+	e.gh.blobs = map[string]string{"was.go": "0ld"}
+	e.gh.fileAt = map[string]string{"mmm333:was.go": "package p\n", "aaa111:now.go": "package p\n\nfunc New() {}\n"}
+	e.gh.extraFiles = []any{map[string]any{"filename": "now.go", "previous_filename": "was.go", "status": "renamed", "sha": "n3w"}}
+	for i := range maxFailedRebuilds + 5 { // none of them in the listing
+		was, now := fmt.Sprintf("a%02d.go", i), fmt.Sprintf("b%02d.go", i)
+		e.gh.fileAt["mmm333:"+was], e.gh.fileAt["aaa111:"+now] = "package f\n", "package f\n"
+		e.gh.extraFiles = append(e.gh.extraFiles, map[string]any{"filename": now, "previous_filename": was, "status": "renamed", "sha": "5a3e"})
+	}
+	e.run()
+	if prompts := strings.Join(e.lm.prompts["code_review"], "\n"); !strings.Contains(prompts, "+ func New() {}") {
+		t.Errorf("the change wasn't reviewed:\n%s", prompts)
+	}
+	e.wantEvents(t, "renames", "APPROVE")
+}

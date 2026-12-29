@@ -200,6 +200,7 @@ CREATE TABLE IF NOT EXISTS bot_verdicts (
   event      TEXT NOT NULL,
   withdrawn  INTEGER NOT NULL DEFAULT 0
 );
+CREATE INDEX IF NOT EXISTS idx_bot_verdicts_pr ON bot_verdicts(account_id, repo, number);
 `
 
 // addedColumns were added after the first release. Opening an older database

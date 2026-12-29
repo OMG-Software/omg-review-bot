@@ -277,15 +277,17 @@ func (b *Bot) replyThreads(ctx context.Context, st settings.Settings, mc *jobCli
 	return nil
 }
 
-// settleNote closes a reply that agrees a finding is settled when nobody the
-// bot answered may settle it (see maySettle).
+// settleNote closes a reply that agrees a finding is settled when not everyone
+// the bot answered may settle it (see maySettle).
 const settleNote = "This finding decides whether I approve, so I leave the thread open. Someone with write access to this repository can resolve it, or agree here."
 
 // maySettle reports whether the bot may resolve root's thread because a
 // discussion settled it. Anyone can comment on a public repository, so a
 // finding that holds back approval, or requests changes, is closed that way
-// only if one of the people being answered can write to the repository. One
-// whose code is fixed is closed by the next review's fix check instead.
+// only if everyone being answered can write to the repository: the bot can't
+// tell whose argument the model agreed with, and one of them may have said the
+// opposite. One whose code is fixed is closed by the next review's fix check
+// instead.
 func (b *Bot) maySettle(ctx context.Context, st settings.Settings, cl *github.Client, pr *store.PR, root *github.ReviewComment, pending []*github.ReviewComment) bool {
 	if !holdsBack(st, findingSeverity(root.Body)) {
 		return true
@@ -300,14 +302,13 @@ func (b *Bot) maySettle(ctx context.Context, st settings.Settings, cl *github.Cl
 		perm, err := cl.Permission(ctx, pr.Repo, who)
 		if err != nil {
 			b.logf("warn", pr.Repo, pr.Number, "reading @%s's access to settle the thread on %s:%d: %v", who, root.Path, root.AnyLine(), err)
-			continue
 		}
-		if canWrite(perm) {
-			return true
+		if err != nil || !canWrite(perm) {
+			b.logf("info", pr.Repo, pr.Number, "the thread on %s:%d stays open: not everyone answered there has write access", root.Path, root.AnyLine())
+			return false
 		}
 	}
-	b.logf("info", pr.Repo, pr.Number, "the thread on %s:%d stays open: nobody with write access has settled it", root.Path, root.AnyLine())
-	return false
+	return true
 }
 
 // resolveOutcome is what came of resolving a thread after discussion.

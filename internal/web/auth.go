@@ -24,6 +24,8 @@ const (
 	sessionTTL = 7 * 24 * time.Hour
 	pwKey      = "admin_password"
 	secretKey  = "session_secret"
+	// knownKeyKey holds the key that signs the knownCookie.
+	knownKeyKey = "known_browser_key"
 	// adminEpochKey holds the password administrator's session epoch.
 	adminEpochKey = "admin_epoch"
 	pbkdf2Iters   = 600_000
@@ -107,6 +109,23 @@ func (s *Server) loadSecret() error {
 	return nil
 }
 
+// loadKnownKey reads the key that signs the knownCookie, or makes it.
+func (s *Server) loadKnownKey() error {
+	v, ok, err := s.store.Get(knownKeyKey)
+	if err != nil {
+		return err
+	}
+	if ok {
+		s.knownKey, err = hex.DecodeString(v)
+		return err
+	}
+	s.knownKey = make([]byte, 32)
+	if _, err := rand.Read(s.knownKey); err != nil {
+		return err
+	}
+	return s.store.Set(knownKeyKey, hex.EncodeToString(s.knownKey))
+}
+
 // rotateSecret invalidates every existing session (used on password change).
 func (s *Server) rotateSecret() error {
 	return s.newSecret(func(hexKey string) (bool, error) { return true, s.saveSecret(hexKey) })
@@ -128,8 +147,10 @@ func (s *Server) newSecret(save func(hexKey string) (bool, error)) error {
 	return nil
 }
 
-func (s *Server) sign(payload string) string {
-	m := hmac.New(sha256.New, *s.secret.Load())
+func (s *Server) sign(payload string) string { return mac(*s.secret.Load(), payload) }
+
+func mac(key []byte, payload string) string {
+	m := hmac.New(sha256.New, key)
 	m.Write([]byte(payload))
 	return base64.RawURLEncoding.EncodeToString(m.Sum(nil))
 }
@@ -137,13 +158,14 @@ func (s *Server) sign(payload string) string {
 // signed returns payload.mac; unsign checks it and returns the payload.
 func (s *Server) signed(payload string) string { return payload + "." + s.sign(payload) }
 
-func (s *Server) unsign(v string) (string, bool) {
+func (s *Server) unsign(v string) (string, bool) { return checkMAC(*s.secret.Load(), v) }
+
+func checkMAC(key []byte, v string) (payload string, ok bool) {
 	i := strings.LastIndexByte(v, '.')
 	if i < 0 {
 		return "", false
 	}
-	payload, mac := v[:i], v[i+1:]
-	return payload, hmac.Equal([]byte(mac), []byte(s.sign(payload)))
+	return v[:i], hmac.Equal([]byte(v[i+1:]), []byte(mac(key, v[:i])))
 }
 
 // secureRequest reports whether the browser reached the bot over HTTPS:
@@ -160,7 +182,7 @@ func (s *Server) secureRequest(r *http.Request) bool {
 		return true // unknown: a cookie the browser may refuse, not one it may send in the clear
 	}
 	u, err := url.Parse(st.GitHub.PublicURL)
-	return err == nil && strings.EqualFold(u.Scheme, "https") && strings.EqualFold(u.Host, r.Host)
+	return err == nil && strings.EqualFold(u.Scheme, "https") && strings.EqualFold(asciiHost(u.Host), r.Host)
 }
 
 // setCookie sets one of the bot's cookies. Every cookie is HttpOnly and

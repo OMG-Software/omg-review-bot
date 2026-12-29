@@ -40,6 +40,7 @@ type Server struct {
 	// rotations can't leave the server using one key and the database the
 	// other.
 	secretMu sync.Mutex
+	knownKey []byte // signs the knownCookie; it never changes
 	mux      *http.ServeMux
 	// settingsMu makes each change to the instance's settings, from reading
 	// them to saving them, one step, so two can't undo each other's.
@@ -95,7 +96,7 @@ func New(st *store.Store, b *bot.Bot, log *slog.Logger) (*Server, error) {
 	s.retryWait, s.closeWait = 15*time.Second, 5*time.Second
 	s.pending.path = filepath.Join(b.DataDir(), "pending-session-ends.json")
 	s.runMarker = filepath.Join(b.DataDir(), "running")
-	if err := s.loadSecret(); err != nil {
+	if err := errors.Join(s.loadSecret(), s.loadKnownKey()); err != nil {
 		return nil, err
 	}
 	if err := s.checkCleanStop(); err != nil {
@@ -294,6 +295,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		r = withViewer(r, v)
+		if v.Local && s.knownBrowser(r) == "" {
+			s.rememberBrowser(w, r) // signed in before the bot kept this
+		}
 	}
 	if changes && !upload && !readForm(w, r) {
 		return

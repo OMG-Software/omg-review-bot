@@ -534,6 +534,13 @@ func (b *Bot) syncApproval(ctx context.Context, st settings.Settings, cl *github
 	if (!apOn && !st.Review.RequestChangesOn()) || pr.HeadSHA == "" || !pr.Open {
 		return nil
 	}
+	if pr.Status == "limit" || pr.Status == "error" {
+		// Not reviewed again, but its last review may have reached GitHub
+		// without the bot hearing so: its approval stands then.
+		if _, err := b.confirmPosted(ctx, st, pr); err != nil {
+			return err
+		}
+	}
 	rv, err := b.store.LatestPostedReview(pr.AccountID, pr.Repo, pr.Number)
 	if err != nil {
 		return err

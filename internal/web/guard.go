@@ -20,18 +20,21 @@ import (
 //
 // Neither may lock the administrator out for good. Waits are per address and
 // capped, an address that many people may share (a proxy's, when it doesn't
-// say who it's passing on) never waits, and a browser that has signed in with
-// the password before has a place of its own that nobody else can take.
+// say who it's passing on) never waits, and no one address, proxy or IPv6 site
+// can take all the places. And a browser that has signed in with the password
+// before has a place of its own that nobody else can take.
 
 const (
 	checksAtOnce     = 2                // password checks under way, all requests together
-	checksWaiting    = 8                // requests waiting for one, all together
-	checksPerAddress = 2                // of those, from one address
+	checksWaiting    = 14               // requests waiting for one, all together
+	checksPerAddress = 2                // of both, from one address
+	checksPerSite    = 4                // from one IPv6 site (a /48), whose holder has many /64s
+	checksPerPeer    = 8                // through one proxy, or address that may be one
 	freeGuesses      = 5                // wrong passwords before an address has to wait
 	firstGuessWait   = 2 * time.Second  // doubled for each wrong password after that
 	maxGuessWait     = 5 * time.Minute  // the longest an address waits
 	guessMemory      = time.Hour        // wrong passwords older than this are forgotten
-	queueWait        = 10 * time.Second // how long a request waits for its check
+	queueWait        = 20 * time.Second // how long a request waits for its check
 	guessLogEvery    = time.Minute      // at most one activity entry per this, after the first few
 	guessLogBurst    = 5
 
@@ -63,6 +66,7 @@ type guard struct {
 	mu      sync.Mutex
 	clients map[string]*guesser
 	waiting int
+	within  map[string]int // places taken, by client.within
 	// Wrong passwords are recorded in the activity, but a flood of them
 	// mustn't push everything else out of it.
 	logged   int       // entries since logFrom
@@ -72,7 +76,7 @@ type guard struct {
 
 func newGuard() *guard {
 	return &guard{slots: make(chan struct{}, checksAtOnce), known: make(chan struct{}, 1),
-		delay: 700 * time.Millisecond, firstWait: firstGuessWait, clients: map[string]*guesser{}}
+		delay: 700 * time.Millisecond, firstWait: firstGuessWait, clients: map[string]*guesser{}, within: map[string]int{}}
 }
 
 // check runs verify when who may try a password, and reports whether it was
@@ -123,11 +127,21 @@ func (g *guard) enter(who client) (*guesser, error) {
 	if left := time.Until(c.until); left > 0 {
 		return nil, tooManyGuesses{roundUp(left)}
 	}
-	if !who.known && g.waiting >= checksAtOnce+checksWaiting || !who.shared && c.busy >= checksPerAddress {
+	full := !who.shared && c.busy >= checksPerAddress
+	if !who.known {
+		full = full || g.waiting >= checksAtOnce+checksWaiting
+		for _, w := range who.within {
+			full = full || g.within[w.key] >= w.max
+		}
+	}
+	if full {
 		return nil, tooManyGuesses{5 * time.Second}
 	}
 	if !who.known {
 		g.waiting++
+		for _, w := range who.within {
+			g.within[w.key]++
+		}
 	}
 	c.busy++
 	g.clients[who.key] = c
@@ -139,6 +153,11 @@ func (g *guard) leave(who client, c *guesser) {
 	defer g.mu.Unlock()
 	if !who.known {
 		g.waiting--
+		for _, w := range who.within {
+			if g.within[w.key]--; g.within[w.key] <= 0 {
+				delete(g.within, w.key)
+			}
+		}
 	}
 	c.busy--
 	if c.busy == 0 && c.wrong == 0 {
@@ -223,14 +242,23 @@ type client struct {
 	shared bool   // many people may be behind it, so it never waits
 	known  bool   // a browser that has signed in with the password before
 	name   string // for the activity log
+	within []share
+}
+
+// share is a larger group a client is in, and how many places all of that
+// may take.
+type share struct {
+	key string
+	max int
 }
 
 // clientOf works out who sent r. X-Forwarded-For is read only from a proxy
 // on this computer or a private network, and only its last entry, the one
 // that proxy added. Someone who can still make it up only gets out of their
-// own wait, not the limit on all requests together; and as the proxy is part
-// of the key, they can't make a direct visitor wait. Such an address without
-// the header may be a proxy that doesn't say who it passes on, so it's shared.
+// own wait, not the limits on all requests together and through one proxy; and
+// as the proxy is part of the key, they can't make a direct visitor wait. Such
+// an address without the header may be a proxy that doesn't say who it passes
+// on, so it's shared.
 func clientOf(r *http.Request) client {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
@@ -238,16 +266,32 @@ func clientOf(r *http.Request) client {
 	}
 	addr, err := netip.ParseAddr(host)
 	if err != nil {
-		return client{key: "unknown", shared: true, name: "an unknown address"}
+		return client{key: "unknown", shared: true, name: "an unknown address", within: []share{{"unknown", checksPerPeer}}}
 	}
 	addr = addr.Unmap().WithZone("")
 	proxy := addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() // or it may be one
-	if proxy {
-		if via, ok := forwardedFor(r); ok {
-			return client{key: addr.String() + "|" + network(via), name: fmt.Sprintf("%s (through the proxy at %s)", via, addr)}
-		}
+	if !proxy {
+		return client{key: network(addr), name: addr.String(), within: site("", addr)}
 	}
-	return client{key: network(addr), shared: proxy, name: addr.String()}
+	peer := share{"peer " + network(addr), checksPerPeer}
+	if via, ok := forwardedFor(r); ok {
+		return client{key: addr.String() + "|" + network(via), name: fmt.Sprintf("%s (through the proxy at %s)", via, addr),
+			within: append(site(addr.String()+"|", via), peer)}
+	}
+	return client{key: network(addr), shared: true, name: addr.String(), within: []share{peer}}
+}
+
+// site is the share of a's IPv6 /48, which one person may hold; prefix tells
+// apart those seen through different proxies. An IPv4 address has none.
+func site(prefix string, a netip.Addr) []share {
+	if a.Is4() {
+		return nil
+	}
+	p, err := a.Prefix(48)
+	if err != nil {
+		return nil
+	}
+	return []share{{"site " + prefix + p.String(), checksPerSite}}
 }
 
 func forwardedFor(r *http.Request) (netip.Addr, bool) {
@@ -331,10 +375,12 @@ func passwordError(w http.ResponseWriter, err error) int {
 
 // rememberBrowser marks the browser as one that has signed in with the
 // administrator password. It grants nothing but a place of its own for the
-// next password check.
+// next password check, so it's signed with a key of its own, which a password
+// change doesn't replace.
 func (s *Server) rememberBrowser(w http.ResponseWriter, r *http.Request) {
 	exp := time.Now().Add(knownTTL).Unix()
-	s.setCookie(w, r, knownCookie, s.signed(fmt.Sprintf("known:%s:%d", randomToken(), exp)), "/", int(knownTTL.Seconds()))
+	payload := fmt.Sprintf("known:%s:%d", randomToken(), exp)
+	s.setCookie(w, r, knownCookie, payload+"."+mac(s.knownKey, payload), "/", int(knownTTL.Seconds()))
 }
 
 // knownBrowser returns the ID in the browser's rememberBrowser cookie, or "".
@@ -343,7 +389,7 @@ func (s *Server) knownBrowser(r *http.Request) string {
 	if err != nil {
 		return ""
 	}
-	payload, ok := s.unsign(c.Value)
+	payload, ok := checkMAC(s.knownKey, c.Value)
 	parts := strings.Split(payload, ":")
 	if !ok || len(parts) != 3 || parts[0] != "known" {
 		return ""

@@ -22,6 +22,8 @@ type crashEnv struct {
 	t  *testing.T
 	st *store.Store
 	b  *Bot
+	// checks are the PRs whose replies and approval were queued to be checked.
+	checks []int
 }
 
 func newCrashEnv(t *testing.T, prs ...int) *crashEnv {
@@ -66,8 +68,13 @@ func (e *crashEnv) due() (queued []int) {
 		}
 	}
 	e.b.enqueueDue(e.b.Settings())
+	e.checks = nil
 	for _, j := range e.b.queuedJobs() {
-		queued = append(queued, j.number)
+		if j.kind == jobReview {
+			queued = append(queued, j.number)
+		} else {
+			e.checks = append(e.checks, j.number)
+		}
 	}
 	return queued
 }
@@ -76,7 +83,7 @@ func (e *crashEnv) due() (queued []int) {
 func (e *crashEnv) begin(n int) (job, *startedReview) {
 	e.t.Helper()
 	j := e.b.dequeued(job{kind: jobReview, repo: "acme/web", number: n, org: 500})
-	r, _ := e.b.startReview(context.Background(), j, nil)
+	r, _ := e.b.startReview(context.Background(), j, nil, nil)
 	if r == nil {
 		e.t.Fatalf("the review of #%d didn't start", n)
 	}
@@ -110,6 +117,9 @@ func TestReviewThatStopsTheBotIsGivenUpOn(t *testing.T) {
 	}
 	if got := e.start(); len(got) != 0 {
 		t.Fatalf("queued %v after %d unexpected stops", got, maxAttempts)
+	}
+	if fmt.Sprint(e.checks) != "[1]" {
+		t.Errorf("queued %v to check for an approval that no longer stands, want [1]", e.checks)
 	}
 	if pr := e.pr(1); pr.Status != "error" || pr.Attempts != maxAttempts || !strings.Contains(pr.LastError, "stopped unexpectedly") {
 		t.Errorf("PR = %+v, want it in error, saying why", pr)
@@ -300,6 +310,9 @@ func TestReviewLeftUnderWayIsSettled(t *testing.T) {
 		if pr := e.pr(1); pr.Attempts != i || (pr.Status == "pending") != (i < maxAttempts) {
 			t.Fatalf("after %d: %+v", i, pr)
 		}
+	}
+	if got := e.due(); len(got) != 0 || fmt.Sprint(e.checks) != "[1]" {
+		t.Errorf("queued %v, and %v to check for an approval that no longer stands, want only [1]", got, e.checks)
 	}
 	// One that is running is left alone.
 	e = newCrashEnv(t, 1)

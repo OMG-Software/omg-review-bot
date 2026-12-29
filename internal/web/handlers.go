@@ -670,7 +670,7 @@ func (s *Server) settingsSubmit(w http.ResponseWriter, r *http.Request) {
 	// mustn't shut out whoever is setting it.
 	if !s.answersTo(r.Host, v) {
 		s.redirectErr(w, r, "/settings", fmt.Errorf("nothing was saved: with that Public URL the bot would no longer answer at %s, the address you're using now. "+
-			"Check the Public URL; if it's right, open the bot there or by its IP address and save it again, or start the bot with -hosts %s to keep this address too", r.Host, hostName(r.Host)))
+			"Check the Public URL; if it's right, open the bot by its IP address and save it there, or start the bot with -hosts %s to keep this address too", r.Host, hostName(r.Host)))
 		return
 	}
 	if err := settings.Save(s.store, v); err != nil {

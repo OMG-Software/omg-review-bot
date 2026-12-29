@@ -148,7 +148,16 @@ func (b *Bot) loadThreads(ctx context.Context, cl *github.Client, pr *store.PR, 
 		}
 		t.lost = append(t.lost, f)
 	}
-	if n := len(t.lost) + t.unlisted; n > 0 {
+	n, k := len(t.lost)+t.unlisted, prNumberKey(pr.Repo, pr.Number)
+	b.mu.Lock()
+	said := b.lostNoted[k]
+	if n == 0 {
+		delete(b.lostNoted, k)
+	} else {
+		b.lostNoted[k] = n
+	}
+	b.mu.Unlock()
+	if n > 0 && n != said {
 		b.logf("warn", pr.Repo, pr.Number, "%d finding(s) the bot posted can't be found on GitHub (a deleted comment, say), so they count as unresolved", n)
 	}
 	return t, nil

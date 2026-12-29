@@ -195,7 +195,7 @@ func TestReviewAskedForByHandSurvivesAStop(t *testing.T) {
 			e := newReviewEnv(t, cleanReview, noApproval)
 			e.run()
 			j := job{kind: jobReview, repo: "acme/web", number: 7, force: true, account: 500, org: 500}
-			if r, _ := e.b.startReview(e.ctx, j, nil); r == nil {
+			if r, _ := e.b.startReview(e.ctx, j, nil, nil); r == nil {
 				t.Fatal("the review didn't start")
 			}
 			want := 2
@@ -497,5 +497,89 @@ func TestFailedListingIsRetriedSoon(t *testing.T) {
 	e.b.pollOnce(context.Background())
 	if !slices.Contains(e.names(), "org1/new") {
 		t.Errorf("repositories = %v, want org1's listed again", e.names())
+	}
+}
+
+// loseAnswer has GitHub take the next review, and the connection break before
+// it says so.
+func (e *reviewEnv) loseAnswer() {
+	e.github(func(gh *fakeGitHub) { gh.onReview = func() { panic(http.ErrAbortHandler) } })
+}
+
+// An approval that GitHub has, though the bot didn't hear so, stands however
+// little the PR had left: its last automatic review, or its last attempt.
+func TestLostApprovalStandsAtALimit(t *testing.T) {
+	for name, set := range map[string]func(e *reviewEnv, pr *store.PR){
+		"rounds": func(e *reviewEnv, _ *store.PR) {
+			e.cfg.Review.MaxRounds = settings.MinRounds
+			if err := settings.Save(e.st, e.cfg); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"attempts": func(_ *reviewEnv, pr *store.PR) { pr.Status, pr.Attempts = "error", maxAttempts },
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newReviewEnv(t, cleanReview, approvals)
+			for i := range settings.MinRounds - 1 { // reviews of earlier commits
+				r := store.Review{AccountID: 500, Repo: "acme/web", Number: 7, HeadSHA: fmt.Sprintf("old%d", i), Status: "posted"}
+				if _, err := e.st.CreateReview(&r); err != nil {
+					t.Fatal(err)
+				}
+			}
+			e.loseAnswer()
+			e.run()
+			pr := e.nowDue(t)
+			set(e, pr)
+			if err := e.st.SavePR(pr); err != nil {
+				t.Fatal(err)
+			}
+			calls := e.lm.count()
+			e.again()
+			e.check(t)
+			e.wantEvents(t, "after the lost answer", "APPROVE")
+			pr, _ = e.st.GetPR("acme/web", 7)
+			if len(e.gh.dismissed) != 0 || e.lm.count() != calls || pr.Status != "reviewed" || pr.Attempts != 0 {
+				t.Errorf("dismissed %v, %d more model calls, PR %+v; want the approval to stand", e.gh.dismissed, e.lm.count()-calls, pr)
+			}
+		})
+	}
+}
+
+// Findings a review posted inline aren't kept for the next one too once it's
+// found on GitHub, and those in its text are kept as posted, just as if the
+// bot had heard back.
+func TestLostReviewLeavesTheSameFindingsHeld(t *testing.T) {
+	outside := `{"path":"other.go","line":3,"severity":"P2","title":"The caller still passes two values","body":"It takes one now."}`
+	minor := `{"path":"main.go","line":900,"severity":"P5","title":"A comment is out of date","body":"It names the old function."}`
+	held := func(lose bool) (out []finding) {
+		e := newReviewEnv(t, reviewOf(seriousFinding, seriousNote, outside, minor), approvals)
+		if lose {
+			e.loseAnswer()
+		}
+		e.run()
+		if lose {
+			e.nowDue(t)
+			e.again()
+		}
+		if r := lastReview(t, e.st); r.Status != "posted" || len(e.gh.reviews) != 1 {
+			t.Fatalf("record = %s after %d reviews", r.Status, len(e.gh.reviews))
+		}
+		data, _, err := e.st.HeldFindings(500, "acme/web", 7)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if data != "" {
+			if err := json.Unmarshal([]byte(data), &out); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return out
+	}
+	heard, lost := held(false), held(true)
+	if a, b := fmt.Sprintf("%+v", heard), fmt.Sprintf("%+v", lost); a != b {
+		t.Errorf("held after a lost answer:\n%s\nwant, as without one:\n%s", b, a)
+	}
+	if len(heard) == 0 || !heard[0].Posted {
+		t.Errorf("held = %+v, want the notes, as posted", heard)
 	}
 }

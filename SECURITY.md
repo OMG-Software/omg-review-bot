@@ -52,7 +52,8 @@ The bot reviews untrusted code with a model, so these are the reports we most wa
 These aren't vulnerabilities on their own:
 
 - the model writing a wrong or misleading review comment, including because a pull request
-  told it to. The model has no tools, so that's the expected worst case;
+  told it to. The model's only tools read the repository under review, so that's the expected
+  worst case;
 - problems that need someone who can already read the `data` directory or change the server's
   settings;
 - an instance whose UI was opened to the network (`-listen`) before an administrator password

@@ -9,7 +9,7 @@ import (
 // Visible writes the characters of a line of code that a reader wouldn't see
 // as escapes: control characters other than a tab ("\\r"), and the ones that
 // show as nothing or reorder what's around them ("\\u{202E}"). A model shown
-// the code then sees that they are there.
+// the code then sees that they are there (VisibleNote says what they mean).
 func Visible(s string) string {
 	if strings.IndexFunc(s, hidden) < 0 {
 		return s
@@ -27,6 +27,10 @@ func Visible(s string) string {
 	}
 	return sb.String()
 }
+
+// VisibleNote tells a model what Visible's escapes are.
+const VisibleNote = "In the code you are shown, characters that a reader wouldn't see are written as escapes: \\r for a carriage return, and \\u{202E}, say, for others, by code point. " +
+	"The file usually has the character itself there, so don't report the escape as a mistake in the code. A hidden character that can mislead a reader or change what the code does is worth reporting as such."
 
 // hidden reports whether r is a control or formatting character, or one of the
 // few other characters that show as nothing. A tab and a newline aren't.

@@ -73,7 +73,18 @@ type finding struct {
 	// Code is the line of code the finding was made on, where known, so a
 	// check of a large file can tell that it's still there.
 	Code string `json:"code,omitempty"`
+	// OnPost is what becomes of a finding saved before the review that lists
+	// it is posted, once that's known to have reached GitHub (see settleHeld).
+	// "" means it stays held as it is. Set by the bot, never taken from a model.
+	OnPost string `json:"on_post,omitempty"`
 }
+
+// The values of finding.OnPost.
+const (
+	onPostDrop    = "drop"    // it has a thread now, or doesn't hold back approval
+	onPostNote    = "note"    // it's in the review's text, so it's kept as Posted
+	onPostOutside = "outside" // the same, on a file the PR doesn't change (Repo)
+)
 
 // keepOutsideRank is the least severe level (as a rank) at which a
 // re-review keeps a finding on code that didn't change since the last
@@ -117,7 +128,12 @@ func (b *Bot) handleReview(ctx context.Context, j job) {
 	defer b.releaseReplies(j)
 	// Before prMu: the queued comment may still be being posted.
 	qn := b.takeQueued(ctx, j)
-	r, otherwise := b.startReview(ctx, j, qn)
+	covered, unsure := b.confirmLeft(ctx, j)
+	if covered {
+		b.closeQueued(qn, "This commit has already been reviewed.")
+		return
+	}
+	r, otherwise := b.startReview(ctx, j, qn, unsure)
 	if r == nil {
 		otherwise()
 		return
@@ -157,13 +173,39 @@ type startedReview struct {
 	pr    *store.PR
 	st    settings.Settings
 	force bool
+	// unsure is why it isn't known whether an earlier review reached GitHub.
+	// This one then ends with it, before any of its work: the other may be the
+	// review it would make.
+	unsure error
+}
+
+// confirmLeft finds out, before j's review starts, whether an earlier review
+// of its PR that the bot didn't hear back about reached GitHub (see
+// confirmPosted): whether a limit is reached, or the PR is given up on, depends
+// on it. covered reports that it's the review j is for.
+func (b *Bot) confirmLeft(ctx context.Context, j job) (covered bool, err error) {
+	defer b.recovered(j.repo, j.number, "looking for a posted review", &err)
+	b.flushReviews()
+	pr, err := b.store.GetPR(j.repo, j.number)
+	if err != nil || pr == nil || !pr.Open || pr.Status == "reviewing" || j.force && pr.AccountID != j.account {
+		return false, nil // startReview says so
+	}
+	if rec, err := b.store.UnconfirmedReview(pr.AccountID, pr.Repo, pr.Number); err != nil || rec == nil {
+		return false, err
+	}
+	st, err := b.policySettings(b.Settings(), pr.AccountID)
+	if err != nil || !allowedRepo(st, pr.Repo) {
+		return false, nil // so does it here
+	}
+	return b.confirmPosted(ctx, st, pr)
 }
 
 // startReview decides whether j's review goes ahead, and records it as under
 // way, with its attempt counted, before any of its work is done. With no
 // review, it returns nil and what is left to do instead (comments to edit or
-// post), which mustn't hold prMu.
-func (b *Bot) startReview(ctx context.Context, j job, qn *queuedNotice) (r *startedReview, otherwise func()) {
+// post), which mustn't hold prMu. unsure is confirmLeft's error: whether the PR
+// is at a limit isn't known then either.
+func (b *Bot) startReview(ctx context.Context, j job, qn *queuedNotice, unsure error) (r *startedReview, otherwise func()) {
 	b.prMu.Lock()
 	defer b.prMu.Unlock()
 	pr, err := b.store.GetPR(j.repo, j.number)
@@ -206,7 +248,7 @@ func (b *Bot) startReview(ctx context.Context, j job, qn *queuedNotice) (r *star
 		}
 		return nil, func() {}
 	}
-	if !force { // a review asked for by hand goes past the limit
+	if !force && unsure == nil { // a review asked for by hand goes past the limit
 		if rounds, over := b.overRoundLimit(pr, st); over {
 			pr.Status = "limit"
 			_ = b.store.SavePR(pr)
@@ -220,7 +262,7 @@ func (b *Bot) startReview(ctx context.Context, j job, qn *queuedNotice) (r *star
 			}
 		}
 	}
-	if q, full := b.dailyCapped(pr); full {
+	if q, full := b.dailyCapped(pr); full && unsure == nil {
 		if force {
 			// Held, a review asked for by hand stays one: it runs once
 			// released, even with automatic reviews off.
@@ -267,20 +309,17 @@ func (b *Bot) startReview(ctx context.Context, j job, qn *queuedNotice) (r *star
 		}
 	}
 	b.storeWrote()
-	return &startedReview{pr: pr, st: st, force: force}, nil
+	return &startedReview{pr: pr, st: st, force: force, unsure: unsure}, nil
 }
 
 // runReview does the work of a started review. A panic in it is the review's
 // failure, so how it ended is still recorded.
 func (b *Bot) runReview(ctx context.Context, r *startedReview, qn *queuedNotice) (fetched *github.PullRequest, err error) {
 	defer b.recovered(r.pr.Repo, r.pr.Number, "the review", &err)
-	covered, err := b.confirmPosted(ctx, r.st, r.pr)
-	if err != nil {
-		return nil, err
+	if r.unsure != nil {
+		return nil, r.unsure
 	}
-	// Once its review turns out to have been posted, one asked for by hand
-	// has what it asked for.
-	return b.reviewPR(ctx, r.st, r.pr, qn, r.force && !covered)
+	return b.reviewPR(ctx, r.st, r.pr, qn, r.force)
 }
 
 // settleReview records how the review r ended: err is what it failed with (or
@@ -1310,17 +1349,37 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 	// until it's posted the earlier held ones it posts (they have Seen), so a
 	// bot stopped between the two doesn't lose them. So do the notes that hold
 	// back approval: posted, they have no thread, and stay with the held ones.
+	// OnPost says what becomes of each if the review turns out to have been
+	// posted though the bot didn't hear so.
+	// (A note on a file the PR doesn't change stands while the repository has
+	// that file.)
+	outside := func(f finding) bool {
+		return p.files[f.Path] == nil && f.Path != "" && !prFileStatus(files).inPR(f.Path)
+	}
 	save := func(ri reviewInfo) error {
 		keep := append(append([]finding{}, held...), still...)
+		for i := range keep {
+			keep[i].OnPost = ""
+		}
 		for _, f := range ri.inline {
 			if f.Seen != "" {
+				f.OnPost = onPostDrop
 				keep = append(keep, f)
 			}
 		}
 		for _, f := range ri.notes {
-			if f.Seen != "" || holdsBack(st, f.Severity) {
-				keep = append(keep, f)
+			switch {
+			case !holdsBack(st, f.Severity):
+				if f.Seen == "" {
+					continue
+				}
+				f.OnPost = onPostDrop
+			case outside(f):
+				f.OnPost = onPostOutside
+			default:
+				f.OnPost = onPostNote
 			}
+			keep = append(keep, f)
 		}
 		noteCode(p, head, keep)
 		if err := b.saveHeld(pr, head, keep); err != nil {
@@ -1385,10 +1444,7 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 	keep := append(append([]finding{}, held...), still...)
 	for _, f := range ri.notes {
 		if holdsBack(st, f.Severity) {
-			f.Posted = true
-			// On a file the PR doesn't change, it stands while the repository
-			// has that file.
-			f.Repo = f.Repo || p.files[f.Path] == nil && f.Path != "" && !prFileStatus(files).inPR(f.Path)
+			f.Posted, f.Repo = true, f.Repo || outside(f)
 			keep = append(keep, f)
 		}
 	}
@@ -1637,7 +1693,7 @@ func (b *Bot) reviewPass(ctx context.Context, st settings.Settings, pr *store.PR
 	// wide: the findings are from blastPass, which set their Repo itself.
 	take := func(out modelOutput, wide bool) (fresh int) {
 		for _, f := range out.Comments {
-			f.Seen, f.SeenPath, f.Note, f.Posted, f.Code = "", "", false, false, "" // set by the bot, not by the model
+			f.Seen, f.SeenPath, f.Note, f.Posted, f.Code, f.OnPost = "", "", false, false, "", "" // set by the bot, not by the model
 			f.Repo = wide && f.Repo
 			written := f.Path
 			f, ok := normFinding(p, f)

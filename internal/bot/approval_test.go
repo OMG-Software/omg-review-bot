@@ -800,3 +800,72 @@ func TestToolsReadExactNamesAndShowHiddenCharacters(t *testing.T) {
 		t.Errorf("search = %q", out)
 	}
 }
+
+// With several people answered at once, all of them must be able to settle it:
+// the model may have agreed with the one who can't.
+func TestEveryoneAnsweredMustBeAbleToSettle(t *testing.T) {
+	for _, c := range []struct {
+		perms   map[string]string
+		resolve bool
+	}{
+		{map[string]string{"alice": "write", "bob": "read"}, false},
+		{map[string]string{"alice": "read", "bob": "write"}, false},
+		{map[string]string{"alice": "write", "bob": "admin"}, true},
+	} {
+		t.Run(fmt.Sprint(c.perms), func(t *testing.T) {
+			e := newReviewEnv(t, reviewOf(seriousFinding), approvals)
+			e.run()
+			e.github(func(gh *fakeGitHub) {
+				gh.perms = c.perms
+				for i, who := range []string{"alice", "bob"} {
+					gh.comments = append(gh.comments, map[string]any{"id": int64(901 + i), "in_reply_to_id": firstFinding,
+						"user": map[string]any{"login": who, "type": "User"}, "body": "This can't happen.",
+						"path": "main.go", "line": 11, "created_at": time.Now().Add(time.Duration(i+1) * time.Minute).Format(time.RFC3339)})
+				}
+			})
+			e.model(func(lm *fakeLLM) { lm.thread = `{"reply":"Thanks, agreed.","resolved":true}` })
+			e.check(t)
+			if got := len(e.gh.resolves) == 1; got != c.resolve || len(e.gh.replies) != 1 {
+				t.Errorf("resolved = %v with replies %q, want %v", e.gh.resolves, e.gh.replies, c.resolve)
+			}
+		})
+	}
+}
+
+// That findings can't be found on GitHub is logged once, not at every check.
+func TestMissingFindingsLoggedOnce(t *testing.T) {
+	e := newReviewEnv(t, reviewOf(seriousFinding), approvals)
+	e.run()
+	e.github(func(gh *fakeGitHub) { gh.comments = nil })
+	for range 3 {
+		e.check(t)
+	}
+	acts, err := e.st.RecentActivity(store.AllAccounts, 300, "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, a := range acts {
+		if strings.Contains(a.Message, "can't be found on GitHub") {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Errorf("logged %d times, want once", n)
+	}
+}
+
+// Every prompt that comes with code says what the escapes in it are.
+func TestPromptsExplainEscapes(t *testing.T) {
+	for name, p := range map[string]string{
+		"review":  reviewSystemPrompt("s", "text", true),
+		"thread":  threadSystemPrompt("s", "text", ""),
+		"mention": mentionSystemPrompt("s", "text", ""),
+		"verify":  verifySystemPrompt,
+		"held":    heldSystemPrompt,
+	} {
+		if !strings.Contains(p, `as escapes: \r for a carriage return, and \u{202E}`) || strings.Contains(p, "%!") {
+			t.Errorf("the %s prompt doesn't explain them:\n%s", name, p)
+		}
+	}
+}

@@ -33,6 +33,7 @@ type syncGitHub struct {
 	pulls     []int          // open pull requests of org1/web
 	pullShift int            // one that the first listing misses (0: none)
 	pullLists int
+	ids       map[string]int // the IDs of renamed repositories, by their new name
 }
 
 func repoID(name string) int {
@@ -92,7 +93,11 @@ func (f *syncGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var all []any
 		for _, name := range f.repos[n] {
 			if f.shift[n] != name || f.listings[n] > 1 {
-				all = append(all, map[string]any{"id": repoID(name), "full_name": name})
+				id, renamed := f.ids[name]
+				if !renamed {
+					id = repoID(name)
+				}
+				all = append(all, map[string]any{"id": id, "full_name": name})
 			}
 		}
 		send(map[string]any{"repositories": page(w, r, all)})
@@ -277,5 +282,62 @@ func TestEntryMissedBetweenPagesIsKept(t *testing.T) {
 	e.poll()
 	if pr, err := e.st.GetPR("org1/web", 50); err != nil || pr == nil || !pr.Open {
 		t.Errorf("#50 = %+v, %v; want it still open", pr, err)
+	}
+}
+
+// A review goes on in a repository that's renamed meanwhile: it isn't taken
+// for one that ended without a result.
+func TestReviewUnderWayInARenamedRepo(t *testing.T) {
+	e := newSyncEnv(t, map[int][]string{1: {"org1/web"}})
+	pr := &store.PR{Repo: "org1/web", Number: 3, Open: true, HeadSHA: "sha3", Status: "reviewing", AccountID: 100}
+	if err := e.st.SavePR(pr); err != nil {
+		t.Fatal(err)
+	}
+	var cancelled error
+	end := e.b.startRun(job{kind: jobReview, repo: "org1/web", number: 3, org: 100}, func(err error) { cancelled = err })
+	app, err := e.b.getApp(context.Background(), e.b.Settings())
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.gh.ids = map[string]int{"org1/site": repoID("org1/web")}
+	e.gh.repos[1] = []string{"org1/site"}
+	if _, err := e.b.syncRepos(context.Background(), e.b.Settings(), app); err != nil {
+		t.Fatal(err)
+	}
+	e.b.settleLeftReviews()
+	if pr, _ := e.st.GetPR("org1/site", 3); pr == nil || pr.Status != "reviewing" || pr.Attempts != 0 || cancelled != nil {
+		t.Fatalf("PR = %+v, want its review still under way", pr)
+	}
+	end() // without a result, under the name it no longer has
+	e.b.settleLeftReviews()
+	if pr, _ := e.st.GetPR("org1/site", 3); pr == nil || pr.Status == "reviewing" {
+		t.Errorf("PR = %+v, want it settled once the review ended", pr)
+	}
+}
+
+// Each installation that can't be listed is retried after its own waits: one
+// refused for good doesn't put off the retry of one that has just failed.
+func TestSyncRetriesArePerInstallation(t *testing.T) {
+	e := newSyncEnv(t, map[int][]string{1: {"org1/web"}, 2: {"org2/web"}})
+	b := e.b
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.syncGap = time.Hour
+	for range 5 {
+		b.retrySync(map[int64]bool{1: true}, 1000*time.Hour)
+	}
+	b.retrySync(map[int64]bool{1: true, 2: true}, 1000*time.Hour)
+	if b.syncFails[1] != 6 || b.syncFails[2] != 1 {
+		t.Errorf("failures = %v, want 6 and 1", b.syncFails)
+	}
+	b.retrySync(map[int64]bool{1: true}, 90*time.Minute)
+	if len(b.syncFails) != 1 || b.syncRetry != nil {
+		t.Errorf("failures = %v, retry %v; want the second forgotten and the regular sync waited for", b.syncFails, b.syncRetry)
+	}
+	b.retrySync(map[int64]bool{2: true}, 90*time.Minute)
+	if b.syncRetry == nil {
+		t.Error("a first failure isn't retried before the regular sync")
+	} else {
+		b.syncRetry.Stop()
 	}
 }

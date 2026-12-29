@@ -753,3 +753,108 @@ func TestUploadKeepsOtherFolders(t *testing.T) {
 		}
 	}
 }
+
+// TestNoOneTakesEveryPasswordCheck: one proxy, or one IPv6 site, can't take all
+// the places for checking a password, and what it took is given back.
+func TestNoOneTakesEveryPasswordCheck(t *testing.T) {
+	from := func(addr, via string) client {
+		r := httptest.NewRequest(http.MethodPost, "/admin-login", nil)
+		r.RemoteAddr = net.JoinHostPort(addr, "4000")
+		if via != "" {
+			r.Header.Set("X-Forwarded-For", via)
+		}
+		return clientOf(r)
+	}
+	for name, flood := range map[string]func(i int) client{
+		"a proxy that names its visitors": func(i int) client { return from("127.0.0.1", fmt.Sprintf("198.51.100.%d", i)) },
+		"a proxy that doesn't":            func(int) client { return from("172.17.0.1", "") },
+		"an IPv6 site":                    func(i int) client { return from(fmt.Sprintf("2001:db8:7:%x::1", i), "") },
+		"an IPv6 site through a proxy":    func(i int) client { return from("127.0.0.1", fmt.Sprintf("2001:db8:7:%x::1", i)) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			g := newGuard()
+			type place struct {
+				who client
+				c   *guesser
+			}
+			var taken []place
+			for i := range 100 {
+				who := flood(i)
+				if c, err := g.enter(who); err == nil {
+					taken = append(taken, place{who, c})
+				}
+			}
+			visitor := from("203.0.113.9", "")
+			c, err := g.enter(visitor)
+			if err != nil || len(taken) == 0 {
+				t.Fatalf("a visitor from elsewhere, with %d places taken: %v", len(taken), err)
+			}
+			g.leave(visitor, c)
+			for _, p := range taken {
+				g.leave(p.who, p.c)
+			}
+			if g.waiting != 0 || len(g.within) != 0 {
+				t.Errorf("still taken once all have left: %d, %v", g.waiting, g.within)
+			}
+		})
+	}
+}
+
+// TestKnownBrowserOutlivesPasswordChange: a browser that signed in with the
+// password keeps its place after the password is changed, and one signed in
+// from before the bot kept that gets it.
+func TestKnownBrowserOutlivesPasswordChange(t *testing.T) {
+	s := newTestSite(t)
+	s.signInAdmin()
+	home := mustURL(t, s.ts.URL)
+	known := func() string {
+		r := httptest.NewRequest(http.MethodGet, "/", nil)
+		for _, c := range s.cl.Jar.Cookies(home) {
+			r.AddCookie(c)
+		}
+		return s.srv.knownBrowser(r)
+	}
+	id := known()
+	if id == "" {
+		t.Fatal("the browser isn't known after signing in")
+	}
+	if err := s.srv.rotateSecret(); err != nil {
+		t.Fatal(err)
+	}
+	if got := known(); got != id {
+		t.Errorf("known as %q after the sessions' key changed, want %q", got, id)
+	}
+	s.signInAdmin()
+	s.cl.Jar.SetCookies(home, []*http.Cookie{{Name: knownCookie, Path: "/", MaxAge: -1}})
+	if known() != "" {
+		t.Fatal("the cookie is still there")
+	}
+	s.get("/")
+	if known() == "" {
+		t.Error("a browser that is signed in with the password isn't remembered")
+	}
+}
+
+// TestHostNamesInOtherAlphabets: a name is the same host in either spelling.
+func TestHostNamesInOtherAlphabets(t *testing.T) {
+	s := newTestSite(t)
+	s.signInAdmin()
+	open := func(host string) int { return s.request("GET", "/admin-login", host, nil, nil).Code }
+	if err := s.srv.AllowHosts("Bücher.example"); err != nil {
+		t.Fatal(err)
+	}
+	if c := open("xn--bcher-kva.example:8080"); c != http.StatusOK {
+		t.Errorf("a name given with -hosts = %d", c)
+	}
+	_ = s.srv.AllowHosts("")
+	s.cfg.GitHub.PublicURL = "https://bücher.example"
+	if err := settings.Save(s.st, s.cfg); err != nil {
+		t.Fatal(err)
+	}
+	if c := open("xn--bcher-kva.example"); c != http.StatusOK {
+		t.Errorf("at the Public URL = %d", c)
+	}
+	if c := open("xn--bcher-kva.example.evil.example"); c != http.StatusForbidden {
+		t.Errorf("at another name = %d", c)
+	}
+}

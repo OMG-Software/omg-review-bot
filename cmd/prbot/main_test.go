@@ -204,3 +204,31 @@ func TestLongAnswerOutlivesReadTimeout(t *testing.T) {
 		t.Errorf("a long answer: %v, %v", resp, err)
 	}
 }
+
+// TestSilentConnectionsMakeRoom: connections that never send a request, or
+// only part of one, don't keep visitors out; a request under way isn't cut off.
+func TestSilentConnectionsMakeRoom(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	hs := &http.Server{Handler: http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/slow" {
+			close(entered)
+			<-release
+		}
+	})}
+	addr := startServer(t, hs, 3)
+	slow := make(chan error, 1)
+	c := dial(t, addr)
+	go func() { slow <- get(c, "/slow") }()
+	<-entered
+	dial(t, addr)
+	fmt.Fprint(dial(t, addr), "GET / HTTP/1.1\r\nHost:")
+	for i := range 2 {
+		if err := get(dial(t, addr), "/"); err != nil {
+			t.Errorf("visitor %d: %v", i+1, err)
+		}
+	}
+	close(release)
+	if err := <-slow; err != nil {
+		t.Errorf("the request under way was cut off: %v", err)
+	}
+}

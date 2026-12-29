@@ -146,6 +146,8 @@ func (b *Bot) recoverInterrupted() {
 		b.log.Warn("read interrupted reviews", "err", err)
 		marked = map[store.PRKey]bool{}
 	}
+	var gaveUp []*store.PR
+	defer func() { b.checkGivenUp(gaveUp) }() // once prMu is free
 	b.prMu.Lock()
 	defer b.prMu.Unlock()
 	prs, err := b.store.ReviewingPRs()
@@ -175,6 +177,7 @@ func (b *Bot) recoverInterrupted() {
 			if failAttempt(pr, pr.ForceRetry, "The bot stopped unexpectedly while reviewing this pull request.") {
 				b.logAs(pr.AccountID, "warn", pr.Repo, pr.Number, "the bot stopped unexpectedly during this review (attempt %d/%d, will retry)", pr.Attempts, maxAttempts)
 			} else {
+				gaveUp = append(gaveUp, pr)
 				b.logAs(pr.AccountID, "error", pr.Repo, pr.Number, "giving up on this review: the bot has stopped unexpectedly during it, or it has failed, %d times", pr.Attempts)
 			}
 		default:
@@ -199,6 +202,15 @@ func (b *Bot) recoverInterrupted() {
 	b.mu.Lock()
 	b.interrupted = marked
 	b.mu.Unlock()
+}
+
+// checkGivenUp has the PRs whose review was given up on looked at: an approval
+// of an earlier commit doesn't stand for the one that couldn't be reviewed (see
+// syncApproval). The caller doesn't hold prMu.
+func (b *Bot) checkGivenUp(prs []*store.PR) {
+	for _, pr := range prs {
+		b.enqueue(job{kind: jobReplies, repo: pr.Repo, number: pr.Number, org: pr.AccountID})
+	}
 }
 
 // reviewPosted reports whether the review of pr that was under way is recorded
@@ -319,6 +331,8 @@ func (b *Bot) busy() bool {
 // where that isn't known, the review counts as failed.
 func (b *Bot) settleLeftReviews() {
 	b.flushReviews()
+	var gaveUp []*store.PR
+	defer func() { b.checkGivenUp(gaveUp) }() // once prMu is free
 	b.prMu.Lock()
 	defer b.prMu.Unlock()
 	prs, err := b.store.ReviewingPRs()
@@ -329,17 +343,24 @@ func (b *Bot) settleLeftReviews() {
 		pr := &prs[i]
 		k := prNumberKey(pr.Repo, pr.Number)
 		b.mu.Lock()
-		running := b.runs[k] != nil
+		running := b.runOf(pr) != nil
 		b.mu.Unlock()
 		if running {
 			continue
 		}
-		if !b.settleEnded(pr) && failAttempt(pr, pr.ForceRetry, "The review ended without its result being recorded.") {
-			b.logAs(pr.AccountID, "warn", pr.Repo, pr.Number, "the review ended without its result being recorded (attempt %d/%d, will retry)", pr.Attempts, maxAttempts)
+		if !b.settleEnded(pr) {
+			if failAttempt(pr, pr.ForceRetry, "The review ended without its result being recorded.") {
+				b.logAs(pr.AccountID, "warn", pr.Repo, pr.Number, "the review ended without its result being recorded (attempt %d/%d, will retry)", pr.Attempts, maxAttempts)
+			} else {
+				b.logAs(pr.AccountID, "error", pr.Repo, pr.Number, "giving up on this review: it has failed, or ended without its result being recorded, %d times", pr.Attempts)
+			}
 		}
 		if err := b.store.SavePR(pr); err != nil {
 			b.storeFailed("review result", err)
 			return
+		}
+		if pr.Status == "error" {
+			gaveUp = append(gaveUp, pr)
 		}
 		b.clearInterrupted(pr)
 		b.mu.Lock()
@@ -473,6 +494,10 @@ func (b *Bot) confirmPosted(ctx context.Context, st settings.Settings, pr *store
 			found = rv
 		}
 	}
+	// Before the record: until that's saved, all of this is done again.
+	if err := b.settleHeld(pr, found != nil); err != nil {
+		return false, fmt.Errorf("settle the findings of the last review: %w", err)
+	}
 	if found == nil {
 		rec.Status, rec.Error = "error", "This review didn't reach GitHub."
 		return false, b.store.UpdateReview(rec)
@@ -507,7 +532,10 @@ func (b *Bot) saveCovered(pr *store.PR, rec *store.Review) error {
 	if cur == nil || cur.AccountID != pr.AccountID || cur.HeadSHA != pr.HeadSHA || !sameBase(rec, cur) {
 		return nil // moved on since pr was read: that's due by itself
 	}
-	cur.ReviewedSHA = rec.HeadSHA
-	cur.ForceRetry = false // a review asked for by hand has been given
-	return b.store.SavePR(cur)
+	b.markReviewed(cur) // a review asked for by hand has been given too
+	if err := b.store.SavePR(cur); err != nil {
+		return err
+	}
+	b.clearInterrupted(cur)
+	return nil
 }

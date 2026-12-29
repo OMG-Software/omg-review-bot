@@ -78,9 +78,11 @@ func (s *Store) HoldPostedFindings(accountID int64, repo string, number int, hea
 	})
 }
 
-// AddVerdict records an approval or change request the bot posted.
+// AddVerdict records an approval or change request the bot posted. Recorded
+// again, one the bot has withdrawn since stays so.
 func (s *Store) AddVerdict(accountID int64, repo string, number int, reviewID int64, event string) error {
-	_, err := s.db.Exec(`INSERT OR REPLACE INTO bot_verdicts(review_id, account_id, repo, number, event) VALUES(?,?,?,?,?)`,
+	_, err := s.db.Exec(`INSERT INTO bot_verdicts(review_id, account_id, repo, number, event) VALUES(?,?,?,?,?)
+ON CONFLICT(review_id) DO UPDATE SET account_id=excluded.account_id, repo=excluded.repo, number=excluded.number, event=excluded.event`,
 		reviewID, accountID, repo, number, event)
 	return err
 }
