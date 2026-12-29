@@ -160,20 +160,25 @@ func (b *Bot) syncRepos(ctx context.Context, st settings.Settings, app *github.A
 			}
 		}
 	}
-	renamed := map[string]string{}
+	renamed := map[int64]string{} // the repositories with a new name, and the one they're stored by
 	for _, r := range stored {
 		if t, ok := current[r.ID]; ok && t.FullName != r.FullName && (r.AccountID == t.AccountID || r.AccountID == 0) {
-			renamed[r.FullName] = t.FullName
+			renamed[r.ID] = r.FullName
 		}
 	}
 	record := func() error {
 		// In one step to whoever looks at PRs: a review under way in a renamed
 		// repository mustn't look as if it had ended (see settleLeftReviews).
+		// So the reviews follow each name as it's stored: should a later write
+		// fail, the names stay as far as they got until the next sync.
 		b.prMu.Lock()
 		defer b.prMu.Unlock()
 		// Every rename first, then the names: see ParkRenamedRepos.
 		if err := b.store.ParkRenamedRepos(current); err != nil {
 			return err
+		}
+		for id, name := range renamed {
+			b.renameRuns(name, store.ParkedName(id))
 		}
 		for _, f := range all {
 			in := f.in
@@ -190,10 +195,12 @@ func (b *Bot) syncRepos(ctx context.Context, st settings.Settings, app *github.A
 				if err := b.store.UpsertRepo(r.ID, in.ID, accountID, r.FullName, st.GitHub.NewReposEnabled); err != nil {
 					return err
 				}
+				if _, ok := renamed[r.ID]; ok {
+					b.renameRuns(store.ParkedName(r.ID), r.FullName)
+				}
 				keep = append(keep, r.ID)
 			}
 		}
-		b.renameRuns(renamed)
 		return nil
 	}
 	if err := record(); err != nil {

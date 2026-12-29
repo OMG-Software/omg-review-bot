@@ -583,3 +583,93 @@ func TestLostReviewLeavesTheSameFindingsHeld(t *testing.T) {
 		t.Errorf("held = %+v, want the notes, as posted", heard)
 	}
 }
+
+// An approval of an earlier commit goes once a review of the next one that
+// couldn't cover every file is found on GitHub, as it would have at once.
+func TestLostIncompleteReviewWithdrawsTheApproval(t *testing.T) {
+	withFiles := func(t *testing.T) *reviewEnv {
+		e := newReviewEnv(t, cleanReview, func(cfg *settings.Settings) { cfg.Review.MaxFiles = 1 })
+		e.run()
+		e.wantEvents(t, "the first commit", "APPROVE")
+		e.push("ccc333", e.gh.patch, e.gh.content, cleanReview, "2026-01-01T00:10:00Z")
+		e.github(func(gh *fakeGitHub) {
+			gh.extraFiles = []any{map[string]any{"filename": "late.go", "status": "added", "additions": 1, "patch": "@@ -0,0 +1 @@\n+package late"}}
+		})
+		return e
+	}
+	e := withFiles(t)
+	e.loseAnswer()
+	e.run()
+	if len(e.gh.reviews) != 2 || len(e.gh.dismissed) != 0 {
+		t.Fatalf("%d reviews, dismissed %v before the answer is known to be lost", len(e.gh.reviews), e.gh.dismissed)
+	}
+	pr := e.nowDue(t)
+	if _, err := e.b.confirmPosted(e.ctx, e.cfg, pr); err != nil {
+		t.Fatal(err)
+	}
+	if fmt.Sprint(e.gh.dismissed) != "[501]" {
+		t.Errorf("dismissed %v, want the first commit's approval", e.gh.dismissed)
+	}
+
+	// Should that fail, the next check does it: for a review that left files
+	// out, and one that stopped early, whose commit doesn't count as reviewed.
+	for _, partial := range []bool{false, true} {
+		e := withFiles(t)
+		e.run()
+		e.github(func(gh *fakeGitHub) {
+			gh.dismissed = nil
+			gh.reviewLog[0]["state"] = "APPROVED"
+		})
+		if partial {
+			r := lastReview(t, e.st)
+			r.Skipped, r.Unreviewed = nil, []string{"late.go"}
+			if err := e.st.UpdateReview(&r); err != nil {
+				t.Fatal(err)
+			}
+			pr, _ := e.st.GetPR("acme/web", 7)
+			pr.ReviewedSHA = "aaa111"
+			if err := e.st.SavePR(pr); err != nil {
+				t.Fatal(err)
+			}
+		}
+		pr, _ := e.st.GetPR("acme/web", 7)
+		app, err := e.b.getApp(e.ctx, e.cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := e.b.syncApproval(e.ctx, e.cfg, app.Installation(pr.InstallationID), pr, e.b.BotLogin()); err != nil {
+			t.Fatal(err)
+		}
+		if fmt.Sprint(e.gh.dismissed) != "[501]" {
+			t.Errorf("stopped early %v: dismissed %v, want the first commit's approval", partial, e.gh.dismissed)
+		}
+	}
+}
+
+// A thread stays resolved if the reply that says why did arrive, though the bot
+// stopped before it noted so.
+func TestOwedReopenIsDroppedOnceTheReplyArrived(t *testing.T) {
+	e := newReviewEnv(t, reviewOf(divFinding), noApproval)
+	e.run()
+	say := func(id int64, in time.Duration) {
+		e.github(func(gh *fakeGitHub) {
+			gh.comments = append(gh.comments, map[string]any{"id": id, "in_reply_to_id": firstFinding,
+				"user": map[string]any{"login": "alice", "type": "User"}, "body": "It's guarded above.",
+				"path": "main.go", "line": 11, "created_at": time.Now().Add(in).Format(time.RFC3339)})
+		})
+	}
+	say(901, 0)
+	e.model(func(lm *fakeLLM) { lm.thread = `{"reply":"Thanks, agreed.","resolved":true}` })
+	work := e.failWrites(t, "DELETE ON kv", "")
+	e.check(t)
+	work()
+	if _, owed, _ := e.st.Get(reopenOwedKey(firstFinding)); !owed || !e.gh.resolved[firstFinding] || len(e.gh.replies) != 1 {
+		t.Fatalf("owed %v, resolved %v, replies %q; want a reopen left on record", owed, e.gh.resolved, e.gh.replies)
+	}
+	say(5000, time.Minute)
+	e.model(func(lm *fakeLLM) { lm.thread = `{"reply":"You're welcome.","resolved":false}` })
+	e.check(t)
+	if _, owed, _ := e.st.Get(reopenOwedKey(firstFinding)); owed || !e.gh.resolved[firstFinding] || len(e.gh.replies) != 2 {
+		t.Errorf("owed %v, resolved %v, replies %q; want the thread still resolved, and answered", owed, e.gh.resolved, e.gh.replies)
+	}
+}

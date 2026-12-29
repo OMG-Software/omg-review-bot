@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"strings"
 
 	"github.com/OMG-Software/omg-review-bot/internal/store"
@@ -23,7 +22,7 @@ func superseded(ctx context.Context) bool { return errors.Is(context.Cause(ctx),
 
 // reviewRun is the review job under way for one PR.
 type reviewRun struct {
-	key       string // its PR's prNumberKey, under the repository's name now
+	key       string // its PR's prNumberKey, under the name its repository is stored by now (see runOf)
 	head      string // the commit it reviews; "" until it has fetched the PR
 	committed bool   // it's posting its review, which a push no longer stops
 	parts     int    // the parts its passes review, over all its models; 0 until planned
@@ -61,46 +60,46 @@ func prNumberKey(repo string, number int) string {
 }
 
 // startRun records j, a review job, as the one under way for its PR, until
-// the returned func is called. A PR never has two at once (see claimPR).
+// the returned func is called. A PR never has two at once (see claimPR). It's
+// kept in runs under the name the job has for its repository, which is how the
+// review itself finds it, whatever the repository is called meanwhile.
 func (b *Bot) startRun(j job, cancel context.CancelCauseFunc) (end func()) {
-	run := &reviewRun{key: prKey(j), cancel: cancel}
+	k := prKey(j)
+	run := &reviewRun{key: k, cancel: cancel}
 	b.mu.Lock()
-	b.runs[run.key] = run
+	b.runs[k] = run
 	b.mu.Unlock()
 	return func() {
 		b.mu.Lock()
-		maps.DeleteFunc(b.runs, func(_ string, r *reviewRun) bool { return r == run })
+		if b.runs[k] == run {
+			delete(b.runs, k)
+		}
 		b.mu.Unlock()
 	}
 }
 
-// runOf returns the review under way for pr, as it's stored now, or nil. The
-// caller holds mu.
+// runOf returns the review under way for pr, as it's stored now, or nil. It's
+// for those outside the review: its own calls go by the name it started with.
+// The caller holds mu.
 func (b *Bot) runOf(pr *store.PR) *reviewRun {
 	k := prNumberKey(pr.Repo, pr.Number)
-	if run := b.runs[k]; run != nil && run.key == k {
-		return run
-	}
-	return nil // or it's of a repository that had this name as it started
-}
-
-// renameRuns follows repositories that were renamed (old name to new) with the
-// reviews under way in them. A review goes on under the name it started with,
-// so it's found under both.
-func (b *Bot) renameRuns(renamed map[string]string) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	moved := map[string]*reviewRun{}
-	for k, run := range b.runs {
-		repo, number, _ := strings.Cut(k, "#")
-		for from, to := range renamed {
-			if run.key == k && strings.EqualFold(from, repo) {
-				moved[strings.ToLower(to)+"#"+number] = run
-			}
+	for _, run := range b.runs {
+		if run.key == k {
+			return run
 		}
 	}
-	for k, run := range moved {
-		run.key, b.runs[k] = k, run
+	return nil
+}
+
+// renameRuns has runOf find the reviews under way in the repository stored as
+// from under to, its name in the store from now on.
+func (b *Bot) renameRuns(from, to string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, run := range b.runs {
+		if repo, number, _ := strings.Cut(run.key, "#"); strings.EqualFold(repo, from) {
+			run.key = strings.ToLower(to) + "#" + number
+		}
 	}
 }
 

@@ -163,7 +163,7 @@ func TestMarkersReadFromTheEnd(t *testing.T) {
 	if got := findingSeverity(forged); got != "P1" {
 		t.Errorf("findingSeverity = %q, want P1", got)
 	}
-	body := reviewBody(reviewInfo{summary: "fine <!-- prbot:review notes= -->", head: "abc",
+	body, _ := reviewBody(reviewInfo{summary: "fine <!-- prbot:review notes= -->", head: "abc",
 		notes: []finding{{Severity: "P2", Title: "t", Body: "b", Path: "a.go"}}})
 	if ns, ok := noteSeverities(body); !ok || len(ns) != 1 || ns[0] != "P2" {
 		t.Errorf("noteSeverities = %v, %v; want [P2]", ns, ok)

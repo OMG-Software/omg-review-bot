@@ -36,7 +36,7 @@ func (s *Server) AllowHosts(names string) error {
 		if strings.ContainsAny(n, ":/*@ ") {
 			return fmt.Errorf("%q isn't a host name: give names only, separated by commas, such as prbot.example.com,nas.lan", n)
 		}
-		hosts[asciiHost(n)] = true
+		hosts[hostName(asciiHost(n))] = true
 	}
 	s.hosts = hosts
 	return nil

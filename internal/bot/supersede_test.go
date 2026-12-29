@@ -237,3 +237,39 @@ func TestTrackHeadSeesAPushTheFetchMissed(t *testing.T) {
 		t.Errorf("commitReview of a stopped review: %v, want errSuperseded", err)
 	}
 }
+
+// Where one repository takes over another's name, each review still reports on
+// itself, and a push finds the one of its own repository.
+func TestRunsFollowAChainOfRenames(t *testing.T) {
+	e := newReviewEnv(t, cleanReview, noApproval)
+	b := e.b
+	start := func(repo string) (context.Context, *reviewRun) {
+		ctx, cancel := context.WithCancelCause(context.Background())
+		end := b.startRun(job{kind: jobReview, repo: repo, number: 1}, cancel)
+		t.Cleanup(func() { end(); cancel(nil) })
+		run := b.runs[repo+"#1"]
+		run.head = "old"
+		return ctx, run
+	}
+	ctxA, a := start("org/a")
+	ctxB, bb := start("org/b")
+	// As a sync does it: both parked, then each given its new name.
+	b.renameRuns("org/a", store.ParkedName(1))
+	b.renameRuns("org/b", store.ParkedName(2))
+	b.renameRuns(store.ParkedName(1), "Org/B")
+	b.renameRuns(store.ParkedName(2), "org/c")
+
+	b.planParts(&store.PR{Repo: "org/b", Number: 1}, 4)
+	if err := b.commitReview(ctxB, &store.PR{Repo: "org/b", Number: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if a.committed || a.parts != 0 || !bb.committed || bb.parts != 4 {
+		t.Errorf("the review of org/b reported on another: %+v, %+v", a, bb)
+	}
+	if !b.supersede(&store.PR{Repo: "org/b", Number: 1, HeadSHA: "new"}) || !superseded(ctxA) || superseded(ctxB) {
+		t.Errorf("a push to what's now org/b: stopped a %v, b %v; want only a", superseded(ctxA), superseded(ctxB))
+	}
+	if b.supersede(&store.PR{Repo: "org/a", Number: 1, HeadSHA: "new"}) {
+		t.Error("a push to a repository that has taken the name org/a stopped a review")
+	}
+}

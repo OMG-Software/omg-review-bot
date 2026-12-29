@@ -563,8 +563,14 @@ func (b *Bot) syncApproval(ctx context.Context, st settings.Settings, cl *github
 		b.dismissStanding(ctx, st, cl, pr, login, standing{withdrawApproval: apOn, why: why}, nil)
 		return nil
 	}
+	missed := missedFiles(rv)
 	if pr.ReviewedSHA != pr.HeadSHA || rv.HeadSHA != pr.HeadSHA {
-		return nil // no review was posted for this commit (e.g. nothing reviewable)
+		// No review was posted for this commit (e.g. nothing reviewable), or
+		// only part of one.
+		if rv.HeadSHA == pr.HeadSHA && missed != "" {
+			b.dismissStanding(ctx, st, cl, pr, login, standing{withdrawApproval: apOn, why: missed}, nil)
+		}
+		return nil
 	}
 	t, err := b.loadThreads(ctx, cl, pr, login)
 	if err != nil {
@@ -603,10 +609,15 @@ func (b *Bot) syncApproval(ctx context.Context, st settings.Settings, cl *github
 		return t.open(level) + max(countFindings(level, held), countLevels(level, notes))
 	}
 	blocking, requesting := open(st.Review.ApprovalLevel), open(st.Review.RequestChangesLevel)
+	if apOn && blocking == 0 && missed != "" {
+		// Nor does an approval stand that was given before this review.
+		b.dismissStanding(ctx, st, cl, pr, login, standing{withdrawApproval: true, why: missed, liftRequest: requesting == 0}, reviews)
+		return nil
+	}
 	if apOn && blocking == 0 && !approvedHead {
 		// A review from before the bot recorded what it left out (its BaseRef
 		// is empty) can't say that it saw everything. The next one does.
-		if len(rv.Unreviewed) > 0 || holding(rv.Skipped) > 0 || rv.BaseRef == "" {
+		if rv.BaseRef == "" {
 			b.liftIfClear(ctx, st, cl, pr, login, requesting, reviews)
 			return nil
 		}
@@ -649,6 +660,15 @@ func (b *Bot) liftIfClear(ctx context.Context, st settings.Settings, cl *github.
 // unlistedFiles stands, among the files a review skipped, for those that
 // GitHub's list of the pull request's files left out (see github.FilesCut).
 var unlistedFiles = store.SkippedFile{Holds: true}
+
+// missedFiles is why rv, a posted review, can't leave its commit approved, or ""
+// if it saw every file that matters.
+func missedFiles(rv *store.Review) string {
+	if len(rv.Unreviewed) == 0 && holding(rv.Skipped) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("Not approved any more: the review of %s couldn't cover every file.", short(rv.HeadSHA))
+}
 
 // holding counts the skipped files that hold back approval.
 func holding(skipped []store.SkippedFile) int {

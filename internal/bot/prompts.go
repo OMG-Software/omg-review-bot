@@ -467,6 +467,22 @@ func codePath(p string) string {
 	return inlineCode(sanitizeModelLine(strings.ReplaceAll(p, "`", "")))
 }
 
+// maxPlace is how much of a path codePlace shows.
+const maxPlace = 1000
+
+// codePlace is codePath for where a finding is: its line (0 for none) is always
+// shown, and its path in full. Of one longer than maxPlace the middle is left
+// out, as its two ends tell most about it.
+func codePlace(p string, line int) string {
+	if len(p) > maxPlace {
+		p = strings.ToValidUTF8(p[:maxPlace/2], "") + "…" + strings.ToValidUTF8(p[len(p)-maxPlace/2:], "")
+	}
+	if line > 0 {
+		p = fmt.Sprintf("%s:%d", p, line)
+	}
+	return inlineCode(sanitizeLine(strings.ReplaceAll(p, "`", ""), len(p)))
+}
+
 // ---------- the bot's own finding comments ----------
 
 var (
@@ -612,10 +628,26 @@ const maxReviewBody = 60_000
 // findingItem names a finding in a list of the review's body.
 func findingItem(f finding) string {
 	s := settings.SeverityInfo(f.Severity)
-	return fmt.Sprintf("- %s %s %s: %s\n", codePath(fmt.Sprintf("%s:%d", f.Path, f.Line)), s.Icon, s.Label, f.Title)
+	return fmt.Sprintf("- %s %s %s: %s\n", codePlace(f.Path, f.Line), s.Icon, s.Label, f.Title)
 }
 
-func reviewBody(ri reviewInfo) string {
+// findingList lists findings in the review's body: the first maxHeldListed, or
+// fewer where their paths are so long that they'd crowd out the rest.
+func findingList(sb *strings.Builder, fs []finding) {
+	for i, f := range fs {
+		if i == maxHeldListed || i > 0 && sb.Len() > maxReviewBody/2 {
+			fmt.Fprintf(sb, "- …and %d more\n", len(fs)-i)
+			break
+		}
+		sb.WriteString(findingItem(f))
+	}
+	sb.WriteString("\n")
+}
+
+// reviewBody is the text of the review. shown tells, for each of its notes,
+// whether there was room for all of it: one that's cut or left out still has to
+// be posted.
+func reviewBody(ri reviewInfo) (body string, shown []bool) {
 	var sb strings.Builder
 	title := "Automated review"
 	if ri.rereview {
@@ -664,25 +696,11 @@ func reviewBody(ri reviewInfo) string {
 		fmt.Fprintf(&sb, "**Held for the next review:** %s. This review posts at most %s, most severe first; the rest are posted with the next review, if they still apply:\n\n",
 			severityCounts(ri.held), findingCount(ri.maxComments))
 		// Named, so what holds back approval can be fixed before then.
-		for i, f := range ri.held {
-			if i == maxHeldListed {
-				fmt.Fprintf(&sb, "- …and %d more\n", len(ri.held)-maxHeldListed)
-				break
-			}
-			sb.WriteString(findingItem(f))
-		}
-		sb.WriteString("\n")
+		findingList(&sb, ri.held)
 	}
 	if len(ri.still) > 0 {
 		fmt.Fprintf(&sb, "**Still open from an earlier review:** %s. These were listed in its text, so they have no thread to resolve; they count until a review finds them fixed. If one is wrong or out of date, someone with write access can ask for a review of the whole pull request, which judges them afresh:\n\n", severityCounts(ri.still))
-		for i, f := range ri.still {
-			if i == maxHeldListed {
-				fmt.Fprintf(&sb, "- …and %d more\n", len(ri.still)-maxHeldListed)
-				break
-			}
-			sb.WriteString(findingItem(f))
-		}
-		sb.WriteString("\n")
+		findingList(&sb, ri.still)
 	}
 	if ri.fixed > 0 {
 		fmt.Fprintf(&sb, "✅ %d earlier finding(s) confirmed fixed and resolved.\n\n", ri.fixed)
@@ -697,26 +715,23 @@ func reviewBody(ri reviewInfo) string {
 	if len(ri.notes) > 0 {
 		fmt.Fprintf(&sb, "<details><summary>Findings not attached to a changed line (%d)</summary>\n\n", len(ri.notes))
 		for _, f := range ri.notes {
-			loc := f.Path
-			if f.Line > 0 {
-				loc = fmt.Sprintf("%s:%d", f.Path, f.Line)
-			}
 			noteSevs = append(noteSevs, f.Severity)
-			head := fmt.Sprintf("**%s** %s\n%s\n\n", settings.SeverityInfo(f.Severity).Label, f.Title, codePath(loc))
+			head := fmt.Sprintf("**%s** %s\n%s\n\n", settings.SeverityInfo(f.Severity).Label, f.Title, codePlace(f.Path, f.Line))
 			// What follows the notes (the files left out, the marker) has its
 			// own room: see maxReviewBody.
 			room := maxReviewBody - skippedRoom - sb.Len() - len(head)
+			shown = append(shown, len(f.Body) <= room)
 			switch {
 			case len(f.Body) <= room:
 				fmt.Fprintf(&sb, "%s%s\n\n---\n\n", head, f.Body)
 			case room >= 0:
-				fmt.Fprintf(&sb, "%s_The text of this finding is left out: the review is too long for GitHub._\n\n---\n\n", head)
+				fmt.Fprintf(&sb, "%s_The text of this finding is left out: the review is too long for GitHub. The next review posts it, if it still applies._\n\n---\n\n", head)
 			default:
 				unshown++
 			}
 		}
 		if unshown > 0 {
-			fmt.Fprintf(&sb, "_…and %d more, left out because the review is too long for GitHub._\n\n", unshown)
+			fmt.Fprintf(&sb, "_…and %d more, left out because the review is too long for GitHub. The next review posts them, if they still apply._\n\n", unshown)
 		}
 		sb.WriteString("</details>\n\n")
 	}
@@ -734,7 +749,7 @@ func reviewBody(ri reviewInfo) string {
 	}
 	fmt.Fprintf(&sb, "<sub>Model %s · skill %s · %d files reviewed. Reply to an inline comment to discuss it.</sub>\n<!-- prbot:review notes=%s%s -->",
 		codePath(ri.model), codePath(ri.skill), ri.plan.reviewed, strings.Join(noteSevs, ","), held)
-	return sb.String()
+	return sb.String(), shown
 }
 
 // skippedList is the review body's list of the files that weren't reviewed.

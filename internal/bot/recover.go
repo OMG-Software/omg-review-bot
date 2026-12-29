@@ -440,10 +440,11 @@ func (b *Bot) saveReview(rec *store.Review) {
 
 // markPosting records what a review is about to post. If the bot stops before
 // GitHub's answer is recorded, the next run looks for the review there (see
-// confirmPosted) rather than paying for it, and posting it, again.
-func (b *Bot) markPosting(rec *store.Review, ri reviewInfo, event string) error {
+// confirmPosted) rather than paying for it, and posting it, again. notes is how
+// many of its notes its text has room for.
+func (b *Bot) markPosting(rec *store.Review, ri reviewInfo, notes int, event string) error {
 	rec.Status, rec.Event, rec.Summary = store.ReviewPosting, event, ri.summary
-	rec.Comments, rec.Notes = len(ri.inline), len(ri.notes)
+	rec.Comments, rec.Notes = len(ri.inline), notes
 	if ri.partial != nil {
 		rec.Unreviewed = ri.partial.unreviewed
 	}
@@ -476,7 +477,8 @@ func (b *Bot) confirmPosted(ctx context.Context, st settings.Settings, pr *store
 	if err != nil {
 		return false, err
 	}
-	posted, err := app.Installation(pr.InstallationID).Reviews(ctx, pr.Repo, pr.Number)
+	cl := app.Installation(pr.InstallationID)
+	posted, err := cl.Reviews(ctx, pr.Repo, pr.Number)
 	if err != nil {
 		return false, fmt.Errorf("check whether the last review was posted: %w", err)
 	}
@@ -516,6 +518,10 @@ func (b *Bot) confirmPosted(ctx context.Context, st settings.Settings, pr *store
 		return false, err
 	}
 	b.recordVerdict(pr, found.ID, rec.Event)
+	if missed := missedFiles(rec); missed != "" {
+		// As it would have done itself, had it heard back.
+		b.dismissStanding(ctx, st, cl, pr, b.BotLogin(), standing{withdrawApproval: st.Review.ApprovalOn(), why: missed}, posted)
+	}
 	b.logf("info", pr.Repo, pr.Number, "the review of %s had reached GitHub, though the bot didn't hear so then", short(rec.HeadSHA))
 	return covered, nil
 }

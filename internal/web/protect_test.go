@@ -846,6 +846,12 @@ func TestHostNamesInOtherAlphabets(t *testing.T) {
 	if c := open("xn--bcher-kva.example:8080"); c != http.StatusOK {
 		t.Errorf("a name given with -hosts = %d", c)
 	}
+	if err := s.srv.AllowHosts("bücher.example。"); err != nil {
+		t.Fatal(err)
+	}
+	if c := open("xn--bcher-kva.example"); c != http.StatusOK {
+		t.Errorf("a name given with a final dot of its own alphabet = %d", c)
+	}
 	_ = s.srv.AllowHosts("")
 	s.cfg.GitHub.PublicURL = "https://bücher.example"
 	if err := settings.Save(s.st, s.cfg); err != nil {

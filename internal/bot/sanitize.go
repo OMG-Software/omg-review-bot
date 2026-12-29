@@ -209,9 +209,12 @@ func isDrawn(info string) bool {
 // sanitizeModelLine is sanitizeModelText for one-line text such as a title,
 // which is posted after other text on the same line. There it can't open a
 // fence, so it gets no fence exemption: "**[P1]** ~~~ ![x](…)" isn't code.
-func sanitizeModelLine(s string) string {
+func sanitizeModelLine(s string) string { return sanitizeLine(s, maxModelTitle) }
+
+// sanitizeLine is sanitizeModelLine with a limit of its own.
+func sanitizeLine(s string, limit int) string {
 	s = strings.Join(strings.Fields(strings.ReplaceAll(s, zwsp, "")), " ")
-	return cleanLine(breakMarkers(textutil.Truncate(s, maxModelTitle)))
+	return cleanLine(breakMarkers(textutil.Truncate(s, limit)))
 }
 
 // afterPrefix joins sanitized model text to the bot's own prefix. Text that

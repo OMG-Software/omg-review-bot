@@ -171,7 +171,8 @@ func TestBlockingCounts(t *testing.T) {
 	if n := countLevels("P2", []string{"P1", "P2", "P3", "?"}); n != 3 {
 		t.Errorf("levels at P2 or above = %d, want 3 (the unreadable one counts)", n)
 	}
-	sevs, ok := noteSeverities(reviewBody(reviewInfo{notes: []finding{{Severity: "P2"}, {Severity: "P5"}}}))
+	body, _ := reviewBody(reviewInfo{notes: []finding{{Severity: "P2"}, {Severity: "P5"}}})
+	sevs, ok := noteSeverities(body)
 	if !ok || strings.Join(sevs, ",") != "P2,P5" {
 		t.Errorf("note severities = %v %v", sevs, ok)
 	}

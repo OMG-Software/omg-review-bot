@@ -2,11 +2,13 @@ package bot
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/OMG-Software/omg-review-bot/internal/diff"
 	"github.com/OMG-Software/omg-review-bot/internal/github"
@@ -581,7 +583,7 @@ func TestReviewBodyIsInertAndFits(t *testing.T) {
 	for i := range 500 {
 		ri.plan.skipped = append(ri.plan.skipped, fmt.Sprintf("%s%d (ignored by pattern)", strings.Repeat("dir/", 40), i))
 	}
-	body := reviewBody(ri)
+	body, _ := reviewBody(ri)
 	if len(body) > 65_000 {
 		t.Errorf("the body has %d characters", len(body))
 	}
@@ -867,5 +869,79 @@ func TestPromptsExplainEscapes(t *testing.T) {
 		if !strings.Contains(p, `as escapes: \r for a carriage return, and \u{202E}`) || strings.Contains(p, "%!") {
 			t.Errorf("the %s prompt doesn't explain them:\n%s", name, p)
 		}
+	}
+}
+
+// Notes that a review's text has no room for stay for the next review, which
+// posts them.
+func TestNotesThatDontFitArePostedNextTime(t *testing.T) {
+	var notes []string
+	const n = 8
+	for i := range n {
+		notes = append(notes, fmt.Sprintf(`{"path":"main.go","line":%d,"severity":"P2","title":"Problem %d","body":"Body %d. %s"}`, 900+i, i, i, strings.Repeat("y", 11_000)))
+	}
+	e := newReviewEnv(t, reviewOf(notes...), approvals)
+	posted := func() (n int) {
+		body := e.gh.reviews[len(e.gh.reviews)-1].Body
+		for i := range notes {
+			if strings.Contains(body, fmt.Sprintf("Body %d. y", i)) {
+				n++
+			}
+		}
+		return n
+	}
+	e.run()
+	first := posted()
+	var held []finding
+	data, _, _ := e.st.HeldFindings(500, "acme/web", 7)
+	if err := json.Unmarshal([]byte(data), &held); err != nil {
+		t.Fatal(err)
+	}
+	waiting := 0
+	for _, f := range held {
+		if !f.Posted {
+			waiting++
+		}
+	}
+	if first == 0 || first == n || len(held) != n || waiting != n-first {
+		t.Fatalf("%d of %d posted, %d held with %d still to be posted", first, n, len(held), waiting)
+	}
+	if r := lastReview(t, e.st); r.Notes != first || r.Sev[1] != first {
+		t.Errorf("recorded %d notes and %v by level, want the %d posted", r.Notes, r.Sev, first)
+	}
+	var present []string
+	for i := range n {
+		present = append(present, fmt.Sprintf(`{"id":%d,"present":true,"line":%d}`, i+1, 900+i))
+	}
+	e.model(func(lm *fakeLLM) { lm.held = `{"results":[` + strings.Join(present, ",") + `]}` })
+	e.push("ccc333", fixedPatch, e.gh.content, reviewOf(), "2026-01-01T00:10:00Z")
+	e.run()
+	if got := posted(); got != n-first {
+		t.Errorf("the next review posted %d, want the %d left out", got, n-first)
+	}
+}
+
+// Findings listed in the review's text are told apart by their whole path and
+// line, however long, and the text still fits.
+func TestLongPathsInTheReviewBody(t *testing.T) {
+	long := strings.Repeat("deep/", 60)
+	body, _ := reviewBody(reviewInfo{held: []finding{{Path: long + "a.go", Line: 12, Severity: "P2", Title: "t"}, {Path: long + "b.go", Line: 34, Severity: "P2", Title: "t"}},
+		notes: []finding{{Path: long + "c.go", Line: 56, Severity: "P2", Title: "t", Body: "b"}}})
+	for _, want := range []string{"`" + long + "a.go:12`", "`" + long + "b.go:34`", "`" + long + "c.go:56`"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("the body lacks %s:\n%s", want, body)
+		}
+	}
+	ri := reviewInfo{summary: strings.Repeat("s", 4000)}
+	for i := range 30 {
+		f := finding{Path: strings.Repeat("é/", 1300) + fmt.Sprint(i) + ".go", Line: 7, Severity: "P2", Title: "t"}
+		ri.held, ri.still = append(ri.held, f), append(ri.still, f)
+	}
+	for i := range 500 {
+		ri.plan.skipped = append(ri.plan.skipped, fmt.Sprintf("%s%d (ignored by pattern)", strings.Repeat("dir/", 60), i))
+	}
+	body, _ = reviewBody(ri)
+	if len(body) > 65_000 || !utf8.ValidString(body) || !strings.Contains(body, "/0.go:7`") || !strings.Contains(body, "- …and ") {
+		t.Errorf("a body of %d characters:\n%.3000s", len(body), body)
 	}
 }

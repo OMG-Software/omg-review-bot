@@ -530,9 +530,9 @@ type RepoTarget struct {
 	AccountID int64
 }
 
-// parkedName is where a renamed repository's records wait during a sync
+// ParkedName is where a renamed repository's records wait during a sync
 // (see ParkRenamedRepos). It can't be a GitHub name: those have a slash.
-func parkedName(id int64) string { return fmt.Sprintf("(repository %d, being renamed)", id) }
+func ParkedName(id int64) string { return fmt.Sprintf("(repository %d, being renamed)", id) }
 
 // ParkRenamedRepos, before a sync records the new names, moves each renamed
 // repository (its row, PRs, reviews and activity) to a name of its own.
@@ -569,7 +569,7 @@ func (s *Store) ParkRenamedRepos(current map[int64]RepoTarget) (err error) {
 			return err
 		}
 		t, ok := current[r.id]
-		if ok && t.FullName != r.name && r.name != parkedName(r.id) && (r.account == t.AccountID || r.account == 0) {
+		if ok && t.FullName != r.name && r.name != ParkedName(r.id) && (r.account == t.AccountID || r.account == 0) {
 			park = append(park, r)
 		}
 	}
@@ -578,7 +578,7 @@ func (s *Store) ParkRenamedRepos(current map[int64]RepoTarget) (err error) {
 		return err
 	}
 	for _, r := range park {
-		to := parkedName(r.id)
+		to := ParkedName(r.id)
 		if _, err = tx.Exec(`UPDATE repos SET full_name=? WHERE id=?`, to, r.id); err != nil {
 			return err
 		}

@@ -131,6 +131,8 @@ func (b *Bot) handleReview(ctx context.Context, j job) {
 	covered, unsure := b.confirmLeft(ctx, j)
 	if covered {
 		b.closeQueued(qn, "This commit has already been reviewed.")
+		// What that review found may mean an earlier approval doesn't stand.
+		b.enqueue(job{kind: jobReplies, repo: j.repo, number: j.number, org: j.org})
 		return
 	}
 	r, otherwise := b.startReview(ctx, j, qn, unsure)
@@ -1356,7 +1358,9 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 	outside := func(f finding) bool {
 		return p.files[f.Path] == nil && f.Path != "" && !prFileStatus(files).inPR(f.Path)
 	}
-	save := func(ri reviewInfo) error {
+	// shown is which of the review's notes its text has in full (see
+	// reviewBody). The others stay held, for the next review to post.
+	save := func(ri reviewInfo, shown []bool) error {
 		keep := append(append([]finding{}, held...), still...)
 		for i := range keep {
 			keep[i].OnPost = ""
@@ -1367,8 +1371,10 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 				keep = append(keep, f)
 			}
 		}
-		for _, f := range ri.notes {
+		for i, f := range ri.notes {
 			switch {
+			case !shown[i]:
+				f.OnPost = ""
 			case !holdsBack(st, f.Severity):
 				if f.Seen == "" {
 					continue
@@ -1388,19 +1394,28 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 		return nil
 	}
 	sent := false // the last review to post was asked of GitHub
+	var shown []bool
+	noted := 0 // how many are shown
 	post := func(ri reviewInfo, event string) (*github.Review, []github.DraftComment, error) {
-		sent = false
+		sent, noted = false, 0
+		ri.verdict = verdictLine(st, event, blocking, requesting, withheld)
+		var body string
+		body, shown = reviewBody(ri)
+		for _, s := range shown {
+			if s {
+				noted++
+			}
+		}
 		// If they can't be saved, the review that promises them isn't posted.
-		if err := save(ri); err != nil {
+		if err := save(ri, shown); err != nil {
 			return nil, nil, err
 		}
-		ri.verdict = verdictLine(st, event, blocking, requesting, withheld)
 		drafts := make([]github.DraftComment, 0, len(ri.inline))
 		for _, f := range ri.inline {
 			drafts = append(drafts, github.DraftComment{Path: f.Path, Line: f.Line, Side: "RIGHT", Body: commentBody(f)})
 		}
-		req := github.ReviewRequest{CommitID: head, Body: reviewBody(ri), Event: event, Comments: drafts}
-		if err := b.markPosting(rec, ri, event); err != nil {
+		req := github.ReviewRequest{CommitID: head, Body: body, Event: event, Comments: drafts}
+		if err := b.markPosting(rec, ri, noted, event); err != nil {
 			return nil, nil, err
 		}
 		sent = true
@@ -1440,9 +1455,16 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 	b.recordPosted(pr, head, drafts)
 	b.recordVerdict(pr, rv.ID, event)
 	// Posted now, so only the findings this review held back stay, and the
-	// serious ones in its body or an earlier one's.
+	// serious ones in its body or an earlier one's. So do those it had no room
+	// for, which nobody has seen.
 	keep := append(append([]finding{}, held...), still...)
-	for _, f := range ri.notes {
+	listed := append([]finding{}, ri.inline...)
+	for i, f := range ri.notes {
+		if !shown[i] {
+			keep = append(keep, f)
+			continue
+		}
+		listed = append(listed, f)
 		if holdsBack(st, f.Severity) {
 			f.Posted, f.Repo = true, f.Repo || outside(f)
 			keep = append(keep, f)
@@ -1468,7 +1490,7 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 		liftRequest: requesting == 0 && event != "APPROVE" && notice.rereview && partial == nil && threadsKnown,
 	}, nil)
 	rec.GHReviewID, rec.URL = rv.ID, rv.HTMLURL
-	rec.Summary, rec.Comments, rec.Notes, rec.Status = summary, len(drafts), len(ri.notes), "posted"
+	rec.Summary, rec.Comments, rec.Notes, rec.Status = summary, len(drafts), noted, "posted"
 	rec.Event = event
 	if partial != nil {
 		// Still "posted": it is a review on the PR, counted as a round, and the
@@ -1477,13 +1499,13 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 		rec.Error = "Partial review: " + partial.reason + ": " + partial.cause.Error()
 		rec.Unreviewed = partial.unreviewed
 	}
-	for _, f := range append(append([]finding{}, ri.inline...), ri.notes...) {
+	for _, f := range listed {
 		if r := settings.SeverityRank(f.Severity); r > 0 {
 			rec.Sev[r-1]++
 		}
 	}
 	b.logf("info", pr.Repo, pr.Number, "posted review of %s (%s): %d inline comments, %d notes, %d held for the next review, %d earlier findings resolved as fixed (%d parts, %d+%d tokens)",
-		short(head), strings.ToLower(event), len(drafts), len(ri.notes), len(held), fixed, len(p.batches), rec.PromptTokens, rec.CompletionTokens)
+		short(head), strings.ToLower(event), len(drafts), noted, len(held)+len(ri.notes)-noted, fixed, len(p.batches), rec.PromptTokens, rec.CompletionTokens)
 	if partial != nil {
 		b.logf("warn", pr.Repo, pr.Number, "the review of %s is partial, %d file(s) not reviewed (%s): %v", short(head), len(partial.unreviewed), partial.reason, partial.cause)
 		return gp, partial

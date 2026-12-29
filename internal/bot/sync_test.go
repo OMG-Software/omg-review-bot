@@ -155,7 +155,8 @@ func newSyncEnv(t *testing.T, repos map[int][]string) *syncEnv {
 		shift: map[int]string{}, listings: map[int]int{}}
 	srv := httptest.NewServer(gh)
 	t.Cleanup(srv.Close)
-	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "test.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -166,7 +167,7 @@ func newSyncEnv(t *testing.T, repos map[int][]string) *syncEnv {
 	if err := settings.Save(st, cfg); err != nil {
 		t.Fatal(err)
 	}
-	e := &syncEnv{t: t, gh: gh, st: st, b: New(st, t.TempDir(), slog.New(slog.NewTextHandler(io.Discard, nil)))}
+	e := &syncEnv{t: t, gh: gh, st: st, b: New(st, dir, slog.New(slog.NewTextHandler(io.Discard, nil)))}
 	e.poll()
 	return e
 }
@@ -339,5 +340,39 @@ func TestSyncRetriesArePerInstallation(t *testing.T) {
 		t.Error("a first failure isn't retried before the regular sync")
 	} else {
 		b.syncRetry.Stop()
+	}
+}
+
+// A sync that stops halfway leaves a renamed repository under an interim name,
+// and the review under way in it is still found there.
+func TestReviewUnderWayAsARenameFails(t *testing.T) {
+	e := newSyncEnv(t, map[int][]string{1: {"org1/web"}})
+	pr := &store.PR{Repo: "org1/web", Number: 3, Open: true, HeadSHA: "sha3", Status: "reviewing", AccountID: 100}
+	if err := e.st.SavePR(pr); err != nil {
+		t.Fatal(err)
+	}
+	defer e.b.startRun(job{kind: jobReview, repo: "org1/web", number: 3, org: 100}, func(error) {})()
+	app, err := e.b.getApp(context.Background(), e.b.Settings())
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.gh.ids = map[string]int{"org1/site": repoID("org1/web")}
+	e.gh.repos[1] = []string{"org1/site"}
+	work := (&reviewEnv{b: e.b}).failWrites(t, "UPDATE ON repos", "WHEN NEW.full_name = 'org1/site'")
+	for _, fails := range []bool{true, true, false} {
+		if !fails {
+			work()
+		}
+		if _, err := e.b.syncRepos(context.Background(), e.b.Settings(), app); (err != nil) != fails {
+			t.Fatalf("sync = %v, want it to fail: %v", err, fails)
+		}
+		e.b.settleLeftReviews()
+		prs, err := e.st.ReviewingPRs()
+		if err != nil || len(prs) != 1 || prs[0].Attempts != 0 {
+			t.Fatalf("under review after a sync that fails (%v): %+v, %v", fails, prs, err)
+		}
+	}
+	if pr, _ := e.st.GetPR("org1/site", 3); pr == nil {
+		t.Error("the PR isn't stored under its repository's new name")
 	}
 }
