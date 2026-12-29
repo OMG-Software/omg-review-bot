@@ -160,6 +160,7 @@ func (s *Server) routes() {
 	// Administrators only.
 	a := func(pattern string, h http.HandlerFunc) { m.HandleFunc(pattern, s.adminOnly(h)) }
 	a("GET /prs", s.prsPage)
+	a("GET /queue", s.queuePage)
 	a("GET /metrics", s.adminMetrics)
 	a("GET /reviews", s.reviewsPage)
 	a("GET /repos", s.reposPage)

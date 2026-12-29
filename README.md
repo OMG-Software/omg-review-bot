@@ -628,7 +628,11 @@ event checks it for replies, so polling only catches anything missed.
    unless you change it), each on a different PR. A PR's own jobs run one after another.
    The dashboard shows the review slots, each with the PR it's working on or `Idle`, and how many
    jobs are waiting for one, split into reviews and reply checks (looking through a PR's comments for
-   replies and mentions to answer). A PR can have one of each waiting. A PR's own
+   replies and mentions to answer). A PR can have one of each waiting. **See the order** there opens
+   the *Review queue* page (administrators only), which lists the waiting jobs in the order they're
+   expected to run: normally the order they were queued in. It also says when a job waits for another
+   one on its PR, or for its org's share of the slots; jobs behind such a one can go first. PRs still
+   in their *wait after push* aren't in the queue yet. A PR's own
    page shows a progress card while the bot has work for it: `Queued` while it waits for a slot, then
    what the bot is doing, how long that step and the whole job have taken, and, in a review, a cell
    for each part of the diff (done, being reviewed, waiting; up to 24 parts, past which the part is

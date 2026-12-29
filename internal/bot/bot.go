@@ -161,6 +161,10 @@ type Bot struct {
 	// queuedFor holds the account each queued job (by key) is for, if known,
 	// so PRWork doesn't show it against another account's PR of that name.
 	queuedFor map[string]int64
+	// queuedAt holds when each queued job (by key) was queued, and its turn
+	// (queueTurn, counted up), for Queue.
+	queuedAt  map[string]queueTurn
+	queueTurn int64
 	// upgrades holds a manual review asked for while an automatic one for
 	// the same PR was queued: that queue entry is run as the manual review.
 	upgrades map[string]job
@@ -266,6 +270,7 @@ func New(st *store.Store, dataDir string, log *slog.Logger) *Bot {
 		}},
 		queued:          map[string]job{},
 		queuedFor:       map[string]int64{},
+		queuedAt:        map[string]queueTurn{},
 		upgrades:        map[string]job{},
 		notices:         map[string]*queuedNotice{},
 		running:         map[string]bool{},
@@ -627,6 +632,8 @@ func (b *Bot) push(j job) pushResult {
 	select {
 	case b.jobs <- j:
 		b.queued[j.key()] = j
+		b.queueTurn++
+		b.queuedAt[j.key()] = queueTurn{n: b.queueTurn, at: time.Now()}
 		if j.org != 0 {
 			b.queuedFor[j.key()] = j.org
 		}
@@ -646,6 +653,7 @@ func (b *Bot) dequeued(j job) job {
 	defer b.mu.Unlock()
 	delete(b.queued, j.key())
 	delete(b.queuedFor, j.key())
+	delete(b.queuedAt, j.key())
 	if j.kind == jobReview {
 		b.running[j.key()] = true // in the same step, so nothing slips in between
 	}
@@ -1049,6 +1057,7 @@ func (b *Bot) releasePR(j job) {
 			// No room: forgotten, so asking for it again queues it.
 			delete(b.queued, w.key())
 			delete(b.queuedFor, w.key())
+			delete(b.queuedAt, w.key())
 			delete(b.upgrades, w.key())
 			b.log.Warn("job queue full, dropping", "job", w.key())
 		}
