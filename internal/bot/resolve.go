@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"sort"
 	"strings"
 
@@ -248,8 +247,6 @@ func (b *Bot) verifyFixes(ctx context.Context, st settings.Settings, lc llm.Clie
 		}
 	}
 
-	added := slices.ContainsFunc(files, func(f github.PRFile) bool { return f.Status == "added" })
-
 	byPath := map[string][]int{}
 	var paths []string
 	for _, i := range open {
@@ -294,10 +291,10 @@ func (b *Bot) verifyFixes(ctx context.Context, st settings.Settings, lc llm.Clie
 			fmt.Fprintf(raw, "findings on %s kept: GitHub's list of this pull request's files is cut short, and the file isn't in it\n\n", path)
 			continue
 		}
-		if !inPR && changed == nil && added {
-			// The commits couldn't be compared, so a file the pull request
-			// added may be this one under another name. It isn't if this one is
-			// still there.
+		if !inPR && changed == nil {
+			// The commits couldn't be compared, so any file listed may be this
+			// one under another name (even a modified one, if it was renamed
+			// back). None is if this one is still there.
 			if _, err := cl.FileContent(ctx, pr.Repo, path, head); err != nil {
 				fmt.Fprintf(raw, "findings on %s kept: the file may have another name now (%v)\n\n", path, err)
 				continue

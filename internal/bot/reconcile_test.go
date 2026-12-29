@@ -214,32 +214,30 @@ func TestResolutionRecordedWithoutTheComment(t *testing.T) {
 }
 
 // After a force push that can't be compared, a finding's file that isn't
-// listed may have another name, unless it's there or nothing was added.
+// listed may have another name, whatever the listed ones' status, unless it's
+// still there.
 func TestFindingKeptWhenItsFileMayBeRenamed(t *testing.T) {
 	for name, c := range map[string]struct {
-		gone, added bool
-		kept        bool
+		status, was string // of the one file listed, and its name at the base
+		gone        bool   // the finding's file
 	}{
-		"renamed":               {gone: true, added: true, kept: true},
-		"there, not changed":    {added: true},
-		"gone, and no new file": {gone: true},
+		"renamed":                       {status: "added", gone: true},
+		"renamed again":                 {status: "renamed", was: "first.go", gone: true},
+		"renamed back to its base name": {status: "modified", gone: true},
+		"there, not changed":            {status: "added"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			e := newReviewEnv(t, reviewOf(seriousFinding), approvals)
 			e.run()
-			status := "modified"
-			if c.added {
-				status = "added"
-			}
 			e.github(func(gh *fakeGitHub) {
 				gh.compareGone, gh.noMain = true, true
 				gh.missingFiles = map[string]bool{"main.go": c.gone}
-				gh.extraFiles = []any{map[string]any{"filename": "other.go", "status": status, "additions": 1, "patch": "@@ -0,0 +1 @@\n+package other"}}
+				gh.extraFiles = []any{map[string]any{"filename": "other.go", "status": c.status, "previous_filename": c.was, "additions": 1, "patch": "@@ -0,0 +1 @@\n+package other"}}
 			})
 			e.push("ccc333", e.gh.patch, e.gh.content, reviewOf(), "2026-01-01T00:10:00Z")
 			e.run()
-			if kept := len(e.gh.resolves) == 0; kept != c.kept {
-				t.Errorf("resolved %v, want the finding kept: %v", e.gh.resolves, c.kept)
+			if kept := len(e.gh.resolves) == 0; kept != c.gone {
+				t.Errorf("resolved %v, want the finding kept: %v", e.gh.resolves, c.gone)
 			}
 		})
 	}
