@@ -69,14 +69,12 @@ small { display: block; font-size: 12px; margin-top: 2px; }
 
 .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin-bottom: 16px; }
 .stat { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 12px 14px; display: flex; flex-direction: column; min-width: 0; }
-.stat.wide { grid-column: span 2; }
 .stat .label { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
 .stat .value { font-size: 24px; font-weight: 600; }
 .stat .value.small { font-size: 15px; font-weight: 500; overflow-wrap: anywhere; }
 .stat .sub { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.stat .slots { margin: 4px 0 0; padding-left: 1.4em; font-size: 15px; font-weight: 500; }
+.stat .slots { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 6px 2em; margin: 4px 0 8px; padding-left: 1.7em; font-size: 15px; font-weight: 500; }
 .stat .slots li { min-width: 0; overflow-wrap: anywhere; }
-.stat .slots li + li { margin-top: 4px; }
 .stat .slots .sub { display: block; font-weight: 400; }
 
 table { width: 100%; border-collapse: collapse; }
@@ -150,7 +148,6 @@ a.small { font-size: 13px; font-weight: 400; margin-left: 8px; }
 
 @media (max-width: 640px) {
   main { padding: 12px 16px 48px; }
-  .stat.wide { grid-column: auto; }
   dl.kv { grid-template-columns: 1fr; }
 }
 
