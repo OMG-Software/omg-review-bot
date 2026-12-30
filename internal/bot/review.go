@@ -21,6 +21,9 @@ import (
 	"github.com/OMG-Software/omg-review-bot/internal/textutil"
 )
 
+// closedBeforeStart is what a queued comment says once its PR has closed.
+const closedBeforeStart = "The pull request was closed before the review started."
+
 var errSkip = errors.New("review skipped")
 var errAlreadyReviewed = errors.New("commit already reviewed")
 
@@ -155,7 +158,7 @@ func (b *Bot) handleReview(ctx context.Context, j job) {
 		// be retried.
 		switch cur, getErr := b.store.GetPR(j.repo, j.number); {
 		case errors.Is(err, errSkip):
-			b.closeQueued(qn, "The pull request was closed before the review started.")
+			b.closeQueued(qn, closedBeforeStart)
 		case errors.Is(err, errAlreadyReviewed):
 			b.closeQueued(qn, "This commit has already been reviewed.")
 		case getErr != nil:
@@ -356,11 +359,17 @@ func (b *Bot) settleReview(ctx context.Context, j job, r *startedReview, fetched
 		return
 	}
 	defer b.clearInterrupted(cur)
+	closed := false
 	cur.Status = "" // leave "reviewing" so recompute can decide
 	cur.ForceRetry = false
 	switch {
 	case errors.Is(err, errSkip):
 		uncountAttempt(cur)
+		if closed = fetchedPull != nil && b.closedSince(j, cur, fetchedPull); closed {
+			// Merged or closed, before a poll or webhook said so. Left open, it
+			// would be due, and queued again, until one did.
+			cur.Open, cur.GHUpdatedAt = false, fetchedPull.UpdatedAt
+		}
 		b.recompute(cur, st)
 	case errors.Is(err, errSuperseded):
 		// Not a failure: the new commit is due (after its debounce), and a
@@ -430,10 +439,28 @@ func (b *Bot) settleReview(ctx context.Context, j job, r *startedReview, fetched
 		cur.Status = "reviewed"
 		b.recompute(cur, st) // the head may have moved while we were reviewing
 	}
-	b.saveOutcome(cur)
+	if b.saveOutcome(cur) && closed {
+		b.prClosed(cur) // else settleLeftReviews does, once it's saved
+	}
 	// The run loop may be asleep until a deadline worked out before this
 	// one (a retry, say) existed.
 	b.kickDue()
+}
+
+// closedSince reports whether fetched, which found the PR closed, is newer than
+// cur, the PR as stored now. GitHub's times are to the second, so one equal to
+// cur's only counts if no poll or webhook saved the PR during the review, j's:
+// a reopen in the same second would carry it too. If that leaves a closed PR
+// open, it's still due, and its next review fetches it again.
+func (b *Bot) closedSince(j job, cur *store.PR, fetched *github.PullRequest) bool {
+	b.mu.Lock()
+	run := b.runs[prKey(j)]
+	saved := run != nil && run.saved
+	b.mu.Unlock()
+	if saved {
+		return newerOnGitHub(fetched.UpdatedAt, cur.GHUpdatedAt)
+	}
+	return !newerOnGitHub(cur.GHUpdatedAt, fetched.UpdatedAt)
 }
 
 // syncHead moves the stored PR cur to the head the review fetched, when the
@@ -453,7 +480,7 @@ func (b *Bot) syncHead(cur, pr *store.PR, fetched *github.PullRequest) {
 func notReviewedReason(st settings.Settings, pr *store.PR, j job) string {
 	switch {
 	case !pr.Open:
-		return "The pull request was closed before the review started."
+		return closedBeforeStart
 	case !allowedRepo(st, pr.Repo):
 		return "The repository is paused, so it isn't reviewed."
 	case j.force && pr.AccountID != j.account:
@@ -825,7 +852,7 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 		return nil, fmt.Errorf("fetch PR: %w", err)
 	}
 	if gp.State != "open" {
-		return nil, errSkip
+		return gp, errSkip // with the fetch, so settleReview records it's closed
 	}
 	head := gp.Head.SHA
 	if head == "" {

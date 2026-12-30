@@ -359,6 +359,9 @@ func (b *Bot) settleLeftReviews() {
 			b.storeFailed("review result", err)
 			return
 		}
+		if !pr.Open {
+			b.prClosed(pr)
+		}
 		if pr.Status == "error" {
 			gaveUp = append(gaveUp, pr)
 		}
@@ -393,6 +396,11 @@ func (b *Bot) settleEnded(pr *store.PR) bool {
 		if !rebased { // against another base, what was reviewed doesn't count (see applyPull)
 			pr.ReviewedSHA, pr.AttemptSHA, pr.Attempts = end.ReviewedSHA, end.AttemptSHA, end.Attempts
 		}
+		if !end.Open && !newerOnGitHub(pr.GHUpdatedAt, end.GHUpdatedAt) {
+			// The review found it closed (see settleReview), and it hasn't been
+			// reopened since (see pullSaved).
+			pr.Open, pr.GHUpdatedAt = false, end.GHUpdatedAt
+		}
 		moved := rebased || end.HeadSHA != pr.HeadSHA
 		pr.Status, pr.LastError, pr.NotBefore, pr.ForceRetry = end.Status, end.LastError, max(end.NotBefore, pr.NotBefore), end.ForceRetry
 		if moved || !pr.Open {
@@ -408,8 +416,8 @@ func (b *Bot) settleEnded(pr *store.PR) bool {
 }
 
 // saveOutcome records pr, whose review has just ended. If it can't be, it's
-// kept for settleLeftReviews. The caller holds prMu.
-func (b *Bot) saveOutcome(pr *store.PR) {
+// kept for settleLeftReviews, and it's false. The caller holds prMu.
+func (b *Bot) saveOutcome(pr *store.PR) (saved bool) {
 	err := b.store.SavePR(pr)
 	b.mu.Lock()
 	if k := prNumberKey(pr.Repo, pr.Number); err != nil {
@@ -421,6 +429,7 @@ func (b *Bot) saveOutcome(pr *store.PR) {
 	if err != nil {
 		b.storeFailed("review result", err)
 	}
+	return err == nil
 }
 
 // saveReview records how a review ended, or keeps it to be tried again.

@@ -87,6 +87,7 @@ type fakeGitHub struct {
 	failUnresolve bool              // opening a thread again fails with a GraphQL error
 	onFailReply   func()            // runs as posting a thread reply fails
 	failDismiss   bool              // dismissing a review fails with a 502
+	merged        bool              // the PR is merged: closed, and not in the list of open ones
 }
 
 // projectDocs are the repository's guideline files in the fake.
@@ -134,6 +135,9 @@ func (f *fakeGitHub) handler(t *testing.T) http.Handler {
 		if f.base != "" {
 			pr["base"] = map[string]any{"ref": f.base, "sha": "bbb222"}
 		}
+		if f.merged {
+			pr["state"], pr["merged"] = "closed", true
+		}
 		bot := map[string]any{"login": botLogin, "type": "Bot"}
 		send := func(v any) { _ = json.NewEncoder(w).Encode(v) }
 		switch p := r.URL.Path; {
@@ -148,6 +152,10 @@ func (f *fakeGitHub) handler(t *testing.T) http.Handler {
 		case p == "/installation/repositories":
 			send(map[string]any{"repositories": []any{map[string]any{"id": 100, "full_name": "acme/web"}}})
 		case p == "/repos/acme/web/pulls":
+			if f.merged {
+				send([]any{})
+				return
+			}
 			send([]any{pr})
 		case p == "/repos/acme/web/pulls/7":
 			send(pr)
@@ -605,12 +613,21 @@ func testKey(t *testing.T) string {
 	return string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(k)}))
 }
 
+// dequeued takes a job off the queue for a test that runs it, or not, itself.
+func (b *Bot) dequeued(j job) job {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.dequeue(j)
+}
+
 // drain runs queued jobs synchronously, like the worker would.
 func drain(ctx context.Context, b *Bot) {
 	for {
 		select {
 		case j := <-b.jobs:
-			b.runJob(ctx, b.dequeued(j))
+			if j, ok := b.begin(j); ok {
+				b.runJob(ctx, j)
+			}
 		default:
 			return
 		}

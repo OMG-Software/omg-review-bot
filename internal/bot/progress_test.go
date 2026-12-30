@@ -215,7 +215,9 @@ func drainInSlot(ctx context.Context, b *Bot) {
 	for {
 		select {
 		case j := <-b.jobs:
-			b.runJob(ctx, b.dequeued(j))
+			if j, ok := b.begin(j); ok {
+				b.runJob(ctx, j)
+			}
 		default:
 			return
 		}

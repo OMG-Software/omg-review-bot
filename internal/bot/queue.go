@@ -4,7 +4,10 @@ import (
 	"cmp"
 	"maps"
 	"slices"
+	"strings"
 	"time"
+
+	"github.com/OMG-Software/omg-review-bot/internal/store"
 )
 
 // queueTurn is when a job was queued, and its place in the order all jobs were.
@@ -112,3 +115,84 @@ func (b *Bot) Queue() []QueuedJob {
 	}
 	return out
 }
+
+// prClosed clears up after pr, just recorded as closed (merged or not): its
+// queued review is dropped, and its clone removed.
+func (b *Bot) prClosed(pr *store.PR) {
+	go b.clones.drop(pr.Repo, pr.Number) // off the caller's lock: a large clone takes a while to delete
+	if b.dropReview(pr.Repo, pr.Number) {
+		b.logAs(pr.AccountID, "info", pr.Repo, pr.Number, "dropped from the review queue: the pull request was merged or closed")
+	}
+}
+
+// dropReview takes a PR's review off the queue, and closes its queued comment.
+// It reports whether there was one. A review that has started isn't stopped,
+// but one asked for meanwhile, to run after it, is forgotten. A reply check
+// stays queued: people are still answered on a closed PR.
+func (b *Bot) dropReview(repo string, number int) (dropped bool) {
+	want := job{kind: jobReview, repo: repo, number: number}
+	// A job goes by the name it was asked for under, whose case may differ.
+	same := func(key string) bool { return strings.EqualFold(key, want.key()) }
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	maps.DeleteFunc(b.after, func(k string, _ job) bool { return same(k) })
+	for k := range b.queued {
+		if !same(k) {
+			continue
+		}
+		dropped = true
+		if qn := b.notices[k]; qn != nil {
+			delete(b.notices, k)
+			b.closeDropped(qn, prKey(want))
+		}
+		delete(b.queued, k)
+		delete(b.queuedFor, k)
+		delete(b.queuedAt, k)
+		delete(b.upgrades, k)
+	}
+	if !dropped {
+		return false
+	}
+	// Its job is with those held, or still in the channel, or taken by a worker
+	// about to start it. The last two can't be reached from here: the worker
+	// finds it gone (see gone).
+	held := func(j job) bool { return same(j.key()) }
+	for k, jobs := range b.active { // the PR stays claimed, even with none waiting
+		b.active[k] = slices.DeleteFunc(jobs, held)
+	}
+	for org, jobs := range b.orgHeld {
+		if b.orgHeld[org] = slices.DeleteFunc(jobs, held); len(b.orgHeld[org]) == 0 {
+			delete(b.orgHeld, org)
+		}
+	}
+	// Replies that waited for the review have none to wait for.
+	delete(b.repliesWaiting, prKey(want))
+	return true
+}
+
+// closeDropped starts closing qn, the queued comment of a dropped review of the
+// PR k (prKey). If the PR is reopened and queued again, that review's comment
+// waits for it (see postQueued). The caller holds mu.
+func (b *Bot) closeDropped(qn *queuedNotice, k string) {
+	closed := make(chan struct{})
+	b.closing[k] = closed
+	go func() {
+		defer func() {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			if b.closing[k] == closed {
+				delete(b.closing, k)
+			}
+			close(closed)
+		}()
+		<-qn.done
+		if qn.id != 0 {
+			b.closeQueued(qn, closedBeforeStart)
+		}
+	}()
+}
+
+// gone reports whether j was dropped from the queue (see dropReview) after it
+// was put there, even if another with its key has been queued since. The caller
+// holds mu.
+func (b *Bot) gone(j job) bool { return j.turn != 0 && b.queuedAt[j.key()].n != j.turn }
