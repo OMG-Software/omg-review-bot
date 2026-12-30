@@ -143,12 +143,7 @@ func (b *Bot) dropReview(repo string, number int) (dropped bool) {
 		dropped = true
 		if qn := b.notices[k]; qn != nil {
 			delete(b.notices, k)
-			go func() {
-				<-qn.done
-				if qn.id != 0 {
-					b.closeQueued(qn, closedBeforeStart)
-				}
-			}()
+			b.closeDropped(qn, prKey(want))
 		}
 		delete(b.queued, k)
 		delete(b.queuedFor, k)
@@ -173,6 +168,28 @@ func (b *Bot) dropReview(repo string, number int) (dropped bool) {
 	// Replies that waited for the review have none to wait for.
 	delete(b.repliesWaiting, prKey(want))
 	return true
+}
+
+// closeDropped starts closing qn, the queued comment of a dropped review of the
+// PR k (prKey). If the PR is reopened and queued again, that review's comment
+// waits for it (see postQueued). The caller holds mu.
+func (b *Bot) closeDropped(qn *queuedNotice, k string) {
+	closed := make(chan struct{})
+	b.closing[k] = closed
+	go func() {
+		defer func() {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			if b.closing[k] == closed {
+				delete(b.closing, k)
+			}
+			close(closed)
+		}()
+		<-qn.done
+		if qn.id != 0 {
+			b.closeQueued(qn, closedBeforeStart)
+		}
+	}()
 }
 
 // gone reports whether j was dropped from the queue (see dropReview) after it

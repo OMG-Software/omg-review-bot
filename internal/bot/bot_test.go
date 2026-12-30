@@ -613,12 +613,21 @@ func testKey(t *testing.T) string {
 	return string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(k)}))
 }
 
+// dequeued takes a job off the queue for a test that runs it, or not, itself.
+func (b *Bot) dequeued(j job) job {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.dequeue(j)
+}
+
 // drain runs queued jobs synchronously, like the worker would.
 func drain(ctx context.Context, b *Bot) {
 	for {
 		select {
 		case j := <-b.jobs:
-			b.runJob(ctx, b.dequeued(j))
+			if j, ok := b.begin(j); ok {
+				b.runJob(ctx, j)
+			}
 		default:
 			return
 		}

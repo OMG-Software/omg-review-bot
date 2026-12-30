@@ -21,6 +21,10 @@ import (
 // queuedNotice is one queued review's comment.
 type queuedNotice struct {
 	done chan struct{} // closed once the post has finished, posted or not
+	// after, if not nil, is closed once the comment of an earlier review of the
+	// PR, dropped from the queue, is up to date: this one is posted after that,
+	// or the two could end up in the wrong order, or as two comments.
+	after chan struct{}
 	// Set before done is closed:
 	id     int64 // the comment; 0 if none could be posted
 	cl     *github.Client
@@ -40,7 +44,7 @@ const noticePostTimeout = 2 * time.Minute
 
 // queueNotice starts posting the queued comment for review job j. The caller holds b.mu.
 func (b *Bot) queueNotice(j job) {
-	qn := &queuedNotice{done: make(chan struct{})}
+	qn := &queuedNotice{done: make(chan struct{}), after: b.closing[prKey(j)]}
 	b.notices[j.key()] = qn
 	go b.postQueued(qn, j)
 }
@@ -50,6 +54,13 @@ func (b *Bot) postQueued(qn *queuedNotice, j job) {
 	defer b.recovered(j.repo, j.number, "posting the queued comment", nil)
 	ctx, cancel := context.WithTimeout(context.Background(), noticePostTimeout)
 	defer cancel()
+	if qn.after != nil {
+		select {
+		case <-qn.after:
+		case <-ctx.Done():
+			return
+		}
+	}
 	pr, err := b.store.GetPR(j.repo, j.number)
 	if err != nil || pr == nil || pr.HeadSHA == "" {
 		return

@@ -80,7 +80,9 @@ func TestMergedPRLeavesQueue(t *testing.T) {
 			if pr, _ := e.st.GetPR("acme/web", 7); pr.Open || pr.Status != "closed" {
 				t.Errorf("PR = %+v, want it closed", pr)
 			}
-			drain(e.ctx, e.b)
+			if _, ok := e.b.begin(<-e.b.jobs); ok {
+				t.Error("the dropped review still ran")
+			}
 			if len(e.gh.reviews) != 0 || len(e.gh.posted) != 1 {
 				t.Errorf("%d reviews, posted = %q; want only the queued notice", len(e.gh.reviews), e.gh.posted)
 			}
@@ -105,6 +107,40 @@ func TestMergeSeenByReviewIsRecorded(t *testing.T) {
 	e.b.enqueueDue(e.cfg)
 	if got := queueNames(e.b); got != "" {
 		t.Errorf("queue = %s, want it empty", got)
+	}
+}
+
+// A PR reopened at once keeps its one comment, which ends up saying the new
+// review is queued: that's only posted once the dropped one's is closed.
+func TestReopenedPRNoticeOrder(t *testing.T) {
+	e := newReviewEnv(t, cleanReview, noApproval)
+	e.b.pollOnce(e.ctx)
+	waitQueued(e.b)
+	j := job{kind: jobReview, repo: "acme/web", number: 7, org: 500}
+	// Its queued comment is still being posted, as far as the bot knows.
+	e.b.mu.Lock()
+	posting := *e.b.notices[j.key()]
+	posting.done = make(chan struct{})
+	e.b.notices[j.key()] = &posting
+	e.b.mu.Unlock()
+
+	if !e.b.dropReview("acme/web", 7) || !e.b.enqueue(j) {
+		t.Fatal("the review wasn't dropped and queued again")
+	}
+	time.Sleep(100 * time.Millisecond)
+	e.gh.mu.Lock()
+	early := len(e.gh.editLog)
+	e.gh.mu.Unlock()
+	if early != 0 {
+		t.Error("the new review's comment went ahead of the dropped one's")
+	}
+	close(posting.done)
+	waitQueued(e.b)
+	e.gh.mu.Lock()
+	defer e.gh.mu.Unlock()
+	if len(e.gh.posted) != 1 || len(e.gh.editLog) != 2 || !strings.Contains(e.gh.editLog[0], closedBeforeStart) ||
+		!strings.Contains(e.gh.editLog[1], "**Queued for review**") {
+		t.Errorf("posted %q, edits %q; want one comment, closed and then queued again", e.gh.posted, e.gh.editLog)
 	}
 }
 

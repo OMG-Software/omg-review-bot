@@ -179,6 +179,9 @@ type Bot struct {
 	// notices holds the "Queued for review" comment of each queued review
 	// job, until the worker takes it (see queued.go).
 	notices map[string]*queuedNotice
+	// closing holds, for each PR (prKey) whose queued review was dropped, a
+	// channel closed once that review's comment says so (see dropReview).
+	closing map[string]chan struct{}
 	// running holds the review jobs the worker has taken, until they finish.
 	// A review asked for meanwhile waits in after (a manual one wins), so it
 	// can't take over the running review's comment.
@@ -309,6 +312,7 @@ func New(st *store.Store, dataDir string, log *slog.Logger) *Bot {
 		queuedAt:        map[string]queueTurn{},
 		upgrades:        map[string]job{},
 		notices:         map[string]*queuedNotice{},
+		closing:         map[string]chan struct{}{},
 		running:         map[string]bool{},
 		after:           map[string]job{},
 		runs:            map[string]*reviewRun{},
@@ -700,15 +704,8 @@ func (b *Bot) push(j job) pushResult {
 	}
 }
 
-// dequeued is a job the worker has taken off the queue, as it is to run.
-func (b *Bot) dequeued(j job) job {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.dequeue(j)
-}
-
-// begin is dequeued for a job that may have been dropped from the queue since
-// the worker took it: then it's false, and the job isn't to run.
+// begin returns j, a job the worker has taken off the queue, as it is to run.
+// It's false if j was dropped from the queue meanwhile, and isn't to.
 func (b *Bot) begin(j job) (job, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -718,7 +715,8 @@ func (b *Bot) begin(j job) (job, bool) {
 	return b.dequeue(j), true
 }
 
-// dequeue is dequeued for a caller that holds mu.
+// dequeue takes j out of the record of queued jobs, and returns it as it is to
+// run. The caller holds mu.
 func (b *Bot) dequeue(j job) job {
 	delete(b.queued, j.key())
 	delete(b.queuedFor, j.key())
