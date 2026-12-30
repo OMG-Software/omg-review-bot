@@ -113,6 +113,9 @@ type job struct {
 	// org is the account whose share of the workers the job counts against
 	// (0 = none: its PR isn't tracked). Set as a worker takes the job.
 	org int64
+	// turn is the job's queueTurn, set as it's queued, which tells it from
+	// another queued later under the same key (see gone).
+	turn int64
 }
 
 func (j job) key() string { return fmt.Sprintf("%s:%s#%d", j.kind, j.repo, j.number) }
@@ -678,6 +681,7 @@ func (b *Bot) push(j job) pushResult {
 		}
 		return alreadyQueued
 	}
+	j.turn = b.queueTurn + 1
 	select {
 	case b.jobs <- j:
 		b.queued[j.key()] = j
@@ -700,6 +704,22 @@ func (b *Bot) push(j job) pushResult {
 func (b *Bot) dequeued(j job) job {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	return b.dequeue(j)
+}
+
+// begin is dequeued for a job that may have been dropped from the queue since
+// the worker took it: then it's false, and the job isn't to run.
+func (b *Bot) begin(j job) (job, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.gone(j) {
+		return job{}, false
+	}
+	return b.dequeue(j), true
+}
+
+// dequeue is dequeued for a caller that holds mu.
+func (b *Bot) dequeue(j job) job {
 	delete(b.queued, j.key())
 	delete(b.queuedFor, j.key())
 	delete(b.queuedAt, j.key())
@@ -847,7 +867,9 @@ func (b *Bot) work(ctx context.Context, slot int, run func(context.Context, job)
 				b.handBack(j, j)
 				break
 			}
-			run(ctx, b.dequeued(j))
+			if next, ok := b.begin(j); ok {
+				run(ctx, next)
+			}
 			b.mu.Lock()
 			b.working[slot] = Activity{}
 			room := b.hasRoom(slot)
@@ -960,6 +982,9 @@ func (b *Bot) holdAndTake(jobs []job) (job, bool) {
 // organization. The caller holds takeMu and mu.
 func (b *Bot) hold(jobs []job) {
 	for _, j := range jobs {
+		if b.gone(j) {
+			continue
+		}
 		if waiting, busy := b.active[prKey(j)]; busy {
 			b.active[prKey(j)] = append(waiting, j)
 		} else {
@@ -1034,10 +1059,14 @@ func (b *Bot) SettingsSaved() {
 // worker (it stays queued until then, as it would in the queue). If j's
 // organization already has limit workers, j waits for one of them to finish
 // instead, so the rest stay free for other organizations; so does a job whose
-// PR has one held already, to run after it.
+// PR has one held already, to run after it. One dropped from the queue is
+// forgotten.
 func (b *Bot) claimPR(j job, limit int) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.gone(j) {
+		return false
+	}
 	k := prKey(j)
 	if waiting, busy := b.active[k]; busy {
 		b.active[k] = append(waiting, j)
@@ -1198,6 +1227,9 @@ func (b *Bot) releasePR(j job) {
 		delete(b.orgHeld, j.org)
 	}
 	for _, w := range back {
+		if b.gone(w) {
+			continue
+		}
 		select {
 		case b.jobs <- w:
 		default:

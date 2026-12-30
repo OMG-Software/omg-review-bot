@@ -21,6 +21,9 @@ import (
 	"github.com/OMG-Software/omg-review-bot/internal/textutil"
 )
 
+// closedBeforeStart is what a queued comment says once its PR has closed.
+const closedBeforeStart = "The pull request was closed before the review started."
+
 var errSkip = errors.New("review skipped")
 var errAlreadyReviewed = errors.New("commit already reviewed")
 
@@ -155,7 +158,7 @@ func (b *Bot) handleReview(ctx context.Context, j job) {
 		// be retried.
 		switch cur, getErr := b.store.GetPR(j.repo, j.number); {
 		case errors.Is(err, errSkip):
-			b.closeQueued(qn, "The pull request was closed before the review started.")
+			b.closeQueued(qn, closedBeforeStart)
 		case errors.Is(err, errAlreadyReviewed):
 			b.closeQueued(qn, "This commit has already been reviewed.")
 		case getErr != nil:
@@ -361,6 +364,12 @@ func (b *Bot) settleReview(ctx context.Context, j job, r *startedReview, fetched
 	switch {
 	case errors.Is(err, errSkip):
 		uncountAttempt(cur)
+		if fetchedPull != nil && !newerOnGitHub(cur.GHUpdatedAt, fetchedPull.UpdatedAt) {
+			// Merged or closed, before a poll or webhook said so. Left open, it
+			// would be due, and queued again, until one did.
+			cur.Open, cur.GHUpdatedAt = false, fetchedPull.UpdatedAt
+			defer b.prClosed(cur) // once it's saved
+		}
 		b.recompute(cur, st)
 	case errors.Is(err, errSuperseded):
 		// Not a failure: the new commit is due (after its debounce), and a
@@ -453,7 +462,7 @@ func (b *Bot) syncHead(cur, pr *store.PR, fetched *github.PullRequest) {
 func notReviewedReason(st settings.Settings, pr *store.PR, j job) string {
 	switch {
 	case !pr.Open:
-		return "The pull request was closed before the review started."
+		return closedBeforeStart
 	case !allowedRepo(st, pr.Repo):
 		return "The repository is paused, so it isn't reviewed."
 	case j.force && pr.AccountID != j.account:
@@ -825,7 +834,7 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 		return nil, fmt.Errorf("fetch PR: %w", err)
 	}
 	if gp.State != "open" {
-		return nil, errSkip
+		return gp, errSkip // with the fetch, so settleReview records it's closed
 	}
 	head := gp.Head.SHA
 	if head == "" {

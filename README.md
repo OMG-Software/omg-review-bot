@@ -648,7 +648,10 @@ event checks it for replies, so polling only catches anything missed.
    the *Review queue* page (administrators only), which lists the waiting jobs in the order they're
    expected to run: normally the order they were queued in. It also says when a job waits for another
    one on its PR, or for its org's share of the slots; jobs behind such a one can go first. PRs still
-   in their *wait after push* aren't in the queue yet. A PR's own
+   in their *wait after push* aren't in the queue yet. When a PR is merged or closed, its queued
+   review is dropped as soon as the bot hears of it (from a webhook, or the next poll), and its
+   "Queued for review" comment says so. A review already running finishes, and a queued reply check
+   still runs. A PR's own
    page shows a progress card while the bot has work for it: `Queued` while it waits for a slot, then
    what the bot is doing, how long that step and the whole job have taken, and, in a review, a cell
    for each part of the diff (done, being reviewed, waiting; up to 24 parts, past which the part is

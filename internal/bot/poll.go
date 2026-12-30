@@ -478,7 +478,7 @@ func (b *Bot) closeMissing(st settings.Settings, repo string, open map[int]bool,
 			refetch = true // still open here: check again next poll
 			continue
 		}
-		go b.clones.drop(pr.Repo, pr.Number) // off the poll's lock: a large clone takes a while to delete
+		b.prClosed(pr)
 	}
 	return refetch
 }
@@ -581,13 +581,13 @@ func (b *Bot) applyPull(st settings.Settings, r store.Repo, p *github.PullReques
 	b.recompute(pr, st)
 	u.pr = pr
 	err = b.store.SavePR(pr)
-	// A closed (or merged) PR's clone goes now; a push starts its clone's
-	// 24 hours again. Only once that's saved: if it isn't, the next poll
-	// sees the change again and acts on it then.
+	// A closed (or merged) PR's clone and queued review go now; a push starts
+	// its clone's 24 hours again. Only once that's saved: if it isn't, the next
+	// poll sees the change again and acts on it then.
 	switch {
 	case err != nil:
 	case !pr.Open:
-		go b.clones.drop(pr.Repo, pr.Number) // off the poll's lock: a large clone takes a while to delete
+		b.prClosed(pr)
 	case u.pushed:
 		b.clones.touch(pr.Repo, pr.Number)
 	}
