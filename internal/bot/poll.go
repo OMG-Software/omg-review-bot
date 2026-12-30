@@ -580,7 +580,9 @@ func (b *Bot) applyPull(st settings.Settings, r store.Repo, p *github.PullReques
 	}
 	b.recompute(pr, st)
 	u.pr = pr
-	err = b.store.SavePR(pr)
+	if err = b.store.SavePR(pr); err == nil {
+		b.pullSaved(pr)
+	}
 	// A closed (or merged) PR's clone and queued review go now; a push starts
 	// its clone's 24 hours again. Only once that's saved: if it isn't, the next
 	// poll sees the change again and acts on it then.
@@ -599,6 +601,24 @@ func (b *Bot) applyPull(st settings.Settings, r store.Repo, p *github.PullReques
 		b.supersede(pr)
 	}
 	return u, err
+}
+
+// pullSaved notes that pr has just been saved as GitHub has it, for a review
+// that found it closed: that may be the older state, though GitHub's times, to
+// the second, are equal (see closedSince). A close found by a review that has
+// ended, but isn't recorded yet, is forgotten unless it's the newer. The caller
+// holds prMu.
+func (b *Bot) pullSaved(pr *store.PR) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if run := b.runOf(pr); run != nil {
+		run.saved = true
+	}
+	k := prNumberKey(pr.Repo, pr.Number)
+	if end, ok := b.unsaved[k]; ok && !end.Open && !newerOnGitHub(end.GHUpdatedAt, pr.GHUpdatedAt) {
+		end.Open = pr.Open
+		b.unsaved[k] = end
+	}
 }
 
 // recompute derives a PR's status from its facts and the settings.

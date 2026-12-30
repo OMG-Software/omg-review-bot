@@ -208,18 +208,21 @@ func TestClosedFetchKeepsReopen(t *testing.T) {
 		start, saved string // the stored PR's time as the review starts, and as saved during it ("" = not)
 		open         bool
 	}{
-		"nothing saved meanwhile":           {before, "", false},
-		"closed in the second it was saved": {closed, "", false},
-		"older state saved meanwhile":       {before, "2026-01-01T00:59:30Z", false},
-		"reopened in the same second":       {before, closed, true},
-		"reopened later":                    {before, after, true},
+		"nothing saved meanwhile":               {before, "", false},
+		"closed in the second it was saved":     {closed, "", false},
+		"older state saved meanwhile":           {before, "2026-01-01T00:59:30Z", false},
+		"reopened in the same second":           {before, closed, true},
+		"saved, closed and reopened in one":     {closed, closed, true},
+		"reopened later":                        {before, after, true},
+		"reopened after a close in that second": {closed, after, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			e := newCrashEnv(t, 1)
 			e.setGHTime(1, c.start)
 			j, r := e.begin(1)
+			defer e.b.startRun(j, func(error) {})()
 			if c.saved != "" {
-				e.setGHTime(1, c.saved)
+				e.webhookOpen(1, c.saved)
 			}
 			e.b.settleReview(context.Background(), j, r, &github.PullRequest{State: "closed", UpdatedAt: closed}, errSkip)
 			want := "closed"
@@ -236,9 +239,17 @@ func TestClosedFetchKeepsReopen(t *testing.T) {
 // A close the store refused to record is recorded once it takes it, unless the
 // PR has been reopened since. Until then, nothing is cleared up for it.
 func TestClosedFetchSurvivesFailedSave(t *testing.T) {
-	const closed = "2026-01-01T01:00:00Z"
-	for name, reopened := range map[string]string{
-		"still closed": "", "reopened": "2026-01-01T02:00:00Z", "reopened in the same second": closed,
+	const before, closed, after = "2026-01-01T00:59:00Z", "2026-01-01T01:00:00Z", "2026-01-01T02:00:00Z"
+	for name, c := range map[string]struct {
+		start, saved string // the stored PR's time as the review starts, and as saved after it ("" = not)
+		open         bool
+	}{
+		"still closed":                      {before, "", false},
+		"closed in the second it was saved": {closed, "", false},
+		"older state saved since":           {before, "2026-01-01T00:59:30Z", false},
+		"reopened":                          {before, after, true},
+		"reopened in the same second":       {before, closed, true},
+		"saved, closed and reopened in one": {closed, closed, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			env := newReviewEnv(t, cleanReview, noApproval)
@@ -246,8 +257,9 @@ func TestClosedFetchSurvivesFailedSave(t *testing.T) {
 				t.Fatal(err)
 			}
 			e := &crashEnv{t: t, st: env.st, b: env.b}
-			e.setGHTime(1, "2026-01-01T00:59:00Z")
+			e.setGHTime(1, c.start)
 			j, r := e.begin(1)
+			end := e.b.startRun(j, func(error) {})
 			manual := job{kind: jobReview, repo: "acme/web", number: 1, org: 500, force: true, account: 500}
 			e.b.mu.Lock()
 			e.b.after[j.key()] = manual // asked for meanwhile
@@ -255,35 +267,49 @@ func TestClosedFetchSurvivesFailedSave(t *testing.T) {
 
 			work := env.failWrites(t, "INSERT ON pulls", "")
 			e.b.settleReview(context.Background(), j, r, &github.PullRequest{State: "closed", UpdatedAt: closed}, errSkip)
+			end()
 			if _, kept := e.b.after[j.key()]; !kept {
 				t.Error("cleared up after a close that wasn't saved")
 			}
 			work()
-			if reopened != "" {
-				e.setGHTime(1, reopened)
+			if c.saved != "" {
+				e.webhookOpen(1, c.saved)
 			}
 
 			e.b.settleLeftReviews()
 			want := "closed"
-			if reopened != "" {
+			if c.open {
 				want = "pending"
 			}
-			if pr := e.pr(1); pr.Open != (reopened != "") || pr.Status != want {
+			if pr := e.pr(1); pr.Open != c.open || pr.Status != want {
 				t.Errorf("PR = %+v, want %s", pr, want)
 			}
-			if _, kept := e.b.after[j.key()]; kept != (reopened != "") {
+			if _, kept := e.b.after[j.key()]; kept != c.open {
 				t.Errorf("review asked for meanwhile kept = %v", kept)
 			}
 		})
 	}
 }
 
-// setGHTime saves the PR as a webhook would, with GitHub's time for it.
+// setGHTime sets GitHub's time for the stored PR.
 func (e *crashEnv) setGHTime(n int, at string) {
 	e.t.Helper()
 	pr := e.pr(n)
 	pr.GHUpdatedAt = at
 	if err := e.st.SavePR(pr); err != nil {
 		e.t.Fatal(err)
+	}
+}
+
+// webhookOpen applies a webhook saying the PR is open, with GitHub's time for it.
+func (e *crashEnv) webhookOpen(n int, at string) {
+	e.t.Helper()
+	pr := e.pr(n)
+	e.b.prMu.Lock()
+	defer e.b.prMu.Unlock()
+	u, err := e.b.applyPull(e.b.Settings(), store.Repo{FullName: pr.Repo, AccountID: pr.AccountID},
+		&github.PullRequest{Number: n, State: "open", UpdatedAt: at, Head: github.Ref{SHA: pr.HeadSHA}}, false, 0)
+	if err != nil || u.stale {
+		e.t.Fatalf("webhook not applied: %+v, %v", u, err)
 	}
 }

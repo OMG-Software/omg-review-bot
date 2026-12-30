@@ -396,8 +396,10 @@ func (b *Bot) settleEnded(pr *store.PR) bool {
 		if !rebased { // against another base, what was reviewed doesn't count (see applyPull)
 			pr.ReviewedSHA, pr.AttemptSHA, pr.Attempts = end.ReviewedSHA, end.AttemptSHA, end.Attempts
 		}
-		if !end.Open && newerOnGitHub(end.GHUpdatedAt, pr.GHUpdatedAt) {
-			pr.Open, pr.GHUpdatedAt = false, end.GHUpdatedAt // the review found it closed (see settleReview)
+		if !end.Open && !newerOnGitHub(pr.GHUpdatedAt, end.GHUpdatedAt) {
+			// The review found it closed (see settleReview), and it hasn't been
+			// reopened since (see pullSaved).
+			pr.Open, pr.GHUpdatedAt = false, end.GHUpdatedAt
 		}
 		moved := rebased || end.HeadSHA != pr.HeadSHA
 		pr.Status, pr.LastError, pr.NotBefore, pr.ForceRetry = end.Status, end.LastError, max(end.NotBefore, pr.NotBefore), end.ForceRetry

@@ -27,6 +27,7 @@ type reviewRun struct {
 	committed bool   // it's posting its review, which a push no longer stops
 	parts     int    // the parts its passes review, over all its models; 0 until planned
 	done      int    // the parts its passes have finished
+	saved     bool   // a poll or webhook has saved the PR since it started (see pullSaved)
 	cancel    context.CancelCauseFunc
 }
 

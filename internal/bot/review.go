@@ -365,7 +365,7 @@ func (b *Bot) settleReview(ctx context.Context, j job, r *startedReview, fetched
 	switch {
 	case errors.Is(err, errSkip):
 		uncountAttempt(cur)
-		if closed = fetchedPull != nil && closedSince(cur, pr, fetchedPull); closed {
+		if closed = fetchedPull != nil && b.closedSince(j, cur, fetchedPull); closed {
 			// Merged or closed, before a poll or webhook said so. Left open, it
 			// would be due, and queued again, until one did.
 			cur.Open, cur.GHUpdatedAt = false, fetchedPull.UpdatedAt
@@ -448,15 +448,19 @@ func (b *Bot) settleReview(ctx context.Context, j job, r *startedReview, fetched
 }
 
 // closedSince reports whether fetched, which found the PR closed, is newer than
-// cur, the PR as stored now (pr is the PR as the review started). GitHub's
-// times are to the second, so one equal to cur's only counts if nothing was
-// saved meanwhile: a reopen in the same second would carry it too. If that
-// leaves a closed PR open, it's still due, and its next review fetches it again.
-func closedSince(cur, pr *store.PR, fetched *github.PullRequest) bool {
-	if cur.GHUpdatedAt == pr.GHUpdatedAt && cur.UpdatedAt == pr.UpdatedAt {
-		return !newerOnGitHub(cur.GHUpdatedAt, fetched.UpdatedAt)
+// cur, the PR as stored now. GitHub's times are to the second, so one equal to
+// cur's only counts if no poll or webhook saved the PR during the review, j's:
+// a reopen in the same second would carry it too. If that leaves a closed PR
+// open, it's still due, and its next review fetches it again.
+func (b *Bot) closedSince(j job, cur *store.PR, fetched *github.PullRequest) bool {
+	b.mu.Lock()
+	run := b.runs[prKey(j)]
+	saved := run != nil && run.saved
+	b.mu.Unlock()
+	if saved {
+		return newerOnGitHub(fetched.UpdatedAt, cur.GHUpdatedAt)
 	}
-	return newerOnGitHub(fetched.UpdatedAt, cur.GHUpdatedAt)
+	return !newerOnGitHub(cur.GHUpdatedAt, fetched.UpdatedAt)
 }
 
 // syncHead moves the stored PR cur to the head the review fetched, when the
