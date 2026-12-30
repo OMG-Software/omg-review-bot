@@ -241,13 +241,49 @@ func (b *Bot) bindPosted(pr *store.PR, comments []github.ReviewComment, login st
 			fresh = append(fresh, store.PostedFinding{CommentID: c.ID, Path: c.Path, Line: c.AnyLine(), HeadSHA: unknownCommit, Body: c.Body})
 		}
 	}
-	if len(fresh) == 0 {
-		return posted, nil
+	if len(fresh) > 0 {
+		if err := b.store.AddPostedFindings(pr.AccountID, pr.Repo, pr.Number, fresh); err != nil {
+			return nil, fmt.Errorf("record the findings posted so far: %w", err)
+		}
+		if posted, err = b.store.PostedFindings(pr.AccountID, pr.Repo, pr.Number); err != nil {
+			return nil, fmt.Errorf("read the findings posted so far: %w", err)
+		}
 	}
-	if err := b.store.AddPostedFindings(pr.AccountID, pr.Repo, pr.Number, fresh); err != nil {
-		return nil, fmt.Errorf("record the findings posted so far: %w", err)
+	return posted, b.settleArrived(pr, posted, comments, login)
+}
+
+// settleArrived records the findings among posted that a discussion settled, if
+// the bot stopped after its reply saying so was posted and before it had
+// recorded that. A thread like that is still owed a reopen (see reopenOwed),
+// though the reply it's owed for is among comments.
+func (b *Bot) settleArrived(pr *store.PR, posted []store.PostedFinding, comments []github.ReviewComment, login string) error {
+	answered := map[int64]bool{} // the threads the bot has replied in
+	for _, c := range comments {
+		if c.InReplyToID != 0 && c.User.Login == login {
+			answered[c.InReplyToID] = true
+		}
 	}
-	return b.store.PostedFindings(pr.AccountID, pr.Repo, pr.Number)
+	for i := range posted {
+		f := &posted[i]
+		if !answered[f.CommentID] {
+			continue
+		}
+		owed, ok, err := b.store.Get(reopenOwedKey(f.CommentID))
+		if err != nil {
+			return fmt.Errorf("read what a thread is owed: %w", err)
+		}
+		if !ok || !replyArrived(owed, f.CommentID, comments, login) {
+			continue
+		}
+		f.Resolved, f.Settled = true, true
+		if err := b.store.UpdatePostedFinding(*f); err != nil { // before what says it's to be done
+			return fmt.Errorf("record a settled finding: %w", err)
+		}
+		if err := b.store.Delete(reopenOwedKey(f.CommentID)); err != nil {
+			b.logf("warn", pr.Repo, pr.Number, "could not clear the reopen owed to the thread on %s:%d: %v", f.Path, f.Line, err)
+		}
+	}
+	return nil
 }
 
 // recordPosted records the inline comments of a review just posted.
@@ -265,7 +301,9 @@ func (b *Bot) recordPosted(pr *store.PR, head string, drafts []github.DraftComme
 	}
 }
 
-// recordVerdict records an approval or change request just posted.
+// recordVerdict records an approval or change request just posted. It replaces
+// the bot's earlier ones on GitHub, so what they're owed goes: all of it for an
+// approval, and the lifting for a change request.
 func (b *Bot) recordVerdict(pr *store.PR, reviewID int64, event string) {
 	if event == "COMMENT" {
 		return
@@ -273,6 +311,12 @@ func (b *Bot) recordVerdict(pr *store.PR, reviewID int64, event string) {
 	if err := b.store.AddVerdict(pr.AccountID, pr.Repo, pr.Number, reviewID, event); err != nil {
 		b.logf("warn", pr.Repo, pr.Number, "could not record review %d: %v", reviewID, err)
 	}
+	b.oweDismissal(pr, func(o *store.OwedDismissal) {
+		o.Lift = false
+		if event == "APPROVE" {
+			o.Withdraw = ""
+		}
+	})
 }
 
 // holdLost moves the findings whose comments are gone to the held ones, so the

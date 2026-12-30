@@ -144,6 +144,9 @@ func (b *Bot) logResolveDenied(pr *store.PR, root *github.ReviewComment, err err
 // With noResolve the thread is only answered: a refusal to resolve threads has
 // already come, so asking again would only get it again.
 func (b *Bot) replyAndResolve(ctx context.Context, cl *github.Client, pr *store.PR, t *botThread, text string, noResolve bool) error {
+	// The thread is open, so it's owed no reopen; and the reply below isn't the
+	// one that would have settled it (see settleArrived).
+	b.clearReopenOwed(pr, t.root)
 	if len(t.replies) == 0 && !t.confirmed {
 		if _, err := cl.ReplyToReviewComment(ctx, pr.Repo, pr.Number, t.root.ID, text); err != nil {
 			return fmt.Errorf("reply: %w", err)
@@ -167,10 +170,13 @@ func (b *Bot) replyAndResolve(ctx context.Context, cl *github.Client, pr *store.
 // recordResolved records that the bot resolved the thread that starts at
 // commentID (settled: after a discussion). The next read of the threads would
 // too, unless the comment is deleted before it.
-func (b *Bot) recordResolved(pr *store.PR, commentID int64, settled bool) {
+// It reports whether it could.
+func (b *Bot) recordResolved(pr *store.PR, commentID int64, settled bool) bool {
 	if err := b.store.ResolvePostedFinding(commentID, settled); err != nil {
 		b.logf("warn", pr.Repo, pr.Number, "could not record that a finding is resolved: %v", err)
+		return false
 	}
+	return true
 }
 
 // ---------- fix verification ----------
@@ -429,13 +435,35 @@ type standing struct {
 // are only dismissed when one is in force: the bot's latest approval or
 // change request is one, or the approvals that replaced it are being
 // withdrawn now.
+//
+// What GitHub refuses, or can't be asked, is recorded as owed (see
+// store.OwedDismissal), for syncApproval to try again.
 func (b *Bot) dismissStanding(ctx context.Context, st settings.Settings, cl *github.Client, pr *store.PR, login string, s standing, reviews []github.Review) {
 	if !s.withdrawApproval && !s.liftRequest {
 		return
 	}
+	withdraw := s.why
+	if withdraw == "" {
+		withdraw = fmt.Sprintf("%d unresolved finding(s) at %s or above.", s.blocking, settings.SeverityInfo(st.Review.ApprovalLevel).Label)
+	}
+	// What s doesn't ask for stays as it is.
+	owe := func(approval, request bool) {
+		b.oweDismissal(pr, func(o *store.OwedDismissal) {
+			if s.withdrawApproval {
+				o.Withdraw = ""
+				if approval {
+					o.Withdraw = withdraw
+				}
+			}
+			if s.liftRequest {
+				o.Lift = request
+			}
+		})
+	}
 	if reviews == nil {
 		var err error
 		if reviews, err = cl.Reviews(ctx, pr.Repo, pr.Number); err != nil {
+			owe(true, true)
 			b.logf("warn", pr.Repo, pr.Number, "could not list reviews to update the bot's approval or change request: %v", err)
 			return
 		}
@@ -457,12 +485,10 @@ func (b *Bot) dismissStanding(ctx context.Context, st settings.Settings, cl *git
 	withdrawing := s.withdrawApproval && approvals > 0
 	lifting := s.liftRequest && requests > 0 && (latest == "CHANGES_REQUESTED" || withdrawing)
 	if !withdrawing && !lifting {
+		owe(false, false)
 		return
 	}
-	withdraw := s.why
-	if withdraw == "" {
-		withdraw = fmt.Sprintf("%d unresolved finding(s) at %s or above.", s.blocking, settings.SeverityInfo(st.Review.ApprovalLevel).Label)
-	}
+	var approvalLeft, requestLeft bool // one couldn't be dismissed
 	lift := "Changes are no longer requested by this bot."
 	if st.Review.RequestChangesOn() {
 		lift = fmt.Sprintf("No unresolved findings at %s or above.", settings.SeverityInfo(st.Review.RequestChangesLevel).Label)
@@ -490,10 +516,56 @@ func (b *Bot) dismissStanding(ctx context.Context, st settings.Settings, cl *git
 				b.logf("warn", pr.Repo, pr.Number, "could not record that %s %d stands: %v", what, r.ID, err)
 			}
 			b.logf("warn", pr.Repo, pr.Number, "could not withdraw %s %d: %v", what, r.ID, err)
+			if event == "APPROVE" {
+				approvalLeft = true
+			} else {
+				requestLeft = true
+			}
 			continue
 		}
 		b.logf("info", pr.Repo, pr.Number, "withdrew %s: %s", what, msg)
 	}
+	owe(approvalLeft, requestLeft)
+}
+
+// oweDismissal has change update what pr's reviews are owed.
+func (b *Bot) oweDismissal(pr *store.PR, change func(o *store.OwedDismissal)) {
+	was, err := b.store.OwedDismissal(pr.AccountID, pr.Repo, pr.Number)
+	if err == nil {
+		now := was
+		if change(&now); now == was {
+			return
+		}
+		err = b.store.SetOwedDismissal(pr.AccountID, pr.Repo, pr.Number, now)
+	}
+	if err != nil {
+		b.logf("warn", pr.Repo, pr.Number, "could not record which of the bot's reviews are still to be withdrawn: %v", err)
+	}
+}
+
+// retryDismissal tries again what dismissStanding couldn't do, for a PR whose
+// commit has no review of its own to say what should stand. A change request is
+// lifted only if nothing that it's for has been opened again since.
+func (b *Bot) retryDismissal(ctx context.Context, st settings.Settings, cl *github.Client, pr *store.PR, login string) error {
+	owed, err := b.store.OwedDismissal(pr.AccountID, pr.Repo, pr.Number)
+	if err != nil {
+		return err
+	}
+	s := standing{withdrawApproval: st.Review.ApprovalOn() && owed.Withdraw != "", why: owed.Withdraw}
+	if owed.Lift {
+		t, err := b.loadThreads(ctx, cl, pr, login)
+		if err != nil {
+			return err
+		}
+		held, _, err := b.loadHeld(pr)
+		if err != nil {
+			return err
+		}
+		level := st.Review.RequestChangesLevel
+		s.liftRequest = t.known && t.open(level)+countFindings(level, held) == 0
+	}
+	b.dismissStanding(ctx, st, cl, pr, login, s, nil)
+	return nil
 }
 
 // dismissedByOthers reports whether one of the bot's approvals of head, from
@@ -546,7 +618,7 @@ func (b *Bot) syncApproval(ctx context.Context, st settings.Settings, cl *github
 		return err
 	}
 	if rv == nil {
-		return nil
+		return b.retryDismissal(ctx, st, cl, pr, login)
 	}
 	why := ""
 	// The PR is at a commit, or on a base branch, that the review wasn't of.
@@ -569,8 +641,9 @@ func (b *Bot) syncApproval(ctx context.Context, st settings.Settings, cl *github
 		// only part of one.
 		if rv.HeadSHA == pr.HeadSHA && missed != "" {
 			b.dismissStanding(ctx, st, cl, pr, login, standing{withdrawApproval: apOn, why: missed}, nil)
+			return nil
 		}
-		return nil
+		return b.retryDismissal(ctx, st, cl, pr, login)
 	}
 	t, err := b.loadThreads(ctx, cl, pr, login)
 	if err != nil {
@@ -643,6 +716,9 @@ func (b *Bot) syncApproval(ctx context.Context, st settings.Settings, cl *github
 		b.recordVerdict(pr, posted.ID, "APPROVE")
 		b.logf("info", pr.Repo, pr.Number, "approved %s: no unresolved findings at %s or above", short(pr.HeadSHA), level)
 		return nil
+	}
+	if apOn && blocking == 0 { // the approval of this commit holds after all
+		b.oweDismissal(pr, func(o *store.OwedDismissal) { o.Withdraw = "" })
 	}
 	b.dismissStanding(ctx, st, cl, pr, login, standing{
 		withdrawApproval: apOn && blocking > 0, blocking: blocking,

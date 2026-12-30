@@ -206,9 +206,7 @@ func (b *Bot) replyThreads(ctx context.Context, st settings.Settings, mc *jobCli
 		if err != nil {
 			return err // unreadable: answering now might leave a reply in a resolved thread
 		}
-		if isOwed && replyArrived(owed, list, login) {
-			b.clearReopenOwed(pr, root) // the bot stopped before it could
-		} else if isOwed && !b.reopenThread(ctx, cl, pr, root, owed) {
+		if isOwed && !replyArrived(owed, rootID, comments, login) && !b.reopenThread(ctx, cl, pr, root, owed) {
 			continue
 		}
 		last := pending[len(pending)-1]
@@ -265,8 +263,10 @@ func (b *Bot) replyThreads(ctx context.Context, st settings.Settings, mc *jobCli
 			return err
 		}
 		if outcome == resolveDone {
-			b.clearReopenOwed(pr, root)
-			b.recordResolved(pr, rootID, true)
+			// In this order: until it's recorded, bindPosted does it.
+			if b.recordResolved(pr, rootID, true) {
+				b.clearReopenOwed(pr, root)
+			}
 		}
 		for _, c := range pending {
 			_ = b.store.MarkHandled(c.ID, "thread", pr.Repo, pr.Number, posted.ID)
@@ -386,16 +386,17 @@ func reopenOwed(threadID string, comment int64) string {
 }
 
 // replyArrived reports whether the reply that a reopen is owed for is among the
-// thread's comments after all: the only one of the bot's that can come after
-// the comment it answers, as nothing else is posted there while it's owed.
-func replyArrived(owed string, thread []*github.ReviewComment, login string) bool {
+// comments of the thread that starts at root after all: the only one of the
+// bot's that can come after the comment it answers, as nothing else is posted
+// there while it's owed.
+func replyArrived(owed string, root int64, comments []github.ReviewComment, login string) bool {
 	_, id, _ := strings.Cut(owed, " ")
 	comment, err := strconv.ParseInt(id, 10, 64)
 	if err != nil {
 		return false // stored before it had the comment
 	}
-	return slices.ContainsFunc(thread, func(c *github.ReviewComment) bool {
-		return c.InReplyToID != 0 && c.User.Login == login && c.ID > comment
+	return slices.ContainsFunc(comments, func(c github.ReviewComment) bool {
+		return c.InReplyToID == root && c.User.Login == login && c.ID > comment
 	})
 }
 

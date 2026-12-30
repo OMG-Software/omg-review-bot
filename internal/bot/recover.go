@@ -440,11 +440,11 @@ func (b *Bot) saveReview(rec *store.Review) {
 
 // markPosting records what a review is about to post. If the bot stops before
 // GitHub's answer is recorded, the next run looks for the review there (see
-// confirmPosted) rather than paying for it, and posting it, again. notes is how
-// many of its notes its text has room for.
-func (b *Bot) markPosting(rec *store.Review, ri reviewInfo, notes int, event string) error {
+// confirmPosted) rather than paying for it, and posting it, again. shown says
+// which of its notes its text has room for.
+func (b *Bot) markPosting(rec *store.Review, ri reviewInfo, shown []bool, event string) error {
 	rec.Status, rec.Event, rec.Summary = store.ReviewPosting, event, ri.summary
-	rec.Comments, rec.Notes = len(ri.inline), notes
+	countPosted(rec, ri, shown)
 	if ri.partial != nil {
 		rec.Unreviewed = ri.partial.unreviewed
 	}
@@ -454,6 +454,30 @@ func (b *Bot) markPosting(rec *store.Review, ri reviewInfo, notes int, event str
 	}
 	return nil
 }
+
+// countPosted counts in rec the findings that ri posts: those inline, and the
+// notes that shown has.
+func countPosted(rec *store.Review, ri reviewInfo, shown []bool) {
+	noFindings(rec)
+	count := func(f finding) {
+		if r := settings.SeverityRank(f.Severity); r > 0 {
+			rec.Sev[r-1]++
+		}
+	}
+	for _, f := range ri.inline {
+		rec.Comments++
+		count(f)
+	}
+	for i, f := range ri.notes {
+		if shown[i] {
+			rec.Notes++
+			count(f)
+		}
+	}
+}
+
+// noFindings has rec, a review that GitHub doesn't have, count none as posted.
+func noFindings(rec *store.Review) { rec.Comments, rec.Notes, rec.Sev = 0, 0, [5]int{} }
 
 // mayBePosted reports whether GitHub may have taken a review though posting it
 // ended with err: anything but its refusal.
@@ -502,6 +526,7 @@ func (b *Bot) confirmPosted(ctx context.Context, st settings.Settings, pr *store
 	}
 	if found == nil {
 		rec.Status, rec.Error = "error", "This review didn't reach GitHub."
+		noFindings(rec)
 		return false, b.store.UpdateReview(rec)
 	}
 	// The rest, a newer commit or the change to a new base is still due.

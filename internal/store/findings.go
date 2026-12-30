@@ -1,6 +1,9 @@
 package store
 
-import "database/sql"
+import (
+	"database/sql"
+	"errors"
+)
 
 // PostedFinding is a finding the bot posted as an inline comment, as it was
 // posted. The bot reads a finding's level and text from here rather than from
@@ -118,6 +121,36 @@ func (s *Store) Verdicts(accountID int64, repo string, number int) (map[int64]Ve
 		out[id] = v
 	}
 	return out, rows.Err()
+}
+
+// OwedDismissal is what is still to be done about the reviews the bot has
+// standing on a pull request, as GitHub didn't do it when asked.
+type OwedDismissal struct {
+	Withdraw string // why its approvals are to be withdrawn; "" if they aren't
+	Lift     bool   // its change request is to be lifted
+}
+
+// OwedDismissal returns what a pull request's reviews are owed: the zero value
+// for nothing.
+func (s *Store) OwedDismissal(accountID int64, repo string, number int) (OwedDismissal, error) {
+	var o OwedDismissal
+	err := s.db.QueryRow(`SELECT withdraw, lift FROM owed_dismissals WHERE account_id=? AND repo=? AND number=?`,
+		accountID, repo, number).Scan(&o.Withdraw, &o.Lift)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = nil
+	}
+	return o, err
+}
+
+// SetOwedDismissal replaces what a pull request's reviews are owed.
+func (s *Store) SetOwedDismissal(accountID int64, repo string, number int, o OwedDismissal) error {
+	if o == (OwedDismissal{}) {
+		_, err := s.db.Exec(`DELETE FROM owed_dismissals WHERE account_id=? AND repo=? AND number=?`, accountID, repo, number)
+		return err
+	}
+	_, err := s.db.Exec(`INSERT OR REPLACE INTO owed_dismissals(account_id, repo, number, withdraw, lift) VALUES(?,?,?,?,?)`,
+		accountID, repo, number, o.Withdraw, o.Lift)
+	return err
 }
 
 // inTx runs f in a transaction, which is rolled back if f fails.

@@ -673,3 +673,155 @@ func TestOwedReopenIsDroppedOnceTheReplyArrived(t *testing.T) {
 		t.Errorf("owed %v, resolved %v, replies %q; want the thread still resolved, and answered", owed, e.gh.resolved, e.gh.replies)
 	}
 }
+
+// A review's record counts what it posted, by severity too, whether or not the
+// bot heard that GitHub took it; one that GitHub doesn't have counts nothing.
+func TestFindingsCountedWithoutAnAnswer(t *testing.T) {
+	counts := func(set func(e *reviewEnv)) string {
+		e := newReviewEnv(t, reviewOf(seriousFinding, seriousNote), approvals)
+		set(e)
+		e.run()
+		if r := lastReview(t, e.st); r.Status == store.ReviewUnconfirmed {
+			if _, err := e.b.confirmPosted(e.ctx, e.cfg, e.nowDue(t)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		r := lastReview(t, e.st)
+		return fmt.Sprintf("%s %d %d %v", r.Status, r.Comments, r.Notes, r.Sev)
+	}
+	for _, c := range []struct {
+		name, want string
+		set        func(e *reviewEnv)
+	}{
+		{"heard", "posted 1 1 [0 2 0 0 0]", func(*reviewEnv) {}},
+		{"lost", "posted 1 1 [0 2 0 0 0]", (*reviewEnv).loseAnswer},
+		{"rejected inline", "posted 0 2 [0 2 0 0 0]", func(e *reviewEnv) { e.gh.rejectInline = true }},
+		{"refused", "error 0 0 [0 0 0 0 0]", func(e *reviewEnv) { e.gh.failReview = true }},
+		{"never arrived", "error 0 0 [0 0 0 0 0]", func(e *reviewEnv) {
+			e.github(func(gh *fakeGitHub) {
+				gh.onReview = func() {
+					e.github(func(gh *fakeGitHub) { gh.reviewLog = nil })
+					panic(http.ErrAbortHandler)
+				}
+			})
+		}},
+	} {
+		if got := counts(c.set); got != c.want {
+			t.Errorf("%s: record = %s, want %s", c.name, got, c.want)
+		}
+	}
+}
+
+// A finding that a discussion settled is recorded as such though the bot
+// stopped once its reply was posted, so no later review raises it again. It
+// takes no further comment in the thread.
+func TestSettledFindingIsRecordedAfterAStop(t *testing.T) {
+	e := newReviewEnv(t, reviewOf(divFinding), noApproval)
+	e.run()
+	e.check(t) // the finding is matched to its comment
+	e.github(func(gh *fakeGitHub) {
+		gh.comments = append(gh.comments, map[string]any{"id": int64(901), "in_reply_to_id": firstFinding,
+			"user": map[string]any{"login": "alice", "type": "User"}, "body": "It's guarded above.",
+			"path": "main.go", "line": 11, "created_at": time.Now().Format(time.RFC3339)})
+	})
+	e.model(func(lm *fakeLLM) { lm.thread = `{"reply":"Thanks, agreed.","resolved":true}` })
+	recording, clearing := e.failWrites(t, "UPDATE ON posted_findings", ""), e.failWrites(t, "DELETE ON kv", "")
+	e.check(t)
+	state := func() string {
+		fs, err := e.st.PostedFindings(500, "acme/web", 7)
+		if err != nil || len(fs) != 1 {
+			t.Fatal(fs, err)
+		}
+		_, owed, err := e.st.Get(reopenOwedKey(firstFinding))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fmt.Sprintf("settled %v, owed %v, resolved %v, %d replies", fs[0].Settled, owed, e.gh.resolved[firstFinding], len(e.gh.replies))
+	}
+	if got := state(); got != "settled false, owed true, resolved true, 1 replies" {
+		t.Fatalf("as the bot stopped: %s", got)
+	}
+	clearing()
+	e.check(t) // what says that it's to be recorded stays until it is
+	if got := state(); got != "settled false, owed true, resolved true, 1 replies" {
+		t.Errorf("while it can't be recorded: %s", got)
+	}
+	recording()
+	e.check(t)
+	if got := state(); got != "settled true, owed false, resolved true, 1 replies" {
+		t.Errorf("after: %s", got)
+	}
+}
+
+// What GitHub didn't dismiss as a commit with nothing to review came is tried
+// again, though no review of that commit was posted, and by a later run too.
+func TestFailedDismissalIsTriedAgain(t *testing.T) {
+	// pushed has the bot find nothing to review in a commit that adds file, as
+	// dismissing its review of the first commit fails.
+	pushed := func(t *testing.T, review, file string) *reviewEnv {
+		e := newReviewEnv(t, review, approvals)
+		e.run()
+		e.github(func(gh *fakeGitHub) {
+			gh.noMain, gh.failDismiss = true, true
+			gh.extraFiles = []any{map[string]any{"filename": file, "status": "added"}}
+			gh.fileAt = map[string]string{"ccc333:" + file: "\x00\x01\x02"}
+			gh.resolved[firstFinding] = true
+			gh.resolvers = map[int64]string{firstFinding: "maintainer"}
+		})
+		e.push("ccc333", "", e.gh.content, reviewOf(), "2026-01-01T00:10:00Z")
+		e.run()
+		e.check(t)
+		if len(e.gh.reviews) != 1 || len(e.gh.dismissed) != 0 {
+			t.Fatalf("%d reviews, dismissed %v", len(e.gh.reviews), e.gh.dismissed)
+		}
+		e.b = newTestBot(t, e.st, e.b.dataDir)
+		e.github(func(gh *fakeGitHub) { gh.failDismiss = false })
+		return e
+	}
+	for _, c := range []struct{ name, review, file, want string }{
+		{"approval", reviewOf(), "tool.exe", "[501]"},
+		{"approval, for a file that doesn't matter", reviewOf(), "logo.png", "[]"},
+		{"change request", reviewOf(seriousFinding), "logo.png", "[501]"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e := pushed(t, c.review, c.file)
+			e.check(t)
+			e.check(t) // once is enough
+			if got := fmt.Sprint(e.gh.dismissed); got != c.want {
+				t.Errorf("dismissed %s, want %s", got, c.want)
+			}
+			if owed, err := e.st.OwedDismissal(500, "acme/web", 7); err != nil || owed != (store.OwedDismissal{}) {
+				t.Errorf("still owed %+v, %v", owed, err)
+			}
+		})
+	}
+	t.Run("change request, its finding opened again", func(t *testing.T) {
+		e := pushed(t, reviewOf(seriousFinding), "logo.png")
+		e.github(func(gh *fakeGitHub) { gh.resolved[firstFinding] = false })
+		e.check(t)
+		if len(e.gh.dismissed) != 0 {
+			t.Errorf("dismissed %v while its finding is open", e.gh.dismissed)
+		}
+	})
+	t.Run("approval that holds after all", func(t *testing.T) {
+		e := newReviewEnv(t, reviewOf(seriousFinding), approvals)
+		e.run()
+		resolved := func(v bool) {
+			e.github(func(gh *fakeGitHub) {
+				gh.resolved[firstFinding], gh.failDismiss = v, true
+				gh.resolvers = map[int64]string{firstFinding: "maintainer"}
+			})
+			e.check(t)
+		}
+		resolved(true)
+		e.wantEvents(t, "resolved", "REQUEST_CHANGES", "APPROVE")
+		resolved(false)
+		if owed, _ := e.st.OwedDismissal(500, "acme/web", 7); owed.Withdraw == "" {
+			t.Fatal("the failed withdrawal isn't recorded")
+		}
+		resolved(true)
+		if owed, _ := e.st.OwedDismissal(500, "acme/web", 7); owed != (store.OwedDismissal{}) {
+			t.Errorf("owed %+v though the approval holds again", owed)
+		}
+	})
+}

@@ -201,6 +201,15 @@ CREATE TABLE IF NOT EXISTS bot_verdicts (
   withdrawn  INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_bot_verdicts_pr ON bot_verdicts(account_id, repo, number);
+-- The bot's reviews that GitHub didn't dismiss when asked (see OwedDismissal).
+CREATE TABLE IF NOT EXISTS owed_dismissals (
+  account_id INTEGER NOT NULL,
+  repo       TEXT NOT NULL,
+  number     INTEGER NOT NULL,
+  withdraw   TEXT NOT NULL,
+  lift       INTEGER NOT NULL,
+  PRIMARY KEY (account_id, repo, number)
+);
 `
 
 // addedColumns were added after the first release. Opening an older database
@@ -658,6 +667,7 @@ func moveRecords(tx *sql.Tx, from, to string, accountID int64, pulls bool) error
 		// One row per PR: of two repositories that had the name before, the
 		// later one's is kept.
 		`UPDATE OR REPLACE held_findings SET repo=? WHERE repo=? AND (account_id=? OR account_id=0)`,
+		`UPDATE OR REPLACE owed_dismissals SET repo=? WHERE repo=? AND (account_id=? OR account_id=0)`,
 	}
 	if pulls {
 		qs = append(qs, `UPDATE pulls SET repo=? WHERE repo=? AND (account_id=? OR account_id=0)`)

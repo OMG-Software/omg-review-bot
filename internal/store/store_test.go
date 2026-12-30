@@ -421,7 +421,8 @@ func TestRepoRenameAndRemoval(t *testing.T) {
 		if err := errors.Join(
 			st.AddPostedFindings(500, repo, 7, []PostedFinding{{CommentID: verdict, Path: what, Body: what}}),
 			st.AddVerdict(500, repo, 7, verdict, "APPROVE"),
-			st.SetHeldFindings(500, repo, 7, "sha", what)); err != nil {
+			st.SetHeldFindings(500, repo, 7, "sha", what),
+			st.SetOwedDismissal(500, repo, 7, OwedDismissal{Withdraw: what})); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -458,12 +459,13 @@ func TestRepoRenameAndRemoval(t *testing.T) {
 	if acts, _ := st.RecentActivity(500, 10, "acme/site", 7); len(acts) != 1 {
 		t.Errorf("activity under the new name = %d entries, want 1", len(acts))
 	}
-	for repo, want := range map[string]string{"acme/web": "0 0 ", "acme/site": "1 1 ours", "acme/site" + EarlierRepoSuffix: "2 2 theirs"} {
+	for repo, want := range map[string]string{"acme/web": "0 0  ", "acme/site": "1 1 ours ours", "acme/site" + EarlierRepoSuffix: "2 2 theirs theirs"} {
 		fs, err1 := st.PostedFindings(500, repo, 7)
 		vs, err2 := st.Verdicts(500, repo, 7)
 		held, _, err3 := st.HeldFindings(500, repo, 7)
-		if got := fmt.Sprint(len(fs), " ", len(vs), " ", held); got != want || errors.Join(err1, err2, err3) != nil {
-			t.Errorf("findings, verdicts and held findings of %s = %q, want %q", repo, got, want)
+		owed, err4 := st.OwedDismissal(500, repo, 7)
+		if got := fmt.Sprint(len(fs), " ", len(vs), " ", held, " ", owed.Withdraw); got != want || errors.Join(err1, err2, err3, err4) != nil {
+			t.Errorf("findings, verdicts, held findings and owed dismissal of %s = %q, want %q", repo, got, want)
 		}
 	}
 

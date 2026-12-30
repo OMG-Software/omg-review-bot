@@ -86,6 +86,7 @@ type fakeGitHub struct {
 	failReplies   bool              // posting a thread reply fails with a 502
 	failUnresolve bool              // opening a thread again fails with a GraphQL error
 	onFailReply   func()            // runs as posting a thread reply fails
+	failDismiss   bool              // dismissing a review fails with a 502
 }
 
 // projectDocs are the repository's guideline files in the fake.
@@ -207,6 +208,10 @@ func (f *fakeGitHub) handler(t *testing.T) http.Handler {
 		case strings.HasPrefix(p, "/repos/acme/web/pulls/7/reviews/") && strings.HasSuffix(p, "/dismissals"):
 			var rid int64
 			_, _ = fmt.Sscanf(strings.TrimPrefix(p, "/repos/acme/web/pulls/7/reviews/"), "%d", &rid)
+			if f.failDismiss {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
 			f.dismissed = append(f.dismissed, rid)
 			for _, rv := range f.reviewLog {
 				if rv["id"] == rid {

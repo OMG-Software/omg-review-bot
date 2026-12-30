@@ -1395,17 +1395,11 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 	}
 	sent := false // the last review to post was asked of GitHub
 	var shown []bool
-	noted := 0 // how many are shown
 	post := func(ri reviewInfo, event string) (*github.Review, []github.DraftComment, error) {
-		sent, noted = false, 0
+		sent = false
 		ri.verdict = verdictLine(st, event, blocking, requesting, withheld)
 		var body string
 		body, shown = reviewBody(ri)
-		for _, s := range shown {
-			if s {
-				noted++
-			}
-		}
 		// If they can't be saved, the review that promises them isn't posted.
 		if err := save(ri, shown); err != nil {
 			return nil, nil, err
@@ -1415,7 +1409,7 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 			drafts = append(drafts, github.DraftComment{Path: f.Path, Line: f.Line, Side: "RIGHT", Body: commentBody(f)})
 		}
 		req := github.ReviewRequest{CommitID: head, Body: body, Event: event, Comments: drafts}
-		if err := b.markPosting(rec, ri, noted, event); err != nil {
+		if err := b.markPosting(rec, ri, shown, event); err != nil {
 			return nil, nil, err
 		}
 		sent = true
@@ -1447,6 +1441,7 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 		return nil, fmt.Errorf("post review: %w", err)
 	}
 	if err != nil {
+		noFindings(rec)
 		if rerr := b.store.SetHeldFindings(pr.AccountID, pr.Repo, pr.Number, prevHead, prevHeld); rerr != nil {
 			b.logf("warn", pr.Repo, pr.Number, "could not put back the findings held before this review: %v", rerr)
 		}
@@ -1458,13 +1453,11 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 	// serious ones in its body or an earlier one's. So do those it had no room
 	// for, which nobody has seen.
 	keep := append(append([]finding{}, held...), still...)
-	listed := append([]finding{}, ri.inline...)
 	for i, f := range ri.notes {
 		if !shown[i] {
 			keep = append(keep, f)
 			continue
 		}
-		listed = append(listed, f)
 		if holdsBack(st, f.Severity) {
 			f.Posted, f.Repo = true, f.Repo || outside(f)
 			keep = append(keep, f)
@@ -1490,7 +1483,7 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 		liftRequest: requesting == 0 && event != "APPROVE" && notice.rereview && partial == nil && threadsKnown,
 	}, nil)
 	rec.GHReviewID, rec.URL = rv.ID, rv.HTMLURL
-	rec.Summary, rec.Comments, rec.Notes, rec.Status = summary, len(drafts), noted, "posted"
+	rec.Summary, rec.Status = summary, "posted" // its findings are counted: see markPosting
 	rec.Event = event
 	if partial != nil {
 		// Still "posted": it is a review on the PR, counted as a round, and the
@@ -1499,13 +1492,8 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 		rec.Error = "Partial review: " + partial.reason + ": " + partial.cause.Error()
 		rec.Unreviewed = partial.unreviewed
 	}
-	for _, f := range listed {
-		if r := settings.SeverityRank(f.Severity); r > 0 {
-			rec.Sev[r-1]++
-		}
-	}
 	b.logf("info", pr.Repo, pr.Number, "posted review of %s (%s): %d inline comments, %d notes, %d held for the next review, %d earlier findings resolved as fixed (%d parts, %d+%d tokens)",
-		short(head), strings.ToLower(event), len(drafts), noted, len(held)+len(ri.notes)-noted, fixed, len(p.batches), rec.PromptTokens, rec.CompletionTokens)
+		short(head), strings.ToLower(event), rec.Comments, rec.Notes, len(held)+len(ri.notes)-rec.Notes, fixed, len(p.batches), rec.PromptTokens, rec.CompletionTokens)
 	if partial != nil {
 		b.logf("warn", pr.Repo, pr.Number, "the review of %s is partial, %d file(s) not reviewed (%s): %v", short(head), len(partial.unreviewed), partial.reason, partial.cause)
 		return gp, partial
