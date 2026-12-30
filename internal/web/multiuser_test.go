@@ -46,6 +46,7 @@ type fakeGitHubWeb struct {
 	userID int64 // who the next token belongs to
 	// noInstallations: the App isn't installed anywhere the person can see
 	noInstallations bool
+	noID            bool // looking up a user answers without an ID
 	failUser        bool // reading the profile fails, naming an internal address
 	login           string
 	acmeRole        string // alice's role in the acme GitHub org: admin | member | "" | forbidden (403)
@@ -93,6 +94,8 @@ func (f *fakeGitHubWeb) handler(t *testing.T) http.Handler {
 			send(map[string]any{"id": 1, "slug": "testbot", "name": "Test Bot", "html_url": "https://github.example/apps/testbot"})
 		case p == "/app/installations/10/access_tokens":
 			send(map[string]any{"token": "inst-token", "expires_at": time.Now().Add(time.Hour).Format(time.RFC3339)})
+		case p == "/users/bob" && f.noID:
+			send(map[string]any{"login": "bob", "type": "User"})
 		case p == "/users/bob":
 			send(map[string]any{"id": bobID, "login": "bob", "type": "User"})
 		case p == "/users/nobody":

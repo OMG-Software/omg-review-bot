@@ -37,7 +37,11 @@ func AuthorizeURL(webBase, clientID, redirectURI, state string) string {
 	return strings.TrimRight(webBase, "/") + "/login/oauth/authorize?" + q.Encode()
 }
 
-var oauthClient = &http.Client{Timeout: 30 * time.Second}
+// oauthClient follows no redirect: a 307 or 308 would send the client secret
+// and the code on to wherever it points.
+var oauthClient = &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(req *http.Request, _ []*http.Request) error {
+	return fmt.Errorf("refusing redirect to %s while exchanging the sign-in code", req.URL.Host)
+}}
 
 // ExchangeCode trades the code GitHub returned after sign-in for a user access token.
 func ExchangeCode(ctx context.Context, webBase, clientID, clientSecret, code, redirectURI string) (string, error) {

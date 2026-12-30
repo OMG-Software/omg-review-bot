@@ -81,8 +81,9 @@ func remainingHeader(k string) (string, bool) {
 func parseWait(v string, now time.Time, loose bool) time.Time {
 	if n, err := strconv.ParseFloat(v, 64); err == nil && n >= 0 {
 		if loose && n > 1e9 { // an epoch time, not a wait
-			return time.Unix(int64(n), 0)
+			return time.Unix(int64(min(n, 1e11)), 0)
 		}
+		n = min(n, 1e9) // decades: more wouldn't fit a Duration
 		return now.Add(time.Duration(n * float64(time.Second)))
 	}
 	if t, err := http.ParseTime(v); err == nil {

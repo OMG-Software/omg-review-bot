@@ -22,6 +22,7 @@ func superseded(ctx context.Context) bool { return errors.Is(context.Cause(ctx),
 
 // reviewRun is the review job under way for one PR.
 type reviewRun struct {
+	key       string // its PR's prNumberKey, under the name its repository is stored by now (see runOf)
 	head      string // the commit it reviews; "" until it has fetched the PR
 	committed bool   // it's posting its review, which a push no longer stops
 	parts     int    // the parts its passes review, over all its models; 0 until planned
@@ -59,9 +60,12 @@ func prNumberKey(repo string, number int) string {
 }
 
 // startRun records j, a review job, as the one under way for its PR, until
-// the returned func is called. A PR never has two at once (see claimPR).
+// the returned func is called. A PR never has two at once (see claimPR). It's
+// kept in runs under the name the job has for its repository, which is how the
+// review itself finds it, whatever the repository is called meanwhile.
 func (b *Bot) startRun(j job, cancel context.CancelCauseFunc) (end func()) {
-	run, k := &reviewRun{cancel: cancel}, prKey(j)
+	k := prKey(j)
+	run := &reviewRun{key: k, cancel: cancel}
 	b.mu.Lock()
 	b.runs[k] = run
 	b.mu.Unlock()
@@ -71,6 +75,31 @@ func (b *Bot) startRun(j job, cancel context.CancelCauseFunc) (end func()) {
 			delete(b.runs, k)
 		}
 		b.mu.Unlock()
+	}
+}
+
+// runOf returns the review under way for pr, as it's stored now, or nil. It's
+// for those outside the review: its own calls go by the name it started with.
+// The caller holds mu.
+func (b *Bot) runOf(pr *store.PR) *reviewRun {
+	k := prNumberKey(pr.Repo, pr.Number)
+	for _, run := range b.runs {
+		if run.key == k {
+			return run
+		}
+	}
+	return nil
+}
+
+// renameRuns has runOf find the reviews under way in the repository stored as
+// from under to, its name in the store from now on.
+func (b *Bot) renameRuns(from, to string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, run := range b.runs {
+		if repo, number, _ := strings.Cut(run.key, "#"); strings.EqualFold(repo, from) {
+			run.key = strings.ToLower(to) + "#" + number
+		}
 	}
 }
 
@@ -113,7 +142,7 @@ func (b *Bot) trackHead(pr *store.PR, head, updatedAt string) error {
 // commit, and the push is reviewed after it as a re-review.
 func (b *Bot) supersede(pr *store.PR) (stopped bool) {
 	b.mu.Lock()
-	run := b.runs[prNumberKey(pr.Repo, pr.Number)]
+	run := b.runOf(pr)
 	if run == nil || run.committed || run.head == "" || run.head == pr.HeadSHA {
 		b.mu.Unlock()
 		return false

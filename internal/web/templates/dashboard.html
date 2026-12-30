@@ -11,9 +11,17 @@
 {{if .Stopped}}
 <div class="card warn" id="stopped">
   <h3>New reviews are stopped</h3>
-  {{if .Working}}<p>{{len .Working}} {{if eq (len .Working) 1}}job is{{else}}jobs are{{end}} still running and will finish. Due reviews and replies wait meanwhile. Restart the bot once every review slot below is idle. <a href="/">Refresh</a></p>
-  {{else}}<p><b>Nothing is running: it's safe to upgrade and restart the bot.</b> Due reviews and replies are waiting, and start when the bot restarts or when you resume.</p>{{end}}
+  {{if .StopUnsaved}}<p><b>This couldn't be recorded, so reviews would start again at a restart.</b> Check the disk the bot's data is on, then try again before restarting.</p>
+  <form method="post" action="/reviews/stop"><button>Try again</button></form>
+  {{else if .Working}}<p>{{len .Working}} {{if eq (len .Working) 1}}job is{{else}}jobs are{{end}} still running and will finish. Due reviews and replies wait meanwhile. Restart the bot once every review slot below is idle, then resume reviews. <a href="/">Refresh</a></p>
+  {{else}}<p><b>Nothing is running: it's safe to upgrade and restart the bot.</b> Due reviews and replies are waiting, and start when you resume, not at the restart.</p>{{end}}
   <form method="post" action="/reviews/resume"><button>Resume reviews</button></form>
+</div>
+{{else if .StopUnsaved}}
+<div class="card warn" id="resume-unsaved">
+  <h3>Reviews are resumed, but that isn't recorded</h3>
+  <p>A restart would stop them again. Check the disk the bot's data is on, then try again.</p>
+  <form method="post" action="/reviews/resume"><button>Try again</button></form>
 </div>
 {{end}}
 <div class="stats">
@@ -31,7 +39,7 @@
   <div class="stat"><span class="label">Review slots</span>
     <ol class="slots">{{range .Slots}}<li>{{if not .What}}<span class="muted">Idle</span>{{else if .Repo}}<a href="/prs/{{.Repo}}/{{.Number}}" title="{{.What}}">{{if .Title}}{{.Title}}{{else}}{{.Repo}}#{{.Number}}{{end}}</a>
       <span class="sub muted">{{.What}} · {{agoT .Since}}</span>{{else}}{{.What}} <span class="sub muted">{{agoT .Since}}</span>{{end}}</li>{{end}}</ol>
-    {{if not .Stopped}}<form method="post" action="/reviews/stop" title="Let the reviews and replies under way finish, but start no more: for example before upgrading or restarting the bot. A restart starts them again."><button class="small">Stop reviews</button> <span class="sub muted">to upgrade or restart safely</span></form>{{end}}</div>
+    {{if not .Stopped}}<form method="post" action="/reviews/stop" title="Let the reviews and replies under way finish, but start no more: for example before upgrading or restarting the bot. They stay stopped over a restart, until you resume them."><button class="small">Stop reviews</button> <span class="sub muted">to upgrade or restart safely</span></form>{{end}}</div>
 </div>
 {{end}}
 

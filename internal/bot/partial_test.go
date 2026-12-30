@@ -104,7 +104,7 @@ func TestPartialReviewAfterAModelErrorThenFollowUp(t *testing.T) {
 	if len(rv.Comments) != 1 || rv.Comments[0].Path != "big3.go" {
 		t.Errorf("the follow-up posted %+v, want only the finding in big3.go", rv.Comments)
 	}
-	if !strings.Contains(rv.Body, "earlier partial review") || strings.Contains(rv.Body, "Partial review.") {
+	if !strings.Contains(rv.Body, "an earlier review left out") || strings.Contains(rv.Body, "Partial review.") {
 		t.Errorf("the follow-up's body = %s", rv.Body)
 	}
 	pr, _ = e.st.GetPR("acme/web", 7)

@@ -100,6 +100,10 @@ func (b *Bot) webhookPull(st settings.Settings, ev *github.WebhookEvent) string 
 	if u.isNew {
 		b.logf("info", r.FullName, ev.PullRequest.Number, "new pull request (webhook)")
 	}
+	if u.rebased && conversationsOn(st) {
+		// The approval it had is withdrawn (see syncApproval).
+		b.enqueue(job{kind: jobReplies, repo: r.FullName, number: ev.PullRequest.Number, org: r.AccountID})
+	}
 	// Any change can make a review due now (a push, a new PR, a draft marked
 	// ready, a skip label removed); the run loop decides, and it's cheap. It
 	// starts nothing itself: enqueueDue also skips an organization whose

@@ -41,7 +41,8 @@ built in, and you can install your own instead.
   them, take turns, or have every model review each PR and merge their findings. An org can bring
   its own models and API keys: it then uses only those, and the daily limit no longer applies.
 - **Shares the review slots fairly.** One org's jobs hold at most half of the review slots at once
-  by default (administrators can change the share), so a busy org can't hold up the others.
+  by default (administrators can change the share), and a free slot goes to the org with the
+  fewest jobs running, so a busy org can't hold up the others.
 - **Follows your project's rules.** It reads the repository's own docs (`CLAUDE.md`, `AGENTS.md`,
   `CONTRIBUTING.md`, style guides) from the base branch and reviews against them, citing the rule.
 - **Conversations.** It replies when someone answers one of its comments, and answers when
@@ -88,7 +89,8 @@ built from.
 Open **http://127.0.0.1:8080**. On the first visit every page leads to a setup page where you
 choose the administrator password. That signs you in and takes you to **Settings** to connect
 GitHub and a model, as below. To sign in with the password again later, go to
-**http://127.0.0.1:8080/admin-login** (see [Administrator sign-in](#administrator-sign-in)).
+**http://127.0.0.1:8080/admin-login** (see [Administrator sign-in](#administrator-sign-in)). To
+open the bot by a host name rather than an IP address, see [Host names](#host-names) first.
 
 ### 1. Create the GitHub App
 
@@ -292,8 +294,11 @@ The administrator password has its own sign-in page, **`/admin-login`** (for exa
   need `/admin-login` until you next sign in.
 - **Before GitHub sign-in is set up**, the password is the only way in, so `/login` sends you to
   `/admin-login` automatically.
-- **Signing out** as the administrator returns you to `/admin-login`; GitHub users return to
-  `/login`.
+- **Signing out** as the administrator returns you to `/admin-login` and ends the password
+  administrator's sessions on every device; GitHub users return to `/login`.
+- **Too many wrong passwords** from one address make it wait, up to 5 minutes at a time. A
+  browser that has signed in with the password before isn't held up by anyone else's attempts.
+  Wrong passwords and administrator sign-ins are listed under **Activity**.
 - **Forgot the password?** Stop the bot and run `prbot -reset-password`, then set a new one on the
   setup page. Setting it signs everyone out, so sessions from before the reset stop working.
   Until a password is set, **anyone who can reach the bot can set it**, so do this before the bot
@@ -326,7 +331,9 @@ totals and most active repositories for every org, with each day's reviews split
   replies, calls, failures, tokens and average answer time. With failover, a review is sent to a
   model that fails and then to the next; with collate, every review goes to every model. Members
   see the instance's models only as numbered placeholders ("Instance model 1"), never their names;
-  the org's own models show their name and model.
+  the org's own models show their name and model. When one of the instance's models fails, the
+  PR's page and the org's activity give only the general reason, such as "HTTP 500" or "timed
+  out"; the whole error is in the administrators' activity.
 
 Administrators get the same page for every org together under **Metrics**, plus each day's (or
 week's) reviews split by org, each org's findings by level and a table of orgs, and the server and
@@ -363,6 +370,8 @@ pick a number your model server, or your provider's rate limit, can take.
 **Sharing the review slots.** One org's jobs may hold at most 50% of the slots (two of four) at a
 time; its others wait for one of its own to finish, even when no other org has work. Change the
 share in the same section. If the bot only serves one org, set it to 100% so every slot is used.
+A slot that comes free goes to the org with the fewest jobs running, and between equals to the job
+queued first. A job may take 45 minutes, or 30 on an org's own models.
 
 ### Adding more organizations
 
@@ -396,8 +405,10 @@ or straight away with **Repositories → Sync from GitHub**).
 
 To change which repositories are reviewed later, an owner of that org edits the installation on
 GitHub (**the org's Settings → GitHub Apps → the App → Configure → Repository access**). The bot
-picks up the change at its next sync. Uninstalling the App marks the org *App uninstalled* in the
-bot.
+picks up the change at its next sync. A suspended installation keeps its settings and isn't
+watched until it's unsuspended; a problem with one installation doesn't hold up the others. A
+repository transferred to another org the bot serves is watched there if that's the default for new
+repositories. Uninstalling the App marks the org *App uninstalled* in the bot.
 
 **When one bot isn't enough.** Every org shares the skill and the review queue. If an
 org must be kept fully separate, give it its own private App and run a
@@ -445,6 +456,10 @@ every *Poll interval*.
 
 To use a model on another machine, set the base URL to that machine. In LM Studio, enable
 *Serve on local network*. For Ollama, start it with `OLLAMA_HOST=0.0.0.0`.
+
+A base URL can't have a user name or password in it, as error messages show the address. One
+saved by an earlier version still works, but has to be taken out the next time the model is
+changed.
 
 ### Using a ChatGPT plan
 
@@ -599,7 +614,8 @@ bot fetches them and puts them in the prompt.
   pattern lists in Settings). These files add to the list above: with
   *Project guideline files* cleared, no guideline files are read at all, these included.
   `enabled: false` in the config's section turns this part off. Nothing else in the config is
-  read, and one over 128 KiB is read up to its last whole line.
+  read, and one over 128 KiB is read up to its last whole line. At most 50 entries are used, with
+  at most 100 patterns in all (`applyTo` patterns count too).
 - **Scope:** a `CLAUDE.md` or `AGENTS.md` in a subdirectory is only sent when the PR changes files
   under that directory, and takes precedence over the root one there. Other files apply to every PR.
 - **Base branch:** the files are read from the PR's base commit, not its head, so a PR can't
@@ -641,12 +657,18 @@ event checks it for replies, so polling only catches anything missed.
    how many models are reviewing, with the times. There is no percentage or estimate: how many
    passes a part takes depends on what the model finds. The card updates every few seconds while the page is open, and the
    page reloads when the work ends. It isn't shown for PRs that are idle when the page is opened.
-2. Files that are ignored, deleted or binary are skipped. Each remaining diff line is labelled
+2. Files that are ignored, deleted or binary are skipped, and the review lists them. One the bot
+   should have reviewed and couldn't (past the file limit, too large for GitHub to send a diff
+   and not rebuilt, unreadable, or a binary other than an image, font, sound or video) also
+   **holds back approval**, and the next review covers it if it can by then, even if the file
+   hasn't changed. If such a file needs no review, add it to the ignore patterns. Each remaining diff line is labelled
    with its new-file line number, so the model doesn't have to work out line numbers inside diff
    hunks. Large diffs are split into parts that fit the context, and no part carries more than
    about 120,000 characters of diff (roughly 1,500 changed lines) however big the context is: a
    model asked for everything wrong with a quarter of a large pull request looks at each piece
-   more closely than one asked about all of it. The parts' summaries are combined at the end. If
+   more closely than one asked about all of it. A hunk larger than a part is split between lines;
+   a single line larger than a part is cut, and its file counts as not reviewed. The parts'
+   summaries are combined at the end. If
    there's anything to review, the bot first posts a PR comment saying the
    review has started, with the commit, the start time (UTC), the model and the review skill.
    A PR with nothing reviewable gets no such comment. When the review is posted, the comment is
@@ -669,9 +691,14 @@ event checks it for replies, so polling only catches anything missed.
    commit for 24 hours (counted from the head commit's date, and from each push the bot sees),
    whichever comes first; one a review is using goes when that review ends. A removal that fails
    is tried again every 5 minutes (with clones off too), and clones left when the bot stopped
-   are removed when it starts. Without a clone (no `git`, or the fetch failed, which
+   are removed when it starts. One clone may take 1 GiB and all of them 10 GiB, and a fetch that
+   would leave less than 2 GiB of the disk free is stopped; clones no review is using make way
+   first, the longest without a commit before the others. A PR whose clone is too large isn't
+   cloned again for 24 hours. Without a clone (no `git`, no room, or the fetch failed, which
    the PR's log says), the tools read through the API: a search then covers at most 300 files,
-   and one review reads at most 1,000 files. The review's ignore patterns keep files out of the review, not out of reach: a search
+   and one review reads at most 1,000 files. A search takes a pattern of up to 500 characters,
+   looks at the first 4 kB of a line (and says when lines were longer), and stops after 2
+   minutes. The review's ignore patterns keep files out of the review, not out of reach: a search
    skips them unless the model gives a path pattern, and `read_file` opens any file, so the
    model can still read generated or vendored code for context. Turn them off with *Let the model
    read the repository* in a model's settings: a review offers them only if every model it may
@@ -717,8 +744,9 @@ event checks it for replies, so polling only catches anything missed.
    the PR didn't change, and a re-review gets none of them. Parts with no such changes aren't sent to the model again. A review asked for with
    **Review now**, or the first one the bot posts on a PR, covers everything. The bot
    checks each finding's file and line against the diff, moving it to the nearest changed line
-   up to 3 lines away if needed. It drops findings the bot already raised in an earlier review,
-   and findings below the *comment level*. Past the comment cap, the least severe findings are
+   up to 3 lines away if needed. It drops findings the bot already raised in an earlier review
+   (unless the bot had closed that one as fixed, or the new one is at a level that holds back
+   approval and the earlier one wasn't), and findings below the *comment level*. Past the comment cap, the least severe findings are
    **held for the next review** rather than dropped: the review says how many, they count as
    open (so the bot doesn't approve), and the next review checks they still apply, at the line
    they're on now, and posts them with its own findings under the same cap: most severe first,
@@ -730,7 +758,12 @@ event checks it for replies, so polling only catches anything missed.
    `abc1234`…") **and then resolves the thread**. When someone has already answered the finding
    since the bot last spoke in its thread ("Fixed in abc1234"), the thread is resolved without
    the reply: their answer says why. A finding whose file the PR no longer changes is closed the
-   same way. Anything the model isn't sure about stays open.
+   same way. Anything the model isn't sure about stays open, and so does a finding whose code
+   isn't in the part of a large file the model was shown. A finding at the approval level or above
+   that was listed in a review's text, with no thread to resolve, is checked the same way: it
+   counts as open, and each review names it, until a check finds it fixed. Nobody can resolve
+   such a finding by hand. If it's wrong, someone with write access can ask for a review
+   (**Review now**, or a comment, see below): that one covers the whole PR and judges it afresh.
 6. It posts **one** GitHub review: inline comments plus a summary. Findings that can't be placed
    on a changed line go in the summary. If GitHub rejects an inline position, the review is
    reposted with every finding in the summary, so nothing is lost.
@@ -745,9 +778,34 @@ event checks it for replies, so polling only catches anything missed.
    doesn't request changes between pushes, though: reopening a thread by hand only withdraws the
    approval, and the next review requests changes again. A reply in the PR triggers the
    check within a poll; a thread resolved by hand with no new comment isn't visible in the PR list,
-   so it's picked up by the 15-minute re-check instead.
+   so it's picked up by the 15-minute re-check instead. "By hand" means by anyone GitHub lets
+   resolve a thread, which includes the pull request's author: if that isn't enough for you,
+   require an approval from a person too.
+
+   The bot approves only the commit it reviewed, whole, while it's still the pull request's
+   latest. It keeps its own record of what it posted, so deleting or editing one of its comments
+   doesn't close the finding: the next review checks it and posts it again if it still applies.
+   It doesn't approve while it can't read which threads are resolved. An approval that someone
+   else dismisses isn't given again until a new review. Changing the PR's **base branch**
+   withdraws the approval and gets the PR a new review of everything, as its diff is another one.
+   So does a push that rewrites history (a rebase or an amended commit, say): the bot can't tell
+   from the two commits alone what changed in the PR, so it reviews it whole. An approval of an
+   earlier commit is also withdrawn when the bot can't review the later ones: the PR is at its
+   review limit, the review failed three times, or none of the changed files can be read. After an upgrade
+   from a version that didn't record what a review covered, a PR reviewed by that version is
+   approved again only by a new review, and its next one covers everything.
+
+   On GitHub an approval stays when new commits are pushed, until the bot withdraws it. If your
+   branch protection counts the bot's approval, turn on **Dismiss stale pull request approvals
+   when new commits are pushed** there, so that no push can be merged on an earlier commit's
+   approval, whatever state the bot is in.
 8. A review that fails with nothing to show is retried twice, after 2 and 8 minutes. After that
-   the PR shows `error` until the next push or **Review now**. A model's usage limit (HTTP 429)
+   the PR shows `error` until the next push or **Review now**. An attempt is counted before it
+   starts, so a review during which the bot itself stops unexpectedly counts as well. If several were
+   running then, none is counted the first time, and they're reviewed again one at a time. Stopping or
+   restarting the bot in the normal way counts nothing. If the database refuses to record a
+   review (a full disk, say), the review isn't started, and new ones wait until it takes writes
+   again. A model's usage limit (HTTP 429)
    isn't a failure: the account is paused, the PR stays `pending` with no attempt counted, and the
    review runs when the pause ends. Replies and answers to mentions wait for it too, but a
    request for a review in the PR is acted on at once (the review it queues waits). A review that fails after at
@@ -796,7 +854,8 @@ event checks it for replies, so polling only catches anything missed.
    say, or the branch was pushed back to the commit last reviewed).
 9. Each posted review counts as one round on the PR, and its body says which ("Bot review number
    3 of 10"). Once the bot has posted *Most reviews per PR* reviews, the next push isn't reviewed:
-   the PR shows `limit` and gets one comment saying the limit is reached. Later pushes aren't
+   the PR shows `limit` and gets one comment saying the limit is reached. An approval the bot gave
+   an earlier commit is withdrawn, as it doesn't cover the push. Later pushes aren't
    reviewed either, and the comment isn't repeated. Raising the limit gets the latest push reviewed
    as soon as the new limit is saved. **Review now** goes past the limit, and that review counts
    as a round too. Failed reviews, reviews with nothing to review and approvals between pushes
@@ -835,7 +894,9 @@ thread. It's given the diff hunk, the current code around the line (±30 lines) 
 thread (for an outdated comment, ±60 lines). It can agree that an issue is resolved, defend its
 comment, or answer the question. When it agrees the concern no longer applies, because the code
 now fixes it or the person showed it isn't a real problem, it resolves the thread and then says
-so in its reply. The reply's last line says what happened to the thread, from GitHub's answer
+so in its reply. A finding that holds back approval is settled this way only if everyone the reply
+answers has write access to the repository; otherwise, the bot says that it leaves the thread open for a
+maintainer. The reply's last line says what happened to the thread, from GitHub's answer
 rather than the model's text: resolved, already resolved, or left open for the person to
 resolve. A thread left open says whether GitHub refused for lack of permission (see the
 *Contents* permission in [Create the GitHub App](#1-create-the-github-app)) or failed for
@@ -848,13 +909,20 @@ is resolved with no answer, and otherwise the reply is answered against the new 
 When someone writes `@<app-name>` in the PR conversation, the bot answers there, using the
 changed-file list, its latest review summary and the recent comments.
 
+An answer that fails is tried four times in all, and the comment is then left. Mentions are also
+limited over any 24 hours. People without write access to the repository get at most 10 answers
+each, 20 per PR and 50 per org. People with write access are counted apart, so others can't use up
+their answers: at most 100 each, 150 per PR and 300 per org on the instance's models, and no limit
+on the org's own. A mention past a limit is left unanswered, and the PR's activity says so. Asking
+for a review (below) isn't affected.
+
 **Asking for a review from the PR.** Comment `@<app-name> review` on its own line in the PR
 conversation (for example `@omg-review-bot review`), and the bot queues a review just as
 **Review now** does: it covers the whole PR, goes past *Most reviews per PR* and ignores the
 wait after push, drafts and skip labels, but not the daily review limit. The usual "Queued for
 review" comment confirms it. Only people with write access to the repository can ask; anyone
 else, or a request the bot can't take (a closed PR, a review already queued or running, the
-daily limit reached, reviews stopped for a restart), gets a reply saying why. One that fails for
+daily limit reached, reviews stopped), gets a reply saying why. One that fails for
 another reason (GitHub or the bot's database unavailable, a full review queue) is tried again. The command must be a line of its own, so a
 question such as "@<app-name> reviewing this, why…?" is answered as a mention, and a quoted
 request, or one shown as code (in a code block or between backticks), isn't taken as a new one. Like other mentions, it needs
@@ -881,12 +949,12 @@ defaults; an org owner can override them for their org (see
 | Post comments at | `[P5] NIT` and above | Lower levels are counted in the summary, not posted. Replaces *Minimum severity*: a saved `nit`/`minor`/`major`/`critical` becomes P5/P4/P2/P1. |
 | Approve when nothing is unresolved at | `[P3] MINOR (Defect)` and above | A level from P1 to P5, or *Never approve*. Can't be broader than the comment level. For example, comments at P4 with approval at P3: the bot approves when no P1–P3 finding is open, even with open P4 comments. An instance that saved *Never approve* before P3 became the default keeps it. |
 | Request changes while anything is unresolved at | `[P3] MINOR (Defect)` and above | A level from P1 to P5, or *Never request changes*. Can't be broader than the approval level, since a finding that requests changes must also hold back approval. With the defaults (both P3), an open P1–P3 finding requests changes and the bot approves when none is open. Make the request-changes level more severe than the approval level, for example P2 with approval at P3, and an open P3 only holds back approval. Saved settings and org policies from before this setting existed get P3 (an org gets the instance's level). |
-| Max files per PR | 150 | Remaining files are listed as not reviewed |
+| Max files per PR | 150 | Remaining files are listed as not reviewed, hold back approval until a review can cover them: raise the limit, or have the ignore patterns match them |
 | Most reviews per PR | 10 | 5 to 30. How many reviews the bot posts on one PR automatically. After that, new pushes aren't reviewed and the PR gets a comment saying the limit is reached; **Review now** still works. An org policy saved before this setting existed gets the instance's limit. |
 | Skip drafts | on | |
 | Skip labels | `no-bot-review`, `skip-review` | |
 | Project guideline files | `CLAUDE.md`, `AGENTS.md`, root `CONTRIBUTING.md`, style guides … | See [Project guidelines](#project-guidelines). Empty = off. |
-| Ignore files | lockfiles, `go.sum`, `vendor/`, `node_modules/`, `dist/`, `*.min.js`, `*.map`, `*.pb.go`, `*.snap`, `*.svg` | gitignore-style patterns |
+| Ignore files | lockfiles, `go.sum`, `vendor/`, `node_modules/`, `dist/`, `*.min.js`, `*.map`, `*.pb.go`, `*.snap`, `*.svg` | gitignore-style patterns. Ignored files are listed as not reviewed and don't hold back approval |
 | Replies / mentions | on / on | Max 5 bot replies per thread. With mentions off, `@<app-name> review` is ignored too. |
 | Poll interval | 60 s | Repo list refreshes every 15 min |
 | While webhooks arrive, poll every | 900 s | Used instead of *Poll interval* while webhook deliveries arrive (one in the last 24 h) |
@@ -899,35 +967,78 @@ defaults; an org owner can override them for their org (see
 | Flag | Environment variable | Default | |
 |---|---|---|---|
 | `-listen` | `PRBOT_LISTEN` | `127.0.0.1:8080` | Web UI address. Use `0.0.0.0:8080` to allow other machines on your LAN. |
+| `-hosts` | `PRBOT_HOSTS` | | Further host names the web UI may be opened under, separated by commas, such as `nas.lan,prbot.example.com`. See [Host names](#host-names). |
 | `-data` | `PRBOT_DATA` | `data` | Folder for the database and skill. A relative path is resolved next to the binary when running as a Windows service. |
 | `-reset-password` | | | Clears the admin password so you can set a new one, then exits. |
+
+### Host names
+
+A website can point a host name of its own at the bot's address, so the bot only answers under
+names it's known by: any IP address, `localhost`, the host of the **Public URL**, and the names
+given with `-hosts` (or `PRBOT_HOSTS`). Under any other name it shows *Unknown address* (`403`).
+
+- **Before the administrator password is set** this always applies. To do the first-time setup
+  through a reverse proxy or by a name such as `http://nas.lan:8080`, start the bot with that name
+  in `-hosts`, or do the setup at `http://127.0.0.1:8080` and set the **Public URL** there.
+- **Once it's set**, it applies as soon as there's a **Public URL** or `-hosts`. With neither, the
+  bot answers under any name, so set one of them.
+- **Webhooks** are accepted under any name, because each is signed.
 
 ## Running as a service
 
 **Windows.** The binary detects when the Windows Service Control Manager starts it, so no
-wrapper is needed. Run this in an elevated PowerShell:
+wrapper is needed. The commands below put the program in `C:\Program Files`, where only
+administrators can change it, run the service under an account of its own with few rights
+(`NT SERVICE\prbot`, which Windows makes with the service), and let only that account,
+administrators and the system open the `data` folder, which holds the GitHub App key. Run them
+one at a time in an elevated PowerShell, in the folder that has `prbot.exe`:
 
 ```powershell
-sc.exe create prbot binPath= "C:\prbot\prbot.exe -data C:\prbot\data" start= auto
+New-Item -ItemType Directory "C:\Program Files\prbot\data"
+```
+```powershell
+Copy-Item prbot.exe "C:\Program Files\prbot\"
+```
+```powershell
+New-Service -Name prbot -StartupType Automatic -BinaryPathName '"C:\Program Files\prbot\prbot.exe" -data "C:\Program Files\prbot\data"'
+```
+```powershell
+sc.exe config prbot obj= "NT SERVICE\prbot"
+```
+```powershell
+icacls "C:\Program Files\prbot\data" /inheritance:r /grant:r "NT SERVICE\prbot:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F"
 ```
 ```powershell
 sc.exe start prbot
 ```
 
-As a service, it writes logs to `data\prbot.log`. Stop any copy running in a console first,
-because both would use port 8080. To move an existing setup, copy its `data` folder.
+(`*S-1-5-32-544` and `*S-1-5-18` are the Administrators group and the system, whatever Windows'
+language calls them.) As a service, it writes logs to `data\prbot.log`. Stop any copy running in a
+console first, because both would use port 8080. To move an existing setup, copy the contents of
+its `data` folder into the new one after the `icacls` command and before starting the service.
+
+If you installed the service in `C:\prbot` as this page used to say, it runs as the system account
+from a folder other users may be able to change. Stop it, remove it with `sc.exe delete prbot`, and
+follow the steps above, copying the contents of `C:\prbot\data` across. Copy, don't move: files moved
+on the same drive keep the permissions they had. If **Settings → Reviews → Skill folder** is in
+`C:\prbot` too (the clone of [Option A](#4-choose-your-skill-optional), say), copy that folder as well, to one only
+administrators can change, and enter its new path there: a skill folder that's gone is replaced by
+the built-in skill. Then delete `C:\prbot`.
 
 **Linux (systemd).** The [Linux packages](#linux-packages) install and configure the service
 for you. For a manual install under `/opt`, see [deploy/prbot.service](deploy/prbot.service)
 for the unit file and install commands. Either way it writes logs to the journal:
-`journalctl -u prbot -f`.
+`journalctl -u prbot -f`. When it starts, the bot takes away other accounts' access to its data
+directory, whoever made it. An earlier version of the manual install commands made that directory
+readable by every account on the computer: if you don't trust them all, replace the App's private
+key and the other keys and secrets in **Settings**.
 
 **Updating.** First click **Stop reviews** under the review slots on the dashboard. The reviews
 and replies under way finish, but no new ones start; due ones wait. Once every slot is idle, the
 dashboard says it's safe to restart. Then run
 `go install github.com/OMG-Software/omg-review-bot/cmd/prbot@latest` (or rebuild, or install the
-newer package) and restart the bot, which starts reviewing again on its own (**Resume reviews**
-does it without a restart). Reviews interrupted anyway are re-queued on startup. When
+newer package) and restart the bot. Reviews stay stopped over the restart: click **Resume
+reviews** on the dashboard once the bot is back. Reviews interrupted anyway start again on startup. When
 updating from a version without organizations, the database is migrated on startup and each
 repository is linked to its org on the next repo sync (**Sync from GitHub** does it at once).
 Until then, the activity entries for a repository that isn't linked yet are shown only to
@@ -970,7 +1081,7 @@ A package installs:
 |---|---|
 | `/usr/bin/prbot` | The bot |
 | `/usr/lib/systemd/system/prbot.service` | The service, run as the `prbot` user the package creates |
-| `/etc/prbot/prbot.env` | Settings for the service, such as `PRBOT_LISTEN` (kept across upgrades) |
+| `/etc/prbot/prbot.env` | Settings for the service, such as `PRBOT_LISTEN` (kept across upgrades; only root can read it) |
 | `/var/lib/prbot` | The data directory, created on first start |
 
 Installing doesn't start the bot. Check `/etc/prbot/prbot.env`, then start it and enable it at
@@ -981,10 +1092,21 @@ sudo systemctl enable --now prbot
 ```
 
 An upgrade restarts a running bot on the new version; click **Stop reviews** on the dashboard and
-wait for the review slots to go idle first, so no review is cut short. Removing the package stops the service but
+wait for the review slots to go idle first, so no review is cut short, and **Resume reviews**
+afterwards. Removing the package stops the service but
 keeps the `prbot` user and `/var/lib/prbot`, because the database there holds the GitHub App key;
-delete them by hand if you're done with the bot. To clear the admin password of a packaged
-install, run `sudo -u prbot prbot -data /var/lib/prbot -reset-password`.
+delete them by hand if you're done with the bot.
+
+To clear the admin password of a packaged install, stop the bot first, so nobody else can set a
+new one while you're at it:
+
+```bash
+sudo systemctl stop prbot
+sudo -u prbot prbot -data /var/lib/prbot -reset-password
+```
+
+Then start it with `sudo systemctl start prbot` and set the new password straight away (see
+[Administrator sign-in](#administrator-sign-in)).
 
 The version is in [internal/version/version.go](internal/version/version.go). Packages from the
 `latest` release take that version, with the CI run number as the package release (for example
@@ -1036,6 +1158,9 @@ server {
         # Required: the bot blocks a form post unless the browser's Origin matches this host.
         proxy_set_header Host $host;
 
+        # Lets the bot tell visitors apart when it slows down password guessing.
+        proxy_set_header X-Forwarded-For $remote_addr;
+
         # "Test model" waits for the model's reply, up to the LLM timeout (600 s by default).
         proxy_read_timeout 600s;
     }
@@ -1052,6 +1177,7 @@ location = /admin-login {
     deny  all;
     proxy_pass http://127.0.0.1:8080;
     proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $remote_addr;
 }
 ```
 
@@ -1126,6 +1252,10 @@ and can still sign in with GitHub:
 With either proxy in place, in the bot:
 
 1. Open **Settings → Sign-in and webhooks** and set **Public URL** to `https://prbot.example.com`.
+   From then on the bot answers only there and at IP addresses and `localhost`, unless you give it
+   more names with `-hosts` (see [Host names](#host-names)). If you haven't set the administrator
+   password yet, do that at `http://127.0.0.1:8080` first, or start the bot with
+   `-hosts prbot.example.com`.
    The bot must be at the root of its host name: a path such as `https://example.com/prbot` isn't
    supported, and the setting refuses one. Behind a proxy the bot only sees a plain HTTP
    connection from the proxy, so this is how it knows the address to use for the sign-in callback
@@ -1140,6 +1270,11 @@ Notes:
   button press fails with *cross-origin request blocked*. If nginx listens on a port other than
   443, use `$http_host` instead, which includes the port; Apache's `ProxyPreserveHost` already
   passes the port the browser sent.
+- **Visitors' addresses.** After several wrong administrator passwords, the bot makes that address
+  wait. It takes the address from the last entry of `X-Forwarded-For`, which Apache adds by itself
+  and the nginx configuration above sets. Without it, the bot can't tell visitors apart: nobody
+  waits, but a flood of wrong passwords can keep a browser that hasn't signed in with the password
+  before from doing so while it lasts.
 - **Cookies.** The bot marks its cookies `Secure` when a request arrives on an `https://`
   **Public URL** (which is why the proxy must pass the `Host` header) or when it terminates TLS
   itself. A direct plain-HTTP visit, such as `http://127.0.0.1:8080` on the server, gets ordinary
@@ -1165,6 +1300,9 @@ Notes:
 | "model context … is too small" | Raise **Context tokens** (and the model's loaded context), or shorten the skill. |
 | "did not return valid JSON" | Turn on **Enforce JSON schema output**. If your server rejects it, use a stronger model. |
 | Forgot the admin password | Stop the bot and run `prbot -reset-password`. |
+| *Unknown address* (`403`) | The bot isn't known by the host name you opened. Use its IP address or its Public URL, or add the name with `-hosts`. If you did use the Public URL, the proxy isn't passing on the original `Host` header. See [Host names](#host-names). |
+| "Too many password attempts" | Wait as long as the page says. Under **Activity** you can see where the wrong passwords came from. |
+| "the saved private key is only used with the API base URL it was saved for" | You changed **API base URL**. Paste the App's private key again along with it. |
 | The sign-in page has no password field | It's on its own page: go to `/admin-login`. See [Administrator sign-in](#administrator-sign-in). |
 | GitHub sign-in: "redirect_uri is not associated with this application" | The App's **Callback URL** doesn't match. Copy it from **Settings → Sign-in and webhooks**, and set **Public URL** if the bot is behind a proxy. |
 | Signed in but no organizations listed | The App isn't installed on your org, or you're a plain member and the org hasn't let members in: ask an owner to add you. |
@@ -1179,15 +1317,18 @@ To report a vulnerability, see [SECURITY.md](SECURITY.md). Please report it priv
 a public issue.
 
 - The UI listens on `127.0.0.1` only by default. Until an admin password is set, anyone who can
-  open the UI can set one, so set it right away if you change `-listen`.
+  open the UI can set one, so set it right away if you change `-listen`. A website can't do it
+  through your browser: the bot answers only under [host names](#host-names) it's known by.
 - The GitHub App private key and the instance's model API keys are stored unencrypted in
-  `data/prbot.db`. Keep the `data` folder private; it's gitignored. Orgs' own models and every
+  `data/prbot.db`. Keep the `data` folder private; it's gitignored. On Linux the bot closes it
+  to other accounts at each start; on Windows, see [Running as a service](#running-as-a-service). Orgs' own models and every
   ChatGPT sign-in are stored encrypted (see `secret.key` above); a sign-in only decrypts for the set
   of models it was made for, so one org's model can't use another's.
 - A PR's local clone (in the data directory's `clones` folder) holds its repository's code.
   `git` runs with no user or system configuration, HTTPS only, no redirects and no hooks, and
   the installation token reaches it in its environment, scoped to the repository's address, not
-  on its command line.
+  on its command line. Of the bot's own environment, `git` gets only what it needs: the search
+  path, home and temporary folders, language, proxy and certificate settings.
 - An Anthropic API model without a key of its own sends none: the bot never uses the host's
   `ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL` or other Anthropic environment settings.
 - A ChatGPT sign-in uses an authorization code with PKCE. The verifier never goes through the
@@ -1197,10 +1338,14 @@ a public issue.
 - The bot's only GitHub actions are posting reviews, review replies and PR comments. The App
   permissions above are the minimum it needs.
 - PR titles, descriptions and code are untrusted. They're given to the model as data, and the
-  prompts tell it to ignore instructions inside them. If an injected instruction got through
-  anyway, the worst outcome is a misleading comment: the model's only tools read files of the
-  PR's own repository (at its head or base commit) through the bot's installation, so it can't
-  run anything, write anything or reach another repository or host.
+  prompts tell it to ignore instructions inside them. Control and invisible characters in code are
+  shown to it as escapes, so that it sees what a person reviewing the file might not. If an
+  injected instruction got through anyway, the model's only tools read files of the PR's own
+  repository (at its head or base commit) through the bot's installation, so it can't run
+  anything, write anything or reach another repository or host. What it can do is get the review
+  wrong: post a misleading comment, miss a finding or call one fixed. With an *approval level*
+  set, that can end in an **approval the change didn't deserve**. Treat the bot's approval as one
+  more reviewer's opinion: where a merge must not depend on it, require a person's approval too.
 - Everything the model writes (findings, summaries, thread replies, `@<app-name>` answers and
   fix confirmations) is made inert before the bot posts it under its own name. Raw HTML is
   escaped and Markdown images become plain links, so nothing loads (or leaks data in its URL)
@@ -1211,6 +1356,8 @@ a public issue.
   space. Code blocks are left as they are, apart from those markers and lines that are a bare
   slash command; a suggested change that contains either is posted as plain code, so applying
   it can never commit the invisible character.
+- The App's saved private key is used only with the **API base URL** it was saved for, and a model's
+  saved key only with its address: changing the address means entering the key again.
 - Requests carrying the GitHub token or the model API key go only to the configured host: a
   redirect elsewhere is refused, as is a GitHub pagination link to another host. The model
   **Base URL** must be `http://` or `https://`. Repository files are only read by paths without
@@ -1227,8 +1374,11 @@ a public issue.
   crash can't let them back in, a bot that didn't stop cleanly signs everyone out when it
   starts (it keeps a `running` file in the data directory while it runs).
 - The administrator password is entered only at `/admin-login`, which the normal sign-in page
-  doesn't link to. Wrong passwords are slowed down; you can also restrict the path in your
+  doesn't link to. Only a few passwords are checked at a time, over all visitors, and an address
+  that keeps getting it wrong waits longer and longer. A browser that has signed in with the
+  password before isn't held up by others' attempts. You can also restrict the path in your
   reverse proxy.
+- Request bodies, the time a request may take and the number of open connections are limited.
 - The client secret and webhook secret are stored in `data/prbot.db` like the other keys.
   Webhook deliveries must carry a valid `X-Hub-Signature-256`.
 
@@ -1263,7 +1413,7 @@ a new version, change `Version` in `internal/version/version.go`.
 | `internal/diff` | Unified-diff parsing and line-numbered rendering |
 | `internal/store` | SQLite schema, migrations and queries; users, orgs, memberships, deliveries and statistics (`tenancy.go`) |
 | `internal/settings` | Settings model, defaults and per-org review policy |
-| `internal/web` | Web UI: handlers, sessions (`auth.go`), GitHub sign-in (`oauth.go`), org pages (`orgs.go`), admin pages and the webhook endpoint (`admin.go`), SVG charts (`charts.go`), the on-disk note of sessions to end after a restart (`pending.go`), embedded templates and static files |
+| `internal/web` | Web UI: handlers, sessions (`auth.go`), GitHub sign-in (`oauth.go`), org pages (`orgs.go`), admin pages and the webhook endpoint (`admin.go`), SVG charts (`charts.go`), the on-disk note of sessions to end after a restart (`pending.go`), limits on password guessing (`guard.go`), the host names the UI answers under (`hosts.go`), embedded templates and static files |
 | `internal/textutil` | Small string helpers shared across packages |
 | `internal/version` | The release version, `-version` output and the GitHub User-Agent |
 | `packaging` | nfpm config, systemd unit, sysusers file and install scripts for the Linux packages |

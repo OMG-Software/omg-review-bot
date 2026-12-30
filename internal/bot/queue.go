@@ -2,6 +2,7 @@ package bot
 
 import (
 	"cmp"
+	"maps"
 	"slices"
 	"time"
 )
@@ -33,9 +34,10 @@ const (
 )
 
 // Queue returns the waiting jobs, in the order they're expected to run: the
-// one they were queued in, except that jobs held for an organization or a PR
-// keep the order they're held in. It's only what's expected: a job that waits
-// for its PR or its organization can be overtaken by those behind it.
+// organization with the fewest jobs running, or ahead in the queue, goes first
+// (see takeHeld), and each one's jobs keep the order they're held or were
+// queued in. It's only what's expected: which running jobs end first isn't
+// known, and a job that waits for its PR can be overtaken by those behind it.
 func (b *Bot) Queue() []QueuedJob {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -44,10 +46,15 @@ func (b *Bot) Queue() []QueuedJob {
 		wait QueueWait
 	}
 	// Each list is in the order its jobs run in. The lists are then merged,
-	// taking the one whose first job was queued earliest.
-	var lists [][]waiting
+	// taking the one whose organization has the fewest jobs ahead or, between
+	// equals, whose first job was queued earliest.
+	type list struct {
+		org  int64
+		jobs []waiting
+	}
+	var lists []list
 	listed := map[string]bool{}
-	add := func(jobs []job, wait QueueWait) {
+	add := func(org int64, jobs []job, wait QueueWait) {
 		var l []waiting
 		for _, j := range jobs {
 			if _, ok := b.queued[j.key()]; ok && !listed[j.key()] {
@@ -56,40 +63,47 @@ func (b *Bot) Queue() []QueuedJob {
 			}
 		}
 		if len(l) > 0 {
-			lists = append(lists, l)
+			lists = append(lists, list{org, l})
 		}
 	}
 	for _, jobs := range b.active {
-		add(jobs, WaitPR)
+		if len(jobs) > 0 {
+			add(jobs[0].org, jobs, WaitPR)
+		}
 	}
 	for org, jobs := range b.orgHeld {
-		wait := WaitSlot // handed back by a worker (see handBack)
+		wait := WaitSlot
 		if org != 0 && b.orgBusy[org] >= b.orgLimit {
 			wait = WaitShare
 		}
-		add(jobs, wait)
+		add(org, jobs, wait)
 	}
-	var rest []waiting // still in the channel, or taken by a worker about to start it
+	rest := map[int64][]waiting{} // still in the channel, or taken by a worker about to start it
 	for k := range b.queued {
 		if !listed[k] {
-			rest = append(rest, waiting{k, WaitSlot})
+			rest[b.queuedFor[k]] = append(rest[b.queuedFor[k]], waiting{k, WaitSlot})
 		}
 	}
 	turn := func(a, c waiting) int { return cmp.Compare(b.queuedAt[a.key].n, b.queuedAt[c.key].n) }
-	slices.SortFunc(rest, turn)
-	if len(rest) > 0 {
-		lists = append(lists, rest)
+	for org, l := range rest {
+		slices.SortFunc(l, turn)
+		lists = append(lists, list{org, l})
 	}
+	ahead := maps.Clone(b.orgBusy)
 	out := make([]QueuedJob, 0, len(b.queued))
 	for len(lists) > 0 {
 		next := 0
 		for i := range lists {
-			if turn(lists[i][0], lists[next][0]) < 0 {
+			if cmp.Or(cmp.Compare(ahead[lists[i].org], ahead[lists[next].org]), turn(lists[i].jobs[0], lists[next].jobs[0])) < 0 {
 				next = i
 			}
 		}
-		w := lists[next][0]
-		if lists[next] = lists[next][1:]; len(lists[next]) == 0 {
+		l := &lists[next]
+		w := l.jobs[0]
+		if l.org != 0 {
+			ahead[l.org]++
+		}
+		if l.jobs = l.jobs[1:]; len(l.jobs) == 0 {
 			lists = slices.Delete(lists, next, next+1)
 		}
 		j := b.queued[w.key]

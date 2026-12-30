@@ -4,7 +4,9 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"maps"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -21,7 +23,30 @@ func newProgressBot(t *testing.T) *Bot {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
-	return New(st, t.TempDir(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	return newTestBot(t, st, t.TempDir())
+}
+
+// newTestBot is New for a test. The queued comments are posted in the
+// background, so as the test ends it waits for those under way: one that is
+// still reading the database then would write to the test's directory while
+// it's being removed.
+func newTestBot(t *testing.T, st *store.Store, dir string) *Bot {
+	t.Helper()
+	b := New(st, dir, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	t.Cleanup(func() {
+		b.mu.Lock()
+		notices := slices.Collect(maps.Values(b.notices))
+		b.mu.Unlock()
+		timeout := time.After(10 * time.Second)
+		for _, qn := range notices {
+			select {
+			case <-qn.done:
+			case <-timeout:
+				return
+			}
+		}
+	})
+	return b
 }
 
 func slotCtx(slot int) context.Context {

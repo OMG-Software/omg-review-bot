@@ -25,25 +25,35 @@ var special = []netip.Prefix{
 	netip.MustParsePrefix("100.64.0.0/10"),   // NOSONAR: carrier-grade NAT (shared address space)
 	netip.MustParsePrefix("192.0.0.0/24"),    // NOSONAR: IETF protocol assignments
 	netip.MustParsePrefix("192.0.2.0/24"),    // NOSONAR: documentation
+	netip.MustParsePrefix("192.88.99.0/24"),  // NOSONAR: 6to4 relays (deprecated)
 	netip.MustParsePrefix("198.18.0.0/15"),   // NOSONAR: benchmarking
 	netip.MustParsePrefix("198.51.100.0/24"), // NOSONAR: documentation
 	netip.MustParsePrefix("203.0.113.0/24"),  // NOSONAR: documentation
 	netip.MustParsePrefix("240.0.0.0/4"),     // NOSONAR: reserved, and broadcast
-	netip.MustParsePrefix("100::/64"),        // NOSONAR: discard-only
-	netip.MustParsePrefix("2001:2::/48"),     // NOSONAR: benchmarking
-	netip.MustParsePrefix("fec0::/10"),       // NOSONAR: site-local (deprecated, may still route locally)
-	netip.MustParsePrefix("64:ff9b::/96"),    // NOSONAR: NAT64: can map to any IPv4 address, private ones included
-	netip.MustParsePrefix("64:ff9b:1::/48"),  // NOSONAR: local-use NAT64
+	netip.MustParsePrefix("2001::/23"),       // NOSONAR: IETF protocol assignments, Teredo (embeds an IPv4 address) among them
 	netip.MustParsePrefix("2001:db8::/32"),   // NOSONAR: documentation
 	netip.MustParsePrefix("2002::/16"),       // NOSONAR: 6to4: embeds an IPv4 address
-	netip.MustParsePrefix("2001::/32"),       // NOSONAR: Teredo: embeds an IPv4 address
+	netip.MustParsePrefix("3fff::/20"),       // NOSONAR: documentation
 }
+
+// global6 is the only part of IPv6 that public unicast addresses come from.
+// Outside it are, among others, site-local addresses and the NAT64 and other
+// ranges that can stand for any IPv4 address, private ones included.
+var global6 = netip.MustParsePrefix("2000::/3") // NOSONAR: a range, not a host
 
 // PublicIP reports whether a is a public unicast address.
 func PublicIP(a netip.Addr) bool {
+	// A zone names one of this machine's network interfaces, which no public
+	// address needs, and no prefix below contains an address that has one.
+	if a.Zone() != "" {
+		return false
+	}
 	a = a.Unmap()
 	if !a.IsValid() || !a.IsGlobalUnicast() || a.IsPrivate() || a.IsLoopback() ||
 		a.IsLinkLocalUnicast() || a.IsInterfaceLocalMulticast() || a.IsMulticast() || a.IsUnspecified() {
+		return false
+	}
+	if a.Is6() && !global6.Contains(a) {
 		return false
 	}
 	for _, p := range special {
@@ -54,21 +64,52 @@ func PublicIP(a netip.Addr) bool {
 	return true
 }
 
+// ParseURL parses raw, a model server's address. One with a user name or
+// password in it is refused, and none is in the error, which can be shown to
+// people who may not see the settings.
+func ParseURL(raw string) (*url.URL, error) {
+	u, err := url.Parse(raw)
+	switch {
+	case err != nil && strings.Contains(raw, "@"):
+		// The parser's reason can quote part of a password.
+		return nil, fmt.Errorf("%q isn't a valid address", WithoutUser(raw))
+	case err != nil:
+		return nil, fmt.Errorf("%q isn't a valid address: %w", raw, err)
+	case u.User != nil:
+		return nil, fmt.Errorf("%q can't have a user name or password in it; put the key in the API key field", WithoutUser(raw))
+	}
+	return u, nil
+}
+
+// WithoutUser is an address to show in a message, without a user name or
+// password. It also works for one that doesn't parse, so it removes
+// everything up to the last @, even one that is part of the path.
+func WithoutUser(raw string) string {
+	at := strings.LastIndex(raw, "@")
+	if at < 0 {
+		return raw
+	}
+	// Only a scheme that is one is kept: "name:pass://word@host" has none.
+	if scheme, _, ok := strings.Cut(raw[:at], "://"); ok && (scheme == "https" || scheme == "http") {
+		return scheme + "://" + raw[at+1:]
+	}
+	return raw[at+1:]
+}
+
 // CheckURL reports what's wrong with raw as the address of an organization's
 // own model server: it must be https, and its host must not name the bot's
 // own machine or network. A host name is checked again, once resolved, when
 // it's connected to (see Dialer): what it resolves to can change.
 func CheckURL(raw string) error {
-	u, err := url.Parse(strings.TrimSpace(raw))
+	u, err := ParseURL(strings.TrimSpace(raw))
+	raw = WithoutUser(raw) // "name:password@host" parses, as no host at all
 	switch {
 	case err != nil:
-		return fmt.Errorf("%q isn't a valid address: %w", raw, err)
+		return err
 	case u.Scheme != "https":
 		return fmt.Errorf("%q must start with https://", raw)
 	case u.Host == "" || u.Hostname() == "":
 		return fmt.Errorf("%q has no host name", raw)
-	case u.User != nil:
-		return fmt.Errorf("%q can't have a user name in it; put the key in the API key field", raw)
 	}
 	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
 	if a, err := netip.ParseAddr(host); err == nil {

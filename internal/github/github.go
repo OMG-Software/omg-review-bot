@@ -44,6 +44,9 @@ type User struct {
 type Installation struct {
 	ID      int64 `json:"id"`
 	Account User  `json:"account"`
+	// SuspendedAt is when the installation was suspended (nil: it isn't).
+	// GitHub gives out no token for a suspended one.
+	SuspendedAt *time.Time `json:"suspended_at"`
 }
 
 type AppInfo struct {
@@ -90,6 +93,7 @@ type PRFile struct {
 	Deletions        int    `json:"deletions"`
 	Patch            string `json:"patch"`
 	PreviousFilename string `json:"previous_filename"`
+	SHA              string `json:"sha"` // of its contents (the git blob)
 	// NoDiff says why the file has no patch, when the bot found out
 	// (it is binary, say); GitHub's own response never sets it.
 	NoDiff string `json:"-"`
@@ -117,6 +121,11 @@ func (c *ReviewComment) AnyLine() int {
 		return *c.OriginalLine
 	}
 	return 0
+}
+
+// On reports whether the comment was made on line, or is on it now.
+func (c *ReviewComment) On(line int) bool {
+	return c.Line != nil && *c.Line == line || c.OriginalLine != nil && *c.OriginalLine == line
 }
 
 type IssueComment struct {
@@ -154,7 +163,9 @@ type Review struct {
 type ReviewThread struct {
 	ID            string // GraphQL node ID, used to resolve the thread
 	IsResolved    bool
-	RootCommentID int64 // REST ID of the thread's first comment
+	RootCommentID int64  // REST ID of the thread's first comment
+	RootAuthor    string // who wrote it ("" if unknown); an App's login has no "[bot]" here
+	ResolvedBy    string // who resolved it, written likewise ("" if open or unknown)
 }
 
 // ---------- errors ----------
@@ -389,6 +400,16 @@ func (a *App) Installations(ctx context.Context) ([]Installation, error) {
 	return all, nil
 }
 
+// GetInstallation returns one installation of the App. If it's gone, the
+// error's status is 404 (see IsStatus).
+func (a *App) GetInstallation(ctx context.Context, id int64) (*Installation, error) {
+	var in Installation
+	if _, err := a.appCall(ctx, http.MethodGet, fmt.Sprintf("/app/installations/%d", id), &in); err != nil {
+		return nil, err
+	}
+	return &in, nil
+}
+
 // token returns a cached installation token, minting a new one shortly before expiry.
 func (a *App) token(ctx context.Context, inst int64) (string, error) {
 	a.mu.Lock()
@@ -554,9 +575,17 @@ func (c *Client) Pull(ctx context.Context, fullName string, number int) (*PullRe
 	return &pr, nil
 }
 
+// maxPullFiles is the most files GitHub lists for a pull request.
+const maxPullFiles = 3000
+
+// PullFiles lists a pull request's files, as far as GitHub does (see FilesCut).
 func (c *Client) PullFiles(ctx context.Context, fullName string, number int) ([]PRFile, error) {
-	return list[PRFile](ctx, c, fmt.Sprintf("/repos/%s/pulls/%d/files?per_page=100", fullName, number), 3000)
+	return list[PRFile](ctx, c, fmt.Sprintf("/repos/%s/pulls/%d/files?per_page=100", fullName, number), maxPullFiles)
 }
+
+// FilesCut reports whether a list from PullFiles is as long as GitHub's lists
+// get, so the pull request may change files that aren't in it.
+func FilesCut(files []PRFile) bool { return len(files) >= maxPullFiles }
 
 func (c *Client) ReviewComments(ctx context.Context, fullName string, number int) ([]ReviewComment, error) {
 	return list[ReviewComment](ctx, c, fmt.Sprintf("/repos/%s/pulls/%d/comments?per_page=100", fullName, number), 0)
@@ -653,17 +682,34 @@ type CompareFile struct {
 	Patch            string `json:"patch"`
 }
 
-// CompareFiles lists the files changed between base and head, with renames.
+// ErrNotAncestor means that the first commit of a comparison isn't in the
+// history of the second (after a force push, say). GitHub compares from where
+// the two histories meet, so its list lacks what only the first commit had.
+var ErrNotAncestor = errors.New("the earlier commit isn't an ancestor of the later one, so the comparison may lack changes")
+
+// ErrTooManyFiles means that a comparison lists as many files as GitHub ever
+// does, so there may be more.
+var ErrTooManyFiles = errors.New("comparison lists 300 files, so it may be incomplete")
+
+// CompareFiles lists the files changed between the commits base and head,
+// with renames. It fails with ErrNotAncestor unless head descends from base:
+// only then does the list have every difference between the two.
 func (c *Client) CompareFiles(ctx context.Context, fullName, base, head string) ([]CompareFile, error) {
 	var r struct {
+		MergeBase struct {
+			SHA string `json:"sha"`
+		} `json:"merge_base_commit"`
 		Files []CompareFile `json:"files"`
 	}
 	path := fmt.Sprintf("/repos/%s/compare/%s...%s", fullName, url.PathEscape(base), url.PathEscape(head))
 	if _, err := c.do(ctx, http.MethodGet, path, nil, nil, &r); err != nil {
 		return nil, err
 	}
+	if !strings.EqualFold(r.MergeBase.SHA, base) {
+		return nil, ErrNotAncestor
+	}
 	if len(r.Files) >= 300 {
-		return nil, errors.New("comparison lists 300 files, so it may be incomplete") // GitHub's cap
+		return nil, ErrTooManyFiles
 	}
 	return r.Files, nil
 }
@@ -697,10 +743,12 @@ func (c *Client) TreePaths(ctx context.Context, fullName, ref string) (paths []s
 	return paths, truncated, err
 }
 
-// TreeFile is a file in a repository's tree, and its size in bytes.
+// TreeFile is a file in a repository's tree, its size in bytes, and the SHA of
+// its contents (the git blob).
 type TreeFile struct {
 	Path string
 	Size int
+	SHA  string
 }
 
 // TreeFiles is TreePaths with each file's size.
@@ -710,6 +758,7 @@ func (c *Client) TreeFiles(ctx context.Context, fullName, ref string) (files []T
 			Path string `json:"path"`
 			Type string `json:"type"`
 			Size int    `json:"size"`
+			SHA  string `json:"sha"`
 		} `json:"tree"`
 		Truncated bool `json:"truncated"`
 	}
@@ -719,7 +768,7 @@ func (c *Client) TreeFiles(ctx context.Context, fullName, ref string) (files []T
 	}
 	for _, e := range r.Tree {
 		if e.Type == "blob" {
-			files = append(files, TreeFile{Path: e.Path, Size: e.Size})
+			files = append(files, TreeFile{Path: e.Path, Size: e.Size, SHA: e.SHA})
 		}
 	}
 	return files, r.Truncated, nil
@@ -757,10 +806,11 @@ const threadsQuery = `query($owner:String!,$name:String!,$number:Int!,$cursor:St
   repository(owner:$owner,name:$name){pullRequest(number:$number){
     reviewThreads(first:100,after:$cursor){
       pageInfo{hasNextPage endCursor}
-      nodes{id isResolved comments(first:1){nodes{databaseId}}}
+      nodes{id isResolved resolvedBy{login} comments(first:1){nodes{databaseId author{login}}}}
     }}}}`
 
-// ReviewThreads returns the resolution state of every inline review thread.
+// ReviewThreads returns the resolution state of every inline review thread,
+// or an error if it can't read them all.
 func (c *Client) ReviewThreads(ctx context.Context, fullName string, number int) ([]ReviewThread, error) {
 	owner, name, ok := strings.Cut(fullName, "/")
 	if !ok {
@@ -780,9 +830,15 @@ func (c *Client) ReviewThreads(ctx context.Context, fullName string, number int)
 						Nodes []struct {
 							ID         string `json:"id"`
 							IsResolved bool   `json:"isResolved"`
-							Comments   struct {
+							ResolvedBy struct {
+								Login string `json:"login"`
+							} `json:"resolvedBy"`
+							Comments struct {
 								Nodes []struct {
 									DatabaseID int64 `json:"databaseId"`
+									Author     struct {
+										Login string `json:"login"`
+									} `json:"author"`
 								} `json:"nodes"`
 							} `json:"comments"`
 						} `json:"nodes"`
@@ -795,18 +851,18 @@ func (c *Client) ReviewThreads(ctx context.Context, fullName string, number int)
 		}
 		rt := r.Repository.PullRequest.ReviewThreads
 		for _, n := range rt.Nodes {
-			t := ReviewThread{ID: n.ID, IsResolved: n.IsResolved}
+			t := ReviewThread{ID: n.ID, IsResolved: n.IsResolved, ResolvedBy: n.ResolvedBy.Login}
 			if len(n.Comments.Nodes) > 0 {
-				t.RootCommentID = n.Comments.Nodes[0].DatabaseID
+				t.RootCommentID, t.RootAuthor = n.Comments.Nodes[0].DatabaseID, n.Comments.Nodes[0].Author.Login
 			}
 			out = append(out, t)
 		}
 		if !rt.PageInfo.HasNextPage {
-			break
+			return out, nil
 		}
 		vars["cursor"] = rt.PageInfo.EndCursor
 	}
-	return out, nil
+	return nil, errors.New("the pull request has too many review threads to read")
 }
 
 // ErrThreadAccess means GitHub refused to resolve a review thread because the

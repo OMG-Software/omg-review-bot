@@ -1,6 +1,6 @@
 module github.com/OMG-Software/omg-review-bot/packaging/tools
 
-go 1.27.4
+go 1.27.5
 
 tool github.com/goreleaser/nfpm/v2/cmd/nfpm
 

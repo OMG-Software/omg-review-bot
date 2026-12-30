@@ -329,3 +329,79 @@ func TestModelMaximums(t *testing.T) {
 		t.Errorf("limits probe = %+v (%v)", out, err)
 	}
 }
+
+// TestModelProbesAreBounded: only so many model tests run at once for one
+// organization, and for all of them together; the rest are told to wait.
+// The instance's own tests always have their places.
+func TestModelProbesAreBounded(t *testing.T) {
+	p := probeCount{sets: map[int64]int{}}
+	var done []func()
+	for set := int64(1); set <= maxOrgProbes/maxSetProbes; set++ {
+		for range maxSetProbes {
+			d, ok := p.start(set)
+			if !ok {
+				t.Fatalf("set %d refused with places free", set)
+			}
+			done = append(done, d)
+		}
+		if _, ok := p.start(set); ok {
+			t.Errorf("set %d got more than its places", set)
+		}
+	}
+	if _, ok := p.start(99); ok {
+		t.Error("the organizations together got more than their places")
+	}
+	if d, ok := p.start(0); !ok {
+		t.Error("the instance's test was refused because of the organizations'")
+	} else {
+		d()
+	}
+	done[0]()
+	if d, ok := p.start(99); !ok {
+		t.Error("a place given back wasn't free")
+	} else {
+		d()
+	}
+	for _, d := range done[1:] {
+		d()
+	}
+	if p.orgs != 0 || len(p.sets) != 0 {
+		t.Errorf("after all finished: %d, %v", p.orgs, p.sets)
+	}
+
+	s := newTestSite(t)
+	s.seedOrgs()
+	s.signIn()
+	form := url.Values{"provider": {"openai"}, "base_url": {"https://127.0.0.1/v1"}, "model": {"m"}}
+	for range maxSetProbes {
+		d, ok := probes.start(acmeID)
+		if !ok {
+			t.Fatal("no place free")
+		}
+		defer d()
+	}
+	for _, action := range []string{"test", "list", "limits"} {
+		if code, _ := s.post("/orgs/acme/models/"+action, form); code != http.StatusTooManyRequests {
+			t.Errorf("%s while others run = %d, want 429", action, code)
+		}
+	}
+	if _, err := s.st.AddMember(otherID, aliceID, store.RoleOwner); err != nil {
+		t.Fatal(err)
+	}
+	// It gets its place, and only then is the address looked at and refused.
+	req, _ := http.NewRequest(http.MethodPost, s.ts.URL+"/orgs/other/models/test", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Origin", s.ts.URL)
+	resp, err := s.cl.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var res struct {
+		OK      bool
+		Message string
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil || resp.StatusCode != http.StatusOK || res.OK || !strings.Contains(res.Message, "public https address") {
+		t.Errorf("another organization's test = %d, %+v (%v); want it tried, and the address refused", resp.StatusCode, res, err)
+	}
+}

@@ -319,9 +319,46 @@ func (t tuned) call(ctx context.Context, req llm.Request) (*llm.Response, error)
 		t.meter(ctx, t.modelUse, resp, err, time.Since(start))
 	}
 	if t.bot != nil {
-		err = t.bot.noteResult(t.modelUse, err)
+		err = t.bot.noteResult(t.modelUse, t.bot.generalError(ctx, t.modelUse, err))
 	}
 	return resp, err
+}
+
+// instanceError is a failure of one of the instance's models. An error of a
+// model call ends up on the pull request's page and in the organization's
+// activity, whose readers may know nothing of the instance's servers, so its
+// text is a general reason. The administrators' activity has the whole of it.
+type instanceError struct {
+	reason string
+	cause  error
+}
+
+func (e *instanceError) Error() string { return "the instance's model failed: " + e.reason }
+
+func (e *instanceError) Unwrap() error { return e.cause }
+
+// generalError returns err, a failure of a call to u, as everyone may see it,
+// and logs it in full for the administrators if that isn't the same. Errors
+// of an organization's own models are its own to read, and stay as they are.
+func (b *Bot) generalError(ctx context.Context, u modelUse, err error) error {
+	if err == nil || u.set != 0 {
+		return err
+	}
+	reason := llm.PublicReason(err)
+	var ce *cutoffError
+	if errors.As(err, &ce) {
+		reason = ce.Error() // the bot's own words
+	}
+	// A usage limit has its own line (noteResult), and a job that was stopped
+	// isn't the model's fault.
+	if _, _, limited := llm.RateLimit(err); !limited && ctx.Err() == nil {
+		what := ""
+		if t, ok := ctx.Value(callTagKey{}).(callTag); ok && t.reviewID != 0 {
+			what = fmt.Sprintf(" in review %d", t.reviewID)
+		}
+		b.logAs(0, "warn", "", 0, "the instance's model %s failed%s: %v", u.cfg.Label(), what, err)
+	}
+	return &instanceError{reason: reason, cause: err}
 }
 
 func (t tuned) Models(ctx context.Context) ([]string, error) { return t.lc.Models(ctx) }
@@ -445,6 +482,10 @@ func (b *Bot) modelUses(st settings.Settings) (uses []tuned, skipped, err error)
 	for _, c := range cfgs {
 		lc, err := b.newClient(c, st.OwnModels)
 		if err != nil {
+			if st.OwnModels == 0 { // its text may name the server
+				b.logAs(0, "warn", "", 0, "the instance's model %s can't be used: %v", c.Label(), err)
+				err = &instanceError{reason: "it can't be used as it's set up", cause: err}
+			}
 			errs = append(errs, fmt.Errorf("%s: %w", c.Label(), err))
 			continue
 		}

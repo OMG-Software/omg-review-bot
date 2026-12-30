@@ -171,6 +171,45 @@ CREATE TABLE IF NOT EXISTS held_findings (
   updated_at INTEGER NOT NULL,
   PRIMARY KEY (account_id, repo, number)
 );
+-- The findings the bot posted as inline comments, as it posted them. A comment
+-- on GitHub can be edited or deleted by others, so what a finding says, and
+-- that it was raised at all, is read from here (see PostedFinding).
+CREATE TABLE IF NOT EXISTS posted_findings (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  account_id INTEGER NOT NULL,
+  repo       TEXT NOT NULL,
+  number     INTEGER NOT NULL,
+  comment_id INTEGER NOT NULL DEFAULT 0, -- 0 until the comment has been read back
+  path       TEXT NOT NULL,
+  line       INTEGER NOT NULL DEFAULT 0,
+  head_sha   TEXT NOT NULL DEFAULT '',
+  body       TEXT NOT NULL,
+  resolved   INTEGER NOT NULL DEFAULT 0,
+  settled    INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_posted_findings_pr ON posted_findings(account_id, repo, number);
+CREATE INDEX IF NOT EXISTS idx_posted_findings_comment ON posted_findings(comment_id);
+-- The approvals and change requests the bot posted, and those it dismissed
+-- itself: an approval someone else dismissed isn't given again (see syncApproval
+-- in the bot).
+CREATE TABLE IF NOT EXISTS bot_verdicts (
+  review_id  INTEGER PRIMARY KEY, -- GitHub's review ID
+  account_id INTEGER NOT NULL,
+  repo       TEXT NOT NULL,
+  number     INTEGER NOT NULL,
+  event      TEXT NOT NULL,
+  withdrawn  INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_bot_verdicts_pr ON bot_verdicts(account_id, repo, number);
+-- The bot's reviews that GitHub didn't dismiss when asked (see OwedDismissal).
+CREATE TABLE IF NOT EXISTS owed_dismissals (
+  account_id INTEGER NOT NULL,
+  repo       TEXT NOT NULL,
+  number     INTEGER NOT NULL,
+  withdraw   TEXT NOT NULL,
+  lift       INTEGER NOT NULL,
+  PRIMARY KEY (account_id, repo, number)
+);
 `
 
 // addedColumns were added after the first release. Opening an older database
@@ -200,6 +239,8 @@ var addedColumns = []struct{ table, column, alter string }{
 	// held_at: when the daily review limit held the PR, so held PRs are let
 	// through in the order they were held (updated_at moves on every save).
 	{"pulls", "held_at", `ALTER TABLE pulls ADD COLUMN held_at INTEGER NOT NULL DEFAULT 0`},
+	// review_after: see PR.ReviewAfter.
+	{"pulls", "review_after", `ALTER TABLE pulls ADD COLUMN review_after INTEGER NOT NULL DEFAULT 0`},
 	// models: the organization's own model configurations (bring your own
 	// key), sealed; '' = it uses the instance's.
 	{"orgs", "models", `ALTER TABLE orgs ADD COLUMN models TEXT NOT NULL DEFAULT ''`},
@@ -217,6 +258,13 @@ var addedColumns = []struct{ table, column, alter string }{
 	// truncated: 1 for an answer cut off at its output cap, which
 	// ModelCallStatsSince leaves out. 0 for calls from before it was recorded.
 	{"model_calls", "truncated", `ALTER TABLE model_calls ADD COLUMN truncated INTEGER NOT NULL DEFAULT 0`},
+	// base_ref: the base branch the review was made against. '' for reviews
+	// from before it was recorded.
+	{"reviews", "base_ref", `ALTER TABLE reviews ADD COLUMN base_ref TEXT NOT NULL DEFAULT ''`},
+	// skipped: the files of the pull request the review didn't show a model,
+	// as a JSON array of SkippedFile. '' for none, and for reviews from before
+	// it was recorded.
+	{"reviews", "skipped", `ALTER TABLE reviews ADD COLUMN skipped TEXT NOT NULL DEFAULT ''`},
 }
 
 // postMigrate indexes the added columns, so it runs after they exist.
@@ -246,11 +294,11 @@ CREATE VIEW repos_v AS SELECT id, installation_id, account_id, full_name, enable
 DROP VIEW IF EXISTS pulls_v;
 CREATE VIEW pulls_v AS SELECT repo, number, installation_id, title, author, url, base_ref, head_ref, draft, open, labels,
   head_sha, reviewed_sha, attempt_sha, attempts, gh_updated_at, comments_seen, status, last_error, skip,
-  not_before, tracked_at, updated_at, account_id, force_retry, held_at FROM pulls;
+  not_before, tracked_at, updated_at, account_id, force_retry, held_at, review_after FROM pulls;
 DROP VIEW IF EXISTS reviews_v;
 CREATE VIEW reviews_v AS SELECT id, repo, number, head_sha, gh_review_id, url, summary, comments, notes, model, skill,
   status, error, raw, batches, prompt_tokens, completion_tokens, started_at, finished_at,
-  account_id, event, fixed, sev_p1, sev_p2, sev_p3, sev_p4, sev_p5, detailed, own_model, unreviewed FROM reviews;
+  account_id, event, fixed, sev_p1, sev_p2, sev_p3, sev_p4, sev_p5, detailed, own_model, unreviewed, base_ref, skipped FROM reviews;
 DROP VIEW IF EXISTS users_v;
 CREATE VIEW users_v AS SELECT id, login, name, avatar_url, is_admin, disabled, session_epoch, created_at, last_login FROM users;
 DROP VIEW IF EXISTS orgs_v;
@@ -275,6 +323,7 @@ type Store struct {
 	logs       atomic.Int64 // activity writes, for pruning
 	deliveries atomic.Int64 // webhook deliveries recorded, for pruning
 	calls      atomic.Int64 // model calls recorded, for pruning
+	replies    atomic.Int64 // reply tries recorded, for pruning
 }
 
 // Open opens (and migrates) the database at path.
@@ -298,6 +347,9 @@ func Open(path string) (*Store, error) {
 
 func migrate(db *sql.DB) error {
 	if _, err := db.Exec(schema); err != nil {
+		return err
+	}
+	if _, err := db.Exec(recoverySchema); err != nil {
 		return err
 	}
 	for _, c := range addedColumns {
@@ -385,6 +437,41 @@ func (s *Store) Set(key, value string) error {
 	return err
 }
 
+// SetAll stores every value in one transaction, so none is saved without the
+// others. With ifAbsent, one of the keys, it stores nothing and reports false
+// when that key already has a value: the check and the write are one step.
+func (s *Store) SetAll(values map[string]string, ifAbsent string) (bool, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	if ifAbsent != "" {
+		res, err := tx.Exec(`INSERT INTO kv(key,value) VALUES(?,?) ON CONFLICT(key) DO NOTHING`, ifAbsent, values[ifAbsent])
+		if err != nil {
+			return false, err
+		}
+		if n, err := res.RowsAffected(); err != nil || n == 0 {
+			return false, err
+		}
+	}
+	for k, v := range values {
+		if _, err := tx.Exec(`INSERT INTO kv(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, k, v); err != nil {
+			return false, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// Increment adds one to the number stored under key (0 if there's none).
+func (s *Store) Increment(key string) error {
+	_, err := s.db.Exec(`INSERT INTO kv(key,value) VALUES(?,'1') ON CONFLICT(key) DO UPDATE SET value=CAST(CAST(value AS INTEGER)+1 AS TEXT)`, key)
+	return err
+}
+
 func (s *Store) Delete(key string) error {
 	_, err := s.db.Exec(`DELETE FROM kv WHERE key=?`, key)
 	return err
@@ -452,9 +539,9 @@ type RepoTarget struct {
 	AccountID int64
 }
 
-// parkedName is where a renamed repository's records wait during a sync
+// ParkedName is where a renamed repository's records wait during a sync
 // (see ParkRenamedRepos). It can't be a GitHub name: those have a slash.
-func parkedName(id int64) string { return fmt.Sprintf("(repository %d, being renamed)", id) }
+func ParkedName(id int64) string { return fmt.Sprintf("(repository %d, being renamed)", id) }
 
 // ParkRenamedRepos, before a sync records the new names, moves each renamed
 // repository (its row, PRs, reviews and activity) to a name of its own.
@@ -491,7 +578,7 @@ func (s *Store) ParkRenamedRepos(current map[int64]RepoTarget) (err error) {
 			return err
 		}
 		t, ok := current[r.id]
-		if ok && t.FullName != r.name && r.name != parkedName(r.id) && (r.account == t.AccountID || r.account == 0) {
+		if ok && t.FullName != r.name && r.name != ParkedName(r.id) && (r.account == t.AccountID || r.account == 0) {
 			park = append(park, r)
 		}
 	}
@@ -500,18 +587,12 @@ func (s *Store) ParkRenamedRepos(current map[int64]RepoTarget) (err error) {
 		return err
 	}
 	for _, r := range park {
-		to := parkedName(r.id)
+		to := ParkedName(r.id)
 		if _, err = tx.Exec(`UPDATE repos SET full_name=? WHERE id=?`, to, r.id); err != nil {
 			return err
 		}
-		for _, q := range []string{
-			`UPDATE pulls SET repo=? WHERE repo=? AND (account_id=? OR account_id=0)`,
-			`UPDATE reviews SET repo=? WHERE repo=? AND (account_id=? OR account_id=0)`,
-			`UPDATE activity SET repo=? WHERE repo=? AND (account_id=? OR account_id=0)`,
-		} {
-			if _, err = tx.Exec(q, to, r.name, r.account); err != nil {
-				return err
-			}
+		if err = moveRecords(tx, r.name, to, r.account, true); err != nil {
+			return err
 		}
 	}
 	return tx.Commit()
@@ -535,8 +616,12 @@ func (s *Store) UpsertRepo(id, installationID, accountID int64, fullName string,
 	case err != nil:
 		return err
 	}
+	// A repository moved to another account is a new one there: whether it's
+	// watched is that account's default, not what its earlier owner chose.
+	// (Account 0 was stored before organizations existed: the same owner.)
 	if _, err = tx.Exec(`INSERT INTO repos(id, installation_id, account_id, full_name, enabled) VALUES(?,?,?,?,?)
-ON CONFLICT(id) DO UPDATE SET installation_id=excluded.installation_id, account_id=excluded.account_id, full_name=excluded.full_name`,
+ON CONFLICT(id) DO UPDATE SET installation_id=excluded.installation_id, account_id=excluded.account_id, full_name=excluded.full_name,
+  enabled=CASE WHEN repos.account_id NOT IN (0, excluded.account_id) THEN excluded.enabled ELSE repos.enabled END`,
 		id, installationID, accountID, fullName, b2i(defaultEnabled)); err != nil {
 		return err
 	}
@@ -547,28 +632,17 @@ ON CONFLICT(id) DO UPDATE SET installation_id=excluded.installation_id, account_
 			// A name belongs to one repository at a time, so PRs still stored
 			// under the new one are left over from an earlier repository that
 			// had it. They give way, so each PR moves together with its reviews.
-			// That repository's reviews and activity stay as history, under a
-			// name of their own, so they aren't taken for the renamed
-			// repository's PRs, which reuse the numbers.
+			// That repository's other records stay as history, under a name
+			// of their own, so they aren't taken for the renamed repository's
+			// PRs, which reuse the numbers.
 			if _, err = tx.Exec(`DELETE FROM pulls WHERE repo=?`, fullName); err != nil {
 				return err
 			}
-			for _, q := range []string{
-				`UPDATE reviews SET repo=? WHERE repo=? AND (account_id=? OR account_id=0)`,
-				`UPDATE activity SET repo=? WHERE repo=? AND (account_id=? OR account_id=0)`,
-			} {
-				if _, err = tx.Exec(q, fullName+EarlierRepoSuffix, fullName, accountID); err != nil {
-					return err
-				}
+			if err = moveRecords(tx, fullName, fullName+EarlierRepoSuffix, accountID, false); err != nil {
+				return err
 			}
-			for _, q := range []string{
-				`UPDATE pulls SET repo=? WHERE repo=? AND (account_id=? OR account_id=0)`,
-				`UPDATE reviews SET repo=? WHERE repo=? AND (account_id=? OR account_id=0)`,
-				`UPDATE activity SET repo=? WHERE repo=? AND (account_id=? OR account_id=0)`,
-			} {
-				if _, err = tx.Exec(q, fullName, oldName, oldAccount); err != nil {
-					return err
-				}
+			if err = moveRecords(tx, oldName, fullName, oldAccount, true); err != nil {
+				return err
 			}
 		}
 		// Whatever is left under the old name (all of it after a move to
@@ -578,6 +652,32 @@ ON CONFLICT(id) DO UPDATE SET installation_id=excluded.installation_id, account_
 		}
 	}
 	return tx.Commit()
+}
+
+// moveRecords gives what an account's repository from has stored to the name
+// to: its PRs (if pulls is set), their reviews, the findings and verdicts of
+// those, the answers tried on them, and the activity.
+func moveRecords(tx *sql.Tx, from, to string, accountID int64, pulls bool) error {
+	qs := []string{
+		`UPDATE reviews SET repo=? WHERE repo=? AND (account_id=? OR account_id=0)`,
+		`UPDATE activity SET repo=? WHERE repo=? AND (account_id=? OR account_id=0)`,
+		`UPDATE posted_findings SET repo=? WHERE repo=? AND (account_id=? OR account_id=0)`,
+		`UPDATE bot_verdicts SET repo=? WHERE repo=? AND (account_id=? OR account_id=0)`,
+		`UPDATE reply_tries SET repo=? WHERE repo=? AND (account_id=? OR account_id=0)`,
+		// One row per PR: of two repositories that had the name before, the
+		// later one's is kept.
+		`UPDATE OR REPLACE held_findings SET repo=? WHERE repo=? AND (account_id=? OR account_id=0)`,
+		`UPDATE OR REPLACE owed_dismissals SET repo=? WHERE repo=? AND (account_id=? OR account_id=0)`,
+	}
+	if pulls {
+		qs = append(qs, `UPDATE pulls SET repo=? WHERE repo=? AND (account_id=? OR account_id=0)`)
+	}
+	for _, q := range qs {
+		if _, err := tx.Exec(q, to, from, accountID); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // closePRs marks a repository's open PRs closed, so none stays due.
@@ -711,7 +811,12 @@ type PR struct {
 	TrackedAt      int64
 	UpdatedAt      int64
 	AccountID      int64
-	ForceRetry     bool // retry a failed manual review with its original authorization
+	// ForceRetry: the review due or under way was asked for by hand, so it
+	// runs, and is tried again, whatever the automatic reviews' rules say.
+	ForceRetry bool
+	// ReviewAfter is the PR's latest review record when the last review asked
+	// for by hand started: only a later one can be that review.
+	ReviewAfter int64
 	// HeldAt is when the daily review limit last held the PR (0 if it
 	// isn't held). Unlike UpdatedAt, later saves (pushes) don't move it.
 	HeldAt int64
@@ -734,7 +839,7 @@ func scanPR(sc scanner) (*PR, error) {
 	var labels string
 	err := sc.Scan(&p.Repo, &p.Number, &p.InstallationID, &p.Title, &p.Author, &p.URL, &p.BaseRef, &p.HeadRef,
 		&draft, &open, &labels, &p.HeadSHA, &p.ReviewedSHA, &p.AttemptSHA, &p.Attempts, &p.GHUpdatedAt,
-		&p.CommentsSeen, &p.Status, &p.LastError, &skip, &p.NotBefore, &p.TrackedAt, &p.UpdatedAt, &p.AccountID, &forceRetry, &p.HeldAt)
+		&p.CommentsSeen, &p.Status, &p.LastError, &skip, &p.NotBefore, &p.TrackedAt, &p.UpdatedAt, &p.AccountID, &forceRetry, &p.HeldAt, &p.ReviewAfter)
 	if err != nil {
 		return nil, err
 	}
@@ -776,11 +881,11 @@ func (s *Store) SavePR(p *PR) error {
 	p.UpdatedAt = time.Now().Unix()
 	_, err := s.db.Exec(`INSERT OR REPLACE INTO pulls(repo, number, installation_id, title, author, url, base_ref, head_ref, draft, open, labels,
   head_sha, reviewed_sha, attempt_sha, attempts, gh_updated_at, comments_seen, status, last_error, skip,
-  not_before, tracked_at, updated_at, account_id, force_retry, held_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+  not_before, tracked_at, updated_at, account_id, force_retry, held_at, review_after) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		p.Repo, p.Number, p.InstallationID, p.Title, p.Author, p.URL, p.BaseRef, p.HeadRef,
 		b2i(p.Draft), b2i(p.Open), strings.Join(p.Labels, "\n"), p.HeadSHA, p.ReviewedSHA, p.AttemptSHA,
 		p.Attempts, p.GHUpdatedAt, p.CommentsSeen, p.Status, p.LastError, b2i(p.Skip), p.NotBefore,
-		p.TrackedAt, p.UpdatedAt, p.AccountID, b2i(p.ForceRetry), p.HeldAt)
+		p.TrackedAt, p.UpdatedAt, p.AccountID, b2i(p.ForceRetry), p.HeldAt, p.ReviewAfter)
 	return err
 }
 
@@ -859,12 +964,6 @@ func (s *Store) ReviewedOpenPRs() ([]PR, error) {
 	return s.queryPRs(`SELECT * FROM pulls_v WHERE open=1 AND status IN ('reviewed','pending','daily')`)
 }
 
-// ResetReviewing re-queues reviews interrupted by a shutdown.
-func (s *Store) ResetReviewing() error {
-	_, err := s.db.Exec(`UPDATE pulls SET status='pending', not_before=0 WHERE status='reviewing'`)
-	return err
-}
-
 func (s *Store) CountPRsByStatus(accountID int64) (map[string]int, error) {
 	rows, err := s.db.Query(`SELECT status, COUNT(*) FROM pulls WHERE open=1 AND (?=-1 OR account_id=?) GROUP BY status`, acct(accountID)...)
 	if err != nil {
@@ -915,18 +1014,35 @@ type Review struct {
 	// posted (Status "posted", Error says why it stopped) with what the
 	// finished parts found. Empty for a complete review.
 	Unreviewed []string
+	BaseRef    string        // the base branch it was made against ("" if not recorded)
+	Skipped    []SkippedFile // the changed files it left out, deleted ones aside
+}
+
+// SkippedFile is a changed file a review didn't show a model, or showed only
+// in part.
+type SkippedFile struct {
+	Path string `json:"path"`
+	// Holds: nobody chose to leave the file out (it was past a limit, say), so
+	// the bot doesn't approve without it. False for one the review's settings
+	// leave out.
+	Holds bool `json:"holds,omitempty"`
 }
 
 func scanReview(sc scanner) (*Review, error) {
 	var r Review
-	var unreviewed string
+	var unreviewed, skipped string
 	err := sc.Scan(&r.ID, &r.Repo, &r.Number, &r.HeadSHA, &r.GHReviewID, &r.URL, &r.Summary, &r.Comments,
 		&r.Notes, &r.Model, &r.Skill, &r.Status, &r.Error, &r.Raw, &r.Batches, &r.PromptTokens,
 		&r.CompletionTokens, &r.StartedAt, &r.FinishedAt,
-		&r.AccountID, &r.Event, &r.Fixed, &r.Sev[0], &r.Sev[1], &r.Sev[2], &r.Sev[3], &r.Sev[4], &r.Detailed, &r.OwnModel, &unreviewed)
+		&r.AccountID, &r.Event, &r.Fixed, &r.Sev[0], &r.Sev[1], &r.Sev[2], &r.Sev[3], &r.Sev[4], &r.Detailed, &r.OwnModel, &unreviewed, &r.BaseRef, &skipped)
 	if err == nil && unreviewed != "" {
 		if jerr := json.Unmarshal([]byte(unreviewed), &r.Unreviewed); jerr != nil {
 			return nil, fmt.Errorf("review %d: unreviewed files: %w", r.ID, jerr)
+		}
+	}
+	if err == nil && skipped != "" {
+		if jerr := json.Unmarshal([]byte(skipped), &r.Skipped); jerr != nil {
+			return nil, fmt.Errorf("review %d: skipped files: %w", r.ID, jerr)
 		}
 	}
 	return &r, err
@@ -945,20 +1061,20 @@ VALUES(?,?,?,?,?,?,?,?,1,?)`,
 func (s *Store) UpdateReview(r *Review) error {
 	_, err := s.db.Exec(`UPDATE reviews SET head_sha=?, gh_review_id=?, url=?, summary=?, comments=?, notes=?, model=?,
 skill=?, status=?, error=?, raw=?, batches=?, prompt_tokens=?, completion_tokens=?, finished_at=?,
-event=?, fixed=?, sev_p1=?, sev_p2=?, sev_p3=?, sev_p4=?, sev_p5=?, unreviewed=? WHERE id=?`,
+event=?, fixed=?, sev_p1=?, sev_p2=?, sev_p3=?, sev_p4=?, sev_p5=?, unreviewed=?, base_ref=?, skipped=? WHERE id=?`,
 		r.HeadSHA, r.GHReviewID, r.URL, r.Summary, r.Comments, r.Notes, r.Model, r.Skill, r.Status, r.Error,
 		r.Raw, r.Batches, r.PromptTokens, r.CompletionTokens, r.FinishedAt,
-		r.Event, r.Fixed, r.Sev[0], r.Sev[1], r.Sev[2], r.Sev[3], r.Sev[4], unreviewedColumn(r.Unreviewed), r.ID)
+		r.Event, r.Fixed, r.Sev[0], r.Sev[1], r.Sev[2], r.Sev[3], r.Sev[4], jsonColumn(r.Unreviewed), r.BaseRef, jsonColumn(r.Skipped), r.ID)
 	return err
 }
 
-// unreviewedColumn is the unreviewed column's text for paths: a JSON array,
-// or ” for none.
-func unreviewedColumn(paths []string) string {
-	if len(paths) == 0 {
+// jsonColumn is the text of a column that holds a list: a JSON array, or ""
+// for none.
+func jsonColumn[T any](list []T) string {
+	if len(list) == 0 {
 		return ""
 	}
-	b, _ := json.Marshal(paths) // a []string always encodes
+	b, _ := json.Marshal(list) // strings and plain structs always encode
 	return string(b)
 }
 
@@ -995,9 +1111,11 @@ func (s *Store) ListReviews(accountID int64, repo string, number, limit int) ([]
 
 // PostedReviews counts the reviews the bot posted on a PR of accountID's:
 // its review rounds. Failed runs and runs with nothing to review don't count.
+// One the bot was posting as it stopped does (ReviewUnconfirmed): it may well
+// be on GitHub, and the bot finds out before it reviews the PR again.
 func (s *Store) PostedReviews(accountID int64, repo string, number int) (int, error) {
 	var n int
-	err := s.db.QueryRow(`SELECT COUNT(*) FROM reviews WHERE account_id=? AND repo=? AND number=? AND status='posted'`,
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM reviews WHERE account_id=? AND repo=? AND number=? AND status IN ('posted', 'unconfirmed')`,
 		accountID, repo, number).Scan(&n)
 	return n, err
 }
@@ -1021,7 +1139,7 @@ func (s *Store) DailyReviewUsage(accountID, since, now int64) (DailyUsage, error
 	var oldest sql.NullInt64
 	// Reviews run on the organization's own models don't count: the limit
 	// shares out the instance's models.
-	err := s.db.QueryRow(`SELECT COUNT(*), MIN(started_at) FROM reviews WHERE account_id=? AND status='posted' AND own_model=0 AND started_at>=?`,
+	err := s.db.QueryRow(`SELECT COUNT(*), MIN(started_at) FROM reviews WHERE account_id=? AND status IN ('posted', 'unconfirmed') AND own_model=0 AND started_at>=?`,
 		accountID, since).Scan(&u.Posted, &oldest)
 	if err != nil {
 		return u, err
@@ -1111,21 +1229,31 @@ func (s *Store) HeldFindings(accountID int64, repo string, number int) (data, he
 
 // SetHeldFindings replaces a PR's held findings; data "" clears them.
 func (s *Store) SetHeldFindings(accountID int64, repo string, number int, headSHA, data string) error {
+	return setHeld(s.db, accountID, repo, number, headSHA, data)
+}
+
+// setHeld is SetHeldFindings on the database or in a transaction.
+func setHeld(db interface {
+	Exec(query string, args ...any) (sql.Result, error)
+}, accountID int64, repo string, number int, headSHA, data string) error {
 	if data == "" {
-		_, err := s.db.Exec(`DELETE FROM held_findings WHERE account_id=? AND repo=? AND number=?`, accountID, repo, number)
+		_, err := db.Exec(`DELETE FROM held_findings WHERE account_id=? AND repo=? AND number=?`, accountID, repo, number)
 		return err
 	}
-	_, err := s.db.Exec(`INSERT OR REPLACE INTO held_findings(account_id, repo, number, head_sha, data, updated_at) VALUES(?,?,?,?,?,?)`,
+	_, err := db.Exec(`INSERT OR REPLACE INTO held_findings(account_id, repo, number, head_sha, data, updated_at) VALUES(?,?,?,?,?,?)`,
 		accountID, repo, number, headSHA, data, time.Now().Unix())
 	return err
 }
 
 // ---------- handled comments (reply idempotency) ----------
 
+// IsHandled reports whether a comment needs nothing more from the bot. If that
+// can't be read, it's taken as handled for now: nothing is recorded, so the
+// next check looks again, while answering it could answer it twice.
 func (s *Store) IsHandled(commentID int64) bool {
 	var n int
-	_ = s.db.QueryRow(`SELECT COUNT(*) FROM handled_comments WHERE gh_comment_id=?`, commentID).Scan(&n)
-	return n > 0
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM handled_comments WHERE gh_comment_id=?`, commentID).Scan(&n)
+	return err != nil || n > 0
 }
 
 func (s *Store) MarkHandled(commentID int64, kind, repo string, number int, replyID int64) error {

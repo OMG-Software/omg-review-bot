@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -413,6 +414,21 @@ func TestRepoRenameAndRemoval(t *testing.T) {
 		t.Fatal(err)
 	}
 	st.Log("info", "acme/web", 7, "reviewed")
+	// What the bot keeps of the findings and approvals of each, and of one
+	// before them that had the new name too.
+	keep := func(repo, what string, verdict int64) {
+		t.Helper()
+		if err := errors.Join(
+			st.AddPostedFindings(500, repo, 7, []PostedFinding{{CommentID: verdict, Path: what, Body: what}}),
+			st.AddVerdict(500, repo, 7, verdict, "APPROVE"),
+			st.SetHeldFindings(500, repo, 7, "sha", what),
+			st.SetOwedDismissal(500, repo, 7, OwedDismissal{Withdraw: what})); err != nil {
+			t.Fatal(err)
+		}
+	}
+	keep("acme/web", "ours", 1)
+	keep("acme/site", "theirs", 2)
+	keep("acme/site"+EarlierRepoSuffix, "older", 3)
 	// Left over from an earlier repository that had the new name.
 	if err := st.SavePR(&PR{Repo: "acme/site", Number: 7, Open: true, Status: "pending", ReviewedSHA: "old", AccountID: 500}); err != nil {
 		t.Fatal(err)
@@ -442,6 +458,15 @@ func TestRepoRenameAndRemoval(t *testing.T) {
 	}
 	if acts, _ := st.RecentActivity(500, 10, "acme/site", 7); len(acts) != 1 {
 		t.Errorf("activity under the new name = %d entries, want 1", len(acts))
+	}
+	for repo, want := range map[string]string{"acme/web": "0 0  ", "acme/site": "1 1 ours ours", "acme/site" + EarlierRepoSuffix: "2 2 theirs theirs"} {
+		fs, err1 := st.PostedFindings(500, repo, 7)
+		vs, err2 := st.Verdicts(500, repo, 7)
+		held, _, err3 := st.HeldFindings(500, repo, 7)
+		owed, err4 := st.OwedDismissal(500, repo, 7)
+		if got := fmt.Sprint(len(fs), " ", len(vs), " ", held, " ", owed.Withdraw); got != want || errors.Join(err1, err2, err3, err4) != nil {
+			t.Errorf("findings, verdicts, held findings and owed dismissal of %s = %q, want %q", repo, got, want)
+		}
 	}
 
 	if err := st.UpsertRepo(1, 20, 600, "beta/site", true); err != nil { // moved to another account
@@ -857,6 +882,8 @@ func TestRenameChainAndSwap(t *testing.T) {
 		id, err := st.CreateReview(&Review{Repo: p.Repo, Number: 1, AccountID: 500, Status: "posted", StartedAt: time.Now().Unix()})
 		must(err)
 		reviewOf[p.Title] = id
+		must(st.AddPostedFindings(500, p.Repo, 1, []PostedFinding{{Path: p.Title}}))
+		must(st.AddVerdict(500, p.Repo, 1, id, "APPROVE"))
 	}
 	check := func(when string, names map[string]string) {
 		t.Helper()
@@ -867,6 +894,12 @@ func TestRenameChainAndSwap(t *testing.T) {
 			rs, _, _ := st.QueryReviews(ReviewFilter{AccountID: 500, Repo: name, Limit: 10})
 			if len(rs) != 1 || rs[0].ID != reviewOf[title] {
 				t.Errorf("%s: reviews of %s = %+v, want %q's", when, name, rs, title)
+			}
+			if fs, _ := st.PostedFindings(500, name, 1); len(fs) != 1 || fs[0].Path != title {
+				t.Errorf("%s: findings of %s = %+v, want %q's", when, name, fs, title)
+			}
+			if vs, _ := st.Verdicts(500, name, 1); len(vs) != 1 || vs[reviewOf[title]].Event == "" {
+				t.Errorf("%s: verdicts of %s = %+v, want %q's", when, name, vs, title)
 			}
 		}
 	}
@@ -1043,5 +1076,42 @@ func TestDailyReviewUsage(t *testing.T) {
 		if err := st.SetOrgDailyReviews(1, bad); err == nil {
 			t.Errorf("limit %d accepted", bad)
 		}
+	}
+}
+
+// TestSetAll: the values are stored together, or none are when the key that
+// has to be new has a value by then.
+func TestSetAll(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for i, want := range []bool{true, false} {
+		set, err := s.SetAll(map[string]string{"a": strconv.Itoa(i), "b": strconv.Itoa(i)}, "a")
+		if err != nil || set != want {
+			t.Errorf("SetAll %d = %v, %v", i, set, err)
+		}
+	}
+	for _, k := range []string{"a", "b"} {
+		if v, _, _ := s.Get(k); v != "0" {
+			t.Errorf("%s = %q after a refused SetAll", k, v)
+		}
+	}
+	if set, err := s.SetAll(map[string]string{"a": "2", "b": "2"}, ""); err != nil || !set {
+		t.Errorf("SetAll = %v, %v", set, err)
+	}
+	for range 2 {
+		if err := s.Increment("a"); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Increment("n"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a, _, _ := s.Get("a")
+	n, _, _ := s.Get("n")
+	if a != "4" || n != "2" {
+		t.Errorf("after two increments: a = %q, n = %q", a, n)
 	}
 }

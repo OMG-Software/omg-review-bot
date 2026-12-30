@@ -57,7 +57,11 @@ func (s *Server) loadModels(sc modelScope) (settings.Models, error) {
 	if sc.org != nil {
 		return s.bot.OrgModels(sc.org.ID)
 	}
-	return s.bot.Settings().Models, nil
+	st, err := s.bot.ReadSettings()
+	if err != nil {
+		return settings.Models{}, fmt.Errorf("the bot can't read its settings right now: %w", err)
+	}
+	return st.Models, nil
 }
 
 func (s *Server) saveModels(sc modelScope, m settings.Models) error {
@@ -67,7 +71,10 @@ func (s *Server) saveModels(sc modelScope, m settings.Models) error {
 	if len(m.Configs) == 0 {
 		return errors.New("the instance needs at least one model")
 	}
-	st := s.bot.Settings()
+	st, err := s.bot.ReadSettings()
+	if err != nil {
+		return err
+	}
 	st.Models = m
 	if err := settings.Save(s.store, st); err != nil {
 		return err
@@ -114,6 +121,10 @@ func (s *Server) orgModelsPage(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) modelsPage(w http.ResponseWriter, r *http.Request, sc modelScope, p page, readOnly bool) {
 	m, err := s.loadModels(sc)
+	if err != nil && sc.org == nil {
+		s.unreadable(w, "read the settings", err)
+		return
+	}
 	if err != nil {
 		// Shown, not hidden: the owners can still remove what's stored.
 		p.Err = upperFirst(err.Error())
@@ -219,10 +230,10 @@ func (s *Server) modelsLock(sc modelScope) *sync.Mutex {
 func (s *Server) modelsChange(w http.ResponseWriter, r *http.Request, sc modelScope, change func(*settings.Models) (string, error)) error {
 	msg, err := s.applyModels(r, sc, change)
 	if err != nil {
-		redirectErr(w, r, sc.base, err)
+		s.redirectErr(w, r, sc.base, err)
 		return err
 	}
-	redirectMsg(w, r, sc.base, upperFirst(msg)+".")
+	s.redirectMsg(w, r, sc.base, upperFirst(msg)+".")
 	return nil
 }
 
@@ -259,7 +270,7 @@ func (s *Server) saveModelsChange(r *http.Request, sc modelScope, change func(*s
 	mu.Lock()
 	defer mu.Unlock()
 	m, loadErr := s.loadModels(sc)
-	if loadErr != nil && sc.org != nil && r.PathValue("action") != "delete" {
+	if loadErr != nil && (sc.org == nil || r.PathValue("action") != "delete") {
 		return "", nil, loadErr
 	}
 	before := settings.Models{Configs: slices.Clone(m.Configs)}
@@ -303,7 +314,7 @@ func (s *Server) modelsAction(w http.ResponseWriter, r *http.Request, sc modelSc
 		// A full set fails at once, without waiting on the model's server
 		// for its limits; the change checks again under the lock.
 		if cur, err := s.loadModels(sc); err == nil && len(cur.Configs) >= settings.MaxModels {
-			redirectErr(w, r, sc.base, full)
+			s.redirectErr(w, r, sc.base, full)
 			return
 		}
 		mx := s.formMaximums(r, sc, settings.NewLLM())
@@ -396,6 +407,12 @@ func (s *Server) modelsAction(w http.ResponseWriter, r *http.Request, sc modelSc
 // server's models. A blank key uses the saved one of the configuration named
 // by the form's id.
 func (s *Server) modelsProbe(w http.ResponseWriter, r *http.Request, sc modelScope) {
+	done, ok := probes.start(sc.set())
+	if !ok {
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{"ok": false, "message": errProbesBusy.Error()})
+		return
+	}
+	defer done()
 	cur := settings.NewLLM()
 	if id := r.FormValue("id"); id != "" {
 		if m, err := s.loadModels(sc); err == nil {
@@ -441,6 +458,51 @@ func (s *Server) modelsProbe(w http.ResponseWriter, r *http.Request, sc modelSco
 	respond(w, msg, err, nil)
 }
 
+// Requests to a model's server from the models pages aren't jobs, so the
+// review slots don't bound them. Each can hold a large answer in memory, and
+// a test waits as long as the model's own timeout.
+const (
+	maxSetProbes = 2 // at once for one set of models
+	maxOrgProbes = 8 // at once for all organizations together
+)
+
+var errProbesBusy = errors.New("other model tests are still running; try again when they have finished")
+
+// probeCount counts the requests under way. The instance's own aren't part
+// of the organizations' total, so organizations can't keep an administrator
+// from testing a model.
+type probeCount struct {
+	mu   sync.Mutex
+	sets map[int64]int // by modelScope.set
+	orgs int
+}
+
+var probes = probeCount{sets: map[int64]int{}}
+
+// start takes a place for a request of set; done gives it back. ok is false
+// when none is free.
+func (p *probeCount) start(set int64) (done func(), ok bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.sets[set] >= maxSetProbes || set != 0 && p.orgs >= maxOrgProbes {
+		return nil, false
+	}
+	add := func(n int) {
+		if p.sets[set] += n; p.sets[set] == 0 {
+			delete(p.sets, set)
+		}
+		if set != 0 {
+			p.orgs += n
+		}
+	}
+	add(1)
+	return func() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		add(-1)
+	}, true
+}
+
 // limitsTimeout bounds asking a model's server for its token limits.
 const limitsTimeout = 15 * time.Second
 
@@ -474,6 +536,12 @@ func (s *Server) formMaximums(r *http.Request, sc modelScope, cur settings.LLM) 
 		mx.err = errors.New(`sign in with ChatGPT first, then press "Use model maximums"`)
 		return mx
 	}
+	done, ok := probes.start(sc.set())
+	if !ok {
+		mx.err = errProbesBusy
+		return mx
+	}
+	defer done()
 	ctx, cancel := context.WithTimeout(r.Context(), limitsTimeout)
 	defer cancel()
 	mx.lim, mx.err = s.bot.ModelLimits(ctx, c, sc.set())

@@ -43,6 +43,14 @@ git -C "$work" checkout -q FETCH_HEAD
 commit="$(git -C "$work" rev-parse HEAD)"
 src="$work/$subdir"
 
+# A symlink there would be followed below, and copy whatever it points to on
+# this computer. No part of the path to the files may be one either.
+links="$(git -C "$work" ls-files -s -- LICENSE "${subdir%%/*}" | grep '^120000' || true)"
+if [[ -n "$links" ]]; then
+  echo "refusing symlinks in $source_repo@$ref:" >&2
+  echo "$links" >&2
+  exit 1
+fi
 if [[ ! -f "$src/SKILL.md" ]]; then
   echo "no SKILL.md at $subdir in $source_repo@$ref" >&2
   exit 1

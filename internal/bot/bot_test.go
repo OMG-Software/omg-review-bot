@@ -10,7 +10,6 @@ import (
 	"encoding/pem"
 	"fmt"
 	"io"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -62,11 +61,20 @@ type fakeGitHub struct {
 	extraFiles    []any             // more files in the PR, after main.go and go.sum
 	compareFiles  []any             // the files a compare lists; nil = main.go
 	compareGone   bool              // a compare fails: its base commit is gone (a force-push)
-	mergeBase     string            // the merge base a compare names; "" = none
+	mergeBase     string            // the merge base a compare from the PR's base (bbb222) names; "" = that commit, "none" = none
+	notAncestor   map[string]bool   // commits that others don't descend from: a compare names another merge base
+	base          string            // the PR's base branch; "" = main
+	hidden        map[int64]int     // comment ID -> how many more reads of the comments leave it out
+	resolvers     map[int64]string  // root comment ID -> who resolved its thread; "" = the bot
+	failThreads   bool              // reading the threads fails with a GraphQL error
+	noMain        bool              // main.go isn't among the PR's files
+	blobs         map[string]string // files in the repository's listing, by path, and the SHA of their contents
+	onFiles       func()            // runs as the PR's files are listed, under mu
 	fileAt        map[string]string // "ref:path" -> that file's contents; others get content
 	missingFiles  map[string]bool   // paths the repository doesn't have: reading one is a 404
 	fileReads     []string          // "ref:path" of each file read, guideline docs aside
 	failReview    bool              // posting a review fails (a 400)
+	rejectInline  bool              // posting a review with inline comments fails with a 422
 	onReview      func()            // runs once after recording a review, before responding
 	people        []map[string]any  // PR conversation comments by people, listed before the bot's
 	perms         map[string]string // login -> repository permission; others have "read"
@@ -77,6 +85,8 @@ type fakeGitHub struct {
 	unresolves    []string          // thread IDs opened again through GraphQL
 	failReplies   bool              // posting a thread reply fails with a 502
 	failUnresolve bool              // opening a thread again fails with a GraphQL error
+	onFailReply   func()            // runs as posting a thread reply fails
+	failDismiss   bool              // dismissing a review fails with a 502
 }
 
 // projectDocs are the repository's guideline files in the fake.
@@ -121,6 +131,9 @@ func (f *fakeGitHub) handler(t *testing.T) http.Handler {
 			"updated_at": f.updatedAt, "head": map[string]any{"ref": "feat", "sha": f.head},
 			"base": map[string]any{"ref": "main", "sha": "bbb222"},
 		}
+		if f.base != "" {
+			pr["base"] = map[string]any{"ref": f.base, "sha": "bbb222"}
+		}
 		bot := map[string]any{"login": botLogin, "type": "Bot"}
 		send := func(v any) { _ = json.NewEncoder(w).Encode(v) }
 		switch p := r.URL.Path; {
@@ -139,16 +152,31 @@ func (f *fakeGitHub) handler(t *testing.T) http.Handler {
 		case p == "/repos/acme/web/pulls/7":
 			send(pr)
 		case p == "/repos/acme/web/pulls/7/files":
+			if f.onFiles != nil {
+				f.onFiles()
+			}
 			mainStatus := f.mainStatus
 			if mainStatus == "" {
 				mainStatus = "modified"
 			}
-			send(append([]any{
+			list := append([]any{
 				map[string]any{"filename": "main.go", "status": mainStatus, "additions": 2, "deletions": 0, "patch": f.patch},
 				map[string]any{"filename": "go.sum", "status": "modified", "patch": "@@ -1 +1 @@\n-x\n+y"},
-			}, f.extraFiles...))
+			}, f.extraFiles...)
+			if f.noMain {
+				list = list[1:]
+			}
+			send(list)
 		case p == "/repos/acme/web/pulls/7/comments" && r.Method == http.MethodGet:
-			send(f.comments)
+			list := []any{}
+			for _, c := range f.comments {
+				if id := c["id"].(int64); f.hidden[id] > 0 {
+					f.hidden[id]--
+					continue
+				}
+				list = append(list, c)
+			}
+			send(list)
 		case p == "/repos/acme/web/pulls/7/reviews" && r.Method == http.MethodGet:
 			send(f.reviewLog)
 		case p == "/repos/acme/web/pulls/7/reviews" && r.Method == http.MethodPost && f.failReview:
@@ -156,6 +184,10 @@ func (f *fakeGitHub) handler(t *testing.T) http.Handler {
 		case p == "/repos/acme/web/pulls/7/reviews" && r.Method == http.MethodPost:
 			var req github.ReviewRequest
 			_ = json.NewDecoder(r.Body).Decode(&req)
+			if f.rejectInline && len(req.Comments) > 0 {
+				w.WriteHeader(http.StatusUnprocessableEntity)
+				return
+			}
 			f.reviews = append(f.reviews, req)
 			now := time.Now().Format(time.RFC3339)
 			for _, c := range req.Comments {
@@ -176,6 +208,10 @@ func (f *fakeGitHub) handler(t *testing.T) http.Handler {
 		case strings.HasPrefix(p, "/repos/acme/web/pulls/7/reviews/") && strings.HasSuffix(p, "/dismissals"):
 			var rid int64
 			_, _ = fmt.Sscanf(strings.TrimPrefix(p, "/repos/acme/web/pulls/7/reviews/"), "%d", &rid)
+			if f.failDismiss {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
 			f.dismissed = append(f.dismissed, rid)
 			for _, rv := range f.reviewLog {
 				if rv["id"] == rid {
@@ -185,6 +221,9 @@ func (f *fakeGitHub) handler(t *testing.T) http.Handler {
 			send(map[string]any{"id": rid})
 		case strings.HasPrefix(p, "/repos/acme/web/pulls/7/comments/") && strings.HasSuffix(p, "/replies"):
 			if f.failReplies {
+				if f.onFailReply != nil {
+					f.onFailReply()
+				}
 				w.WriteHeader(http.StatusBadGateway)
 				return
 			}
@@ -207,9 +246,16 @@ func (f *fakeGitHub) handler(t *testing.T) http.Handler {
 			if files == nil {
 				files = []any{map[string]any{"filename": "main.go"}}
 			}
+			from, _, _ := strings.Cut(strings.TrimPrefix(p, "/repos/acme/web/compare/"), "...")
+			switch {
+			case f.notAncestor[from]:
+				from = "ccc000"
+			case from == "bbb222" && f.mergeBase != "":
+				from = f.mergeBase
+			}
 			cmp := map[string]any{"files": files}
-			if f.mergeBase != "" {
-				cmp["merge_base_commit"] = map[string]any{"sha": f.mergeBase}
+			if from != "none" {
+				cmp["merge_base_commit"] = map[string]any{"sha": from}
 			}
 			send(cmp)
 		case p == "/repos/acme/web/issues/7/comments" && r.Method == http.MethodPost:
@@ -267,6 +313,9 @@ func (f *fakeGitHub) handler(t *testing.T) http.Handler {
 			}
 			for name := range f.extraDocs {
 				tree = append(tree, map[string]any{"path": name, "type": "blob"})
+			}
+			for name, sha := range f.blobs {
+				tree = append(tree, map[string]any{"path": name, "type": "blob", "sha": sha})
 			}
 			send(map[string]any{"tree": tree, "truncated": false})
 		case strings.HasPrefix(p, "/repos/acme/web/contents/"):
@@ -326,16 +375,31 @@ func (f *fakeGitHub) handler(t *testing.T) http.Handler {
 				send(map[string]any{"data": map[string]any{"resolveReviewThread": map[string]any{"thread": map[string]any{"isResolved": true}}}})
 				return
 			}
+			if f.failThreads {
+				send(map[string]any{"errors": []any{map[string]any{"message": "Something went wrong"}}})
+				return
+			}
 			var nodes []any
 			for _, c := range f.comments {
 				if c["in_reply_to_id"] == nil {
 					id := c["id"].(int64)
-					nodes = append(nodes, map[string]any{"id": fmt.Sprintf("T%d", id), "isResolved": f.resolved[id],
-						"comments": map[string]any{"nodes": []any{map[string]any{"databaseId": id}}}})
+					author := strings.TrimSuffix(c["user"].(map[string]any)["login"].(string), "[bot]")
+					node := map[string]any{"id": fmt.Sprintf("T%d", id), "isResolved": f.resolved[id],
+						"comments": map[string]any{"nodes": []any{map[string]any{"databaseId": id, "author": map[string]any{"login": author}}}}}
+					if f.resolved[id] {
+						by := f.resolvers[id]
+						if by == "" {
+							by = strings.TrimSuffix(botLogin, "[bot]")
+						}
+						node["resolvedBy"] = map[string]any{"login": by}
+					}
+					nodes = append(nodes, node)
 				}
 			}
 			send(map[string]any{"data": map[string]any{"repository": map[string]any{"pullRequest": map[string]any{
 				"reviewThreads": map[string]any{"pageInfo": map[string]any{"hasNextPage": false}, "nodes": nodes}}}}})
+		case strings.HasPrefix(p, "/app/installations/"): // one that isn't listed is gone
+			http.NotFound(w, r)
 		default:
 			t.Errorf("unexpected GitHub call %s %s", r.Method, r.URL.Path)
 			http.NotFound(w, r)
@@ -353,6 +417,7 @@ type fakeLLM struct {
 	held    string   // held_check reply
 	helds   []string // if set, the held checks' answers in turn, before held
 	thread  string   // thread_reply reply; "" = one that keeps the thread open
+	text    string   // a free-text reply; "" = a plain-text answer
 	prompts map[string][]string
 	systems map[string][]string
 	lasts   map[string][]string // each request's last message (a retry's hint), by kind
@@ -492,6 +557,9 @@ func (l *fakeLLM) handler(t *testing.T) http.Handler {
 		l.systems[kind] = append(l.systems[kind], req.Messages[0].Content)
 		l.lasts[kind] = append(l.lasts[kind], req.Messages[len(req.Messages)-1].Content)
 		content := "A plain-text answer."
+		if l.text != "" {
+			content = l.text
+		}
 		switch kind {
 		case "code_review":
 			if strings.Contains(user, "go.sum") {
@@ -590,7 +658,7 @@ func newReviewEnv(t *testing.T, review string, tune func(*settings.Settings)) *r
 	if err := settings.Save(st, cfg); err != nil {
 		t.Fatal(err)
 	}
-	b := New(st, dir, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	b := newTestBot(t, st, dir)
 	return &reviewEnv{gh: gh, lm: lm, st: st, cfg: cfg, b: b, ctx: context.Background()}
 }
 
@@ -923,6 +991,8 @@ func TestReviewResolveAndApproveEndToEnd(t *testing.T) {
 	// then resolves it, and approves because nothing at P1-P3 is left.
 	lm.mu.Lock()
 	lm.verify = fmt.Sprintf(`{"results":[{"id":%d,"fixed":true,"reason":"The divisor is now checked before dividing."}]}`, findingID)
+	// The note of the first review had no thread; its own check finds it gone too.
+	lm.held = `{"results":[{"id":1,"present":false,"line":0}]}`
 	lm.mu.Unlock()
 	push("ccc333", "@@ -10,3 +10,6 @@ func main() {\n \ta := 1\n+\tif a == 0 {\n+\t\treturn\n+\t}\n \treturn",
 		"package main\n\nfunc main() {\n\ta := 1\n\tif a == 0 {\n\t\treturn\n\t}\n}\n",
@@ -987,10 +1057,15 @@ func TestReviewResolveAndApproveEndToEnd(t *testing.T) {
 	if gh.jwtCalls != 1 {
 		t.Errorf("App info fetched %d times; expected it to be cached", gh.jwtCalls)
 	}
-	// One listing for the base commit (reviews) and one for the base branch
-	// (replies): later lookups come from the cache.
-	if gh.treeCalls != 2 {
-		t.Errorf("repository tree listed %d times, want 2 (cached)", gh.treeCalls)
+	// Reviews and replies both read the project's docs at the base commit:
+	// one listing, and later lookups come from the cache.
+	if gh.treeCalls != 1 {
+		t.Errorf("repository tree listed %d times, want 1 (cached)", gh.treeCalls)
+	}
+	for _, ref := range gh.docRefs {
+		if ref != "bbb222" {
+			t.Errorf("project doc read at %q, want the base commit bbb222", ref)
+		}
 	}
 }
 
@@ -1310,7 +1385,7 @@ func TestStaleSnapshotIgnored(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	b := New(st, t.TempDir(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	b := newTestBot(t, st, t.TempDir())
 	cfg := settings.Defaults()
 	r := store.Repo{ID: 1, InstallationID: 10, AccountID: 500, FullName: "acme/web", Enabled: true, Synced: true}
 	pull := func(sha, updated string) *github.PullRequest {
@@ -1391,7 +1466,7 @@ func TestAllowListDoesntUninstall(t *testing.T) {
 	if err := settings.Save(st, cfg); err != nil {
 		t.Fatal(err)
 	}
-	b := New(st, dir, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	b := newTestBot(t, st, dir)
 	ctx := context.Background()
 	active := func(id int64) bool {
 		o, err := st.GetOrg(id)
@@ -1465,7 +1540,7 @@ func TestRepoSyncThrottled(t *testing.T) {
 	if err := settings.Save(st, cfg); err != nil {
 		t.Fatal(err)
 	}
-	b := New(st, dir, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	b := newTestBot(t, st, dir)
 	ctx := context.Background()
 	syncs := func() int {
 		gh.mu.Lock()
@@ -1504,7 +1579,7 @@ func TestReusedRepoName(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	b := New(st, t.TempDir(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	b := newTestBot(t, st, t.TempDir())
 	cfg := settings.Defaults()
 	pull := func(sha, updated string) *github.PullRequest {
 		p := &github.PullRequest{Number: 7, State: "open", UpdatedAt: updated}
@@ -1632,7 +1707,7 @@ func TestSyncRequestDuringSync(t *testing.T) {
 		if err := settings.Save(st, cfg); err != nil {
 			t.Fatal(err)
 		}
-		b = New(st, dir, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		b = newTestBot(t, st, dir)
 		return b, st, func() { st.Close(); ghSrv.Close() }
 	})()
 	defer cleanup()
@@ -1677,7 +1752,7 @@ func TestLastWebhookSurvivesRestart(t *testing.T) {
 	if _, err := st.RecordDelivery(store.Delivery{ID: "d1", Event: "ping", ReceivedAt: at}); err != nil {
 		t.Fatal(err)
 	}
-	b := New(st, dir, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	b := newTestBot(t, st, dir)
 	if got := b.Status().LastWebhook; got.Unix() != at {
 		t.Errorf("last webhook after a restart = %v, want %v", got, time.Unix(at, 0))
 	}
@@ -1724,7 +1799,7 @@ func TestDelayedSyncRequestDuringSync(t *testing.T) {
 	if err := settings.Save(st, cfg); err != nil {
 		t.Fatal(err)
 	}
-	b := New(st, dir, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	b := newTestBot(t, st, dir)
 	b.syncGap = 100 * time.Millisecond
 	ctx := context.Background()
 	syncs := func() int {
@@ -1791,7 +1866,7 @@ func TestPausedOrgNotReviewedOrRepliedIn(t *testing.T) {
 	if err := st.SavePR(&store.PR{Repo: "acme/web", Number: 7, Open: true, Status: "pending", AccountID: 500}); err != nil {
 		t.Fatal(err)
 	}
-	b := New(st, dir, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	b := newTestBot(t, st, dir)
 	if err := b.ReviewNow("acme/web", 7, 500); err == nil || !strings.Contains(err.Error(), "paused") {
 		t.Errorf("manual review of a paused organization's PR = %v; want it refused", err)
 	}
@@ -1822,7 +1897,7 @@ func TestInterruptedReviewReusesNotice(t *testing.T) {
 	if err := settings.Save(st, cfg); err != nil {
 		t.Fatal(err)
 	}
-	b := New(st, dir, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	b := newTestBot(t, st, dir)
 	ctx := context.Background()
 	app, err := b.getApp(ctx, b.Settings())
 	if err != nil {
@@ -1878,7 +1953,7 @@ func TestUnreadablePolicyFailsClosed(t *testing.T) {
 	if err := settings.Save(st, cfg); err != nil {
 		t.Fatal(err)
 	}
-	b := New(st, dir, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	b := newTestBot(t, st, dir)
 	if got := b.settingsFor(cfg, 500); !got.Review.Enabled {
 		t.Fatal("an organization with no policy of its own doesn't get the instance's settings")
 	}
@@ -1908,7 +1983,7 @@ func TestNoticeLookupFailureSkipsNotice(t *testing.T) {
 	if err := settings.Save(st, cfg); err != nil {
 		t.Fatal(err)
 	}
-	b := New(st, dir, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	b := newTestBot(t, st, dir)
 	ctx := context.Background()
 	app, err := b.getApp(ctx, b.Settings())
 	if err != nil {
@@ -1950,7 +2025,7 @@ func TestExcludedInstallationKeepsLegacyRepos(t *testing.T) {
 	if err := st.UpsertRepo(300, 10, 0, "acme/legacy", false); err != nil { // no account yet
 		t.Fatal(err)
 	}
-	b := New(st, dir, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	b := newTestBot(t, st, dir)
 	if _, err := b.SyncRepos(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -1972,7 +2047,7 @@ func TestManualActionsBoundToAccount(t *testing.T) {
 	if err := st.SavePR(&store.PR{Repo: "acme/web", Number: 7, Open: true, Status: "pending", AccountID: 500}); err != nil {
 		t.Fatal(err)
 	}
-	b := New(st, dir, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	b := newTestBot(t, st, dir)
 	if err := b.ReviewNow("acme/web", 7, 600); err == nil {
 		t.Error("manual review for another account's PR accepted")
 	}
@@ -2064,7 +2139,7 @@ func forcedRetryBot(t *testing.T, queueLen int) (*Bot, func() (job, bool), func(
 	if err := st.SavePR(&store.PR{Repo: "acme/web", Number: 7, Open: true, AccountID: 500}); err != nil {
 		t.Fatal(err)
 	}
-	b := New(st, dir, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	b := newTestBot(t, st, dir)
 	b.jobs = make(chan job, queueLen)
 	b.policyRetry = 10 * time.Millisecond
 	if err := b.ReviewNow("acme/web", 7, 500); err != nil {
@@ -2109,7 +2184,7 @@ func TestReviewThreadWebhookHasPR(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	b := New(st, t.TempDir(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	b := newTestBot(t, st, t.TempDir())
 	// Abridged from GitHub's documented pull_request_review_thread payload.
 	body := `{"action":"unresolved",
 	  "pull_request":{"number":7,"state":"open","head":{"sha":"aaa"},"base":{"ref":"main"}},
@@ -2148,7 +2223,7 @@ func newGitHubBot(t *testing.T) (*Bot, *store.Store, *github.App) {
 	if err := settings.Save(st, cfg); err != nil {
 		t.Fatal(err)
 	}
-	b := New(st, dir, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	b := newTestBot(t, st, dir)
 	app, err := b.getApp(context.Background(), b.Settings())
 	if err != nil {
 		t.Fatal(err)

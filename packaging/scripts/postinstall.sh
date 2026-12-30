@@ -17,6 +17,12 @@ if ! getent passwd prbot >/dev/null 2>&1; then
     fi
 fi
 
+# The settings may hold PRBOT_SECRET_KEY. Packages before 0640 left them
+# readable by everyone, and an upgrade keeps the mode of a file that's there.
+if [ -f /etc/prbot/prbot.env ]; then
+    chmod o-rwx /etc/prbot/prbot.env || :
+fi
+
 # Load the unit, and on an upgrade restart a running bot on the new binary.
 # try-restart leaves a stopped service stopped, so a fresh install doesn't start it.
 if [ -d /run/systemd/system ]; then

@@ -171,7 +171,8 @@ func TestBlockingCounts(t *testing.T) {
 	if n := countLevels("P2", []string{"P1", "P2", "P3", "?"}); n != 3 {
 		t.Errorf("levels at P2 or above = %d, want 3 (the unreadable one counts)", n)
 	}
-	sevs, ok := noteSeverities(reviewBody(reviewInfo{notes: []finding{{Severity: "P2"}, {Severity: "P5"}}}))
+	body, _ := reviewBody(reviewInfo{notes: []finding{{Severity: "P2"}, {Severity: "P5"}}})
+	sevs, ok := noteSeverities(body)
 	if !ok || strings.Join(sevs, ",") != "P2,P5" {
 		t.Errorf("note severities = %v %v", sevs, ok)
 	}
@@ -200,7 +201,7 @@ func TestReviewEvent(t *testing.T) {
 		if got != c.want {
 			t.Errorf("%s: event = %s, want %s", c.name, got, c.want)
 		}
-		v := verdictLine(st, got, c.blocking, c.requesting)
+		v := verdictLine(st, got, c.blocking, c.requesting, "")
 		if (c.verdict == "") != (v == "") || !strings.Contains(v, c.verdict) {
 			t.Errorf("%s: verdict = %q, want it to contain %q", c.name, v, c.verdict)
 		}
@@ -212,10 +213,10 @@ func TestFileView(t *testing.T) {
 	for i := 1; i <= 500; i++ {
 		sb.WriteString("line " + itoa(i) + "\n")
 	}
-	if v := fileView("a\nb", nil, 1000); v != "    1 | a\n    2 | b\n" {
+	if v := viewFile("a\nb", nil, 1000).text; v != "    1 | a\n    2 | b\n" {
 		t.Errorf("small file = %q", v)
 	}
-	v := fileView(sb.String(), []int{250, 255}, 8000)
+	v := viewFile(sb.String(), []int{250, 255}, 8000).text
 	if !strings.Contains(v, "  250 | line 250") || strings.Contains(v, "  100 | line 100") || !strings.Contains(v, "  ... |") {
 		t.Errorf("excerpt view wrong:\n%s", v)
 	}

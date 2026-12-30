@@ -7,6 +7,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/OMG-Software/omg-review-bot/internal/textutil"
 )
 
 type Line struct {
@@ -93,14 +95,20 @@ func (h *Hunk) Render() string {
 	sb.WriteString(h.Header)
 	sb.WriteByte('\n')
 	for _, l := range h.Lines {
-		switch l.Kind {
-		case '-':
-			fmt.Fprintf(&sb, "%6s - %s\n", "", l.Text)
-		case '+':
-			fmt.Fprintf(&sb, "%6d + %s\n", l.New, l.Text)
-		default:
-			fmt.Fprintf(&sb, "%6d   %s\n", l.New, l.Text)
-		}
+		sb.WriteString(l.Render())
 	}
 	return sb.String()
+}
+
+// Render prints one line of a hunk, as Hunk.Render does. Characters that
+// wouldn't show are written as escapes (see textutil.Visible).
+func (l Line) Render() string {
+	text := textutil.Visible(l.Text)
+	switch l.Kind {
+	case '-':
+		return fmt.Sprintf("%6s - %s\n", "", text)
+	case '+':
+		return fmt.Sprintf("%6d + %s\n", l.New, text)
+	}
+	return fmt.Sprintf("%6d   %s\n", l.New, text)
 }

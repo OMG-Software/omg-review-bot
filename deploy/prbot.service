@@ -1,6 +1,6 @@
 # systemd unit for the PR review bot.
 #   sudo useradd --system --home /opt/prbot prbot
-#   sudo install -o prbot -d /opt/prbot/data && sudo cp prbot /opt/prbot/
+#   sudo install -o prbot -m 0700 -d /opt/prbot/data && sudo cp prbot /opt/prbot/
 #   sudo cp deploy/prbot.service /etc/systemd/system/ && sudo systemctl enable --now prbot
 #   journalctl -u prbot -f
 [Unit]
@@ -19,6 +19,9 @@ ProtectSystem=strict
 ProtectHome=true
 ReadWritePaths=/opt/prbot/data
 PrivateTmp=true
+# What the bot writes, its database with the GitHub App key above all, is for
+# its own account only.
+UMask=0077
 
 [Install]
 WantedBy=multi-user.target

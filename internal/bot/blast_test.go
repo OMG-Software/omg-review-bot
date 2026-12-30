@@ -247,8 +247,8 @@ func TestHeldRepositoryFindingWithoutToolsStaysUnconfirmed(t *testing.T) {
 	}
 	pr := &store.PR{AccountID: 500, InstallationID: 10, Repo: "acme/web", Number: 7, Open: true}
 	var raw strings.Builder
-	kept, _, err := e.b.recheckHeld(e.ctx, e.cfg, nil, app.Installation(10), nil, pr, "aaa111",
-		[]github.PRFile{{Filename: "main.go"}}, &raw)
+	kept, _, _, err := e.b.recheckHeld(e.ctx, e.cfg, nil, app.Installation(10), nil, pr, "aaa111",
+		[]github.PRFile{{Filename: "main.go"}}, coverage{}, &raw)
 	if err != nil {
 		t.Fatal(err)
 	}

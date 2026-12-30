@@ -3,8 +3,10 @@ package skill
 import (
 	"archive/zip"
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -189,5 +191,106 @@ func TestAxesGiveWayToCoreReferences(t *testing.T) {
 	}
 	if !IsAxisRef("references/axes/web.md") || IsAxisRef("references/review-angles.md") || IsAxisRef("axes.md") {
 		t.Error("IsAxisRef")
+	}
+}
+
+// TestInstallZipCountsWrittenBytes: the size limit counts what comes out of
+// the archive, and a refused one leaves the installed skill as it was.
+func TestInstallZipCountsWrittenBytes(t *testing.T) {
+	base := t.TempDir()
+	dest := filepath.Join(base, "skill")
+	if err := InstallZip(makeZip(t, map[string]string{"SKILL.md": "old"}), dest); err != nil {
+		t.Fatal(err)
+	}
+	chunk := strings.Repeat("x", maxZipTotal/2)
+	if err := InstallZip(makeZip(t, map[string]string{"SKILL.md": "new", "a.md": chunk, "b.md": chunk}), dest); !errors.Is(err, errZipTooLarge) {
+		t.Errorf("an archive over the limit: %v", err)
+	}
+	if raw, _ := ReadRaw(dest); raw != "old" {
+		t.Errorf("the installed skill is now %.20q", raw)
+	}
+	small := makeZip(t, map[string]string{"f": "123456"})
+	zr, err := zip.NewReader(bytes.NewReader(small), int64(len(small)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := extract(zr.File[0], filepath.Join(base, "f"), 5); !errors.Is(err, errZipTooLarge) {
+		t.Errorf("extract past its limit: %v", err)
+	}
+	if n, err := extract(zr.File[0], filepath.Join(base, "g"), 6); err != nil || n != 6 {
+		t.Errorf("extract within its limit = %d, %v", n, err)
+	}
+}
+
+// TestInstallZipLeavesNeighbours: folders next to the skill's are left
+// alone, whatever they're called.
+func TestInstallZipLeavesNeighbours(t *testing.T) {
+	base := t.TempDir()
+	dest := filepath.Join(base, "skill")
+	for _, n := range []string{"skill.old", "skill.new"} {
+		if err := os.MkdirAll(filepath.Join(base, n), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 2 {
+		if err := InstallZip(makeZip(t, map[string]string{"SKILL.md": "x"}), dest); err != nil {
+			t.Fatal(err)
+		}
+	}
+	entries, err := os.ReadDir(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 3 {
+		t.Errorf("left %v, want skill, skill.new and skill.old", entries)
+	}
+}
+
+func TestOnlySkill(t *testing.T) {
+	write := func(files ...string) string {
+		dir := t.TempDir()
+		for _, f := range files {
+			p := filepath.Join(dir, f)
+			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return dir
+	}
+	for _, ok := range []string{write(), filepath.Join(t.TempDir(), "none"), write("SKILL.md", "LICENSE", "references/go.md", "notes.TXT")} {
+		if err := OnlySkill(ok); err != nil {
+			t.Errorf("OnlySkill(%s) = %v", ok, err)
+		}
+	}
+	for _, files := range [][]string{{"letter.md"}, {"SKILL.md", "main.go"}, {"SKILL.md", "photos/a.jpg"}} {
+		if OnlySkill(write(files...)) == nil {
+			t.Errorf("OnlySkill accepted a folder of %v", files)
+		}
+	}
+
+	// What an upload installed can be replaced by the next, but not a file
+	// that has come since.
+	dir := filepath.Join(t.TempDir(), "skill")
+	files := map[string]string{"SKILL.md": "x", "scripts/run.sh": "x"}
+	if runtime.GOOS == "linux" { // elsewhere a name must be valid Unicode
+		files["scripts/caf\xe9.sh"] = "x"
+	}
+	if err := InstallZip(makeZip(t, files), dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := OnlySkill(dir); err != nil {
+		t.Errorf("an uploaded skill: %v", err)
+	}
+	if sk, err := Load(dir); err != nil || len(sk.References) != 0 {
+		t.Errorf("loaded %+v, %v; want no reference files", sk, err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "scripts", "mine.sh"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if OnlySkill(dir) == nil {
+		t.Error("OnlySkill accepted a script the upload didn't install")
 	}
 }

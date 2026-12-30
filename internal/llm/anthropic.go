@@ -1,16 +1,21 @@
 package llm
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/anthropics/anthropic-sdk-go/v2"
 	"github.com/anthropics/anthropic-sdk-go/v2/option"
+	"github.com/anthropics/anthropic-sdk-go/v2/packages/param"
 
 	"github.com/OMG-Software/omg-review-bot/internal/textutil"
 )
@@ -39,6 +44,7 @@ func newAnthropic(cfg Config, base string, hc *http.Client) *anthropicClient {
 		option.WithoutEnvironmentDefaults(),
 		option.WithBaseURL(base),
 		option.WithHTTPClient(hc),
+		option.WithMiddleware(guardClaude),
 	}
 	if cfg.APIKey != "" {
 		opts = append(opts, option.WithAPIKey(cfg.APIKey))
@@ -77,28 +83,26 @@ func (a *anthropicClient) Chat(ctx context.Context, req Request) (*Response, err
 		params.OutputConfig = anthropic.OutputConfigParam{Format: anthropic.JSONOutputFormatParam{Schema: req.Schema}}
 	}
 	start := time.Now()
-	stream := a.client.Messages.NewStreaming(ctx, params)
-	defer stream.Close()
-	var msg anthropic.Message
-	stopped := false
-	for stream.Next() {
-		ev := stream.Current()
-		if err := msg.Accumulate(ev); err != nil {
-			return nil, fmt.Errorf("read Claude's answer: %w", err)
-		}
-		stopped = stopped || ev.Type == "message_stop"
-	}
-	if err := stream.Err(); err != nil {
+	var resp *http.Response
+	if err := a.client.Post(ctx, "v1/messages", params, &resp, option.WithJSONSet("stream", true)); err != nil {
 		return nil, toolsRefused(req, anthropicError(err))
+	}
+	defer resp.Body.Close()
+	var msg claudeMessage
+	stopped, err := readSSE(resp.Body, maxAnswerText, func(name, data string) (bool, error) {
+		return msg.event(name, data, resp)
+	})
+	if err != nil {
+		return nil, toolsRefused(req, err)
 	}
 	// A stream can end cleanly part-way through, with no error: what came
 	// before message_stop isn't the whole answer.
 	if !stopped {
-		return nil, errors.New("claude's answer stream ended before it was complete")
+		return nil, badAnswer{errors.New("claude's answer stream ended before it was complete")}
 	}
-	if msg.StopReason == anthropic.StopReasonRefusal {
-		why := string(msg.StopDetails.Category)
-		if e := strings.TrimSpace(msg.StopDetails.Explanation); e != "" {
+	if msg.stopReason == string(anthropic.StopReasonRefusal) {
+		why := msg.stopDetails.Category
+		if e := strings.TrimSpace(msg.stopDetails.Explanation); e != "" {
 			why = strings.TrimSpace(why + ": " + e)
 		}
 		if why == "" {
@@ -108,50 +112,329 @@ func (a *anthropicClient) Chat(ctx context.Context, req Request) (*Response, err
 	}
 	var text, reasoning strings.Builder
 	var calls []ToolCall
-	for _, b := range msg.Content {
-		switch b.Type {
+	thinking := false
+	turn := make([]anthropic.ContentBlockParamUnion, 0, len(msg.blocks))
+	for _, b := range msg.blocks {
+		switch b.start.Type {
 		case "text":
-			text.WriteString(b.Text)
+			text.WriteString(b.text.String())
 		case "thinking":
-			reasoning.WriteString(b.Thinking)
+			thinking = true
+			reasoning.WriteString(b.thinking.String())
+		case "redacted_thinking":
+			thinking = true
 		case "tool_use":
-			calls = append(calls, ToolCall{ID: b.ID, Name: b.Name, Arguments: rawArgs(b.Input)})
+			if calls, err = addCall(calls, b.start.ID, b.start.Name, b.toolInput()); err != nil {
+				return nil, err
+			}
 		}
+		turn = append(turn, b.param())
 	}
-	truncated := msg.StopReason == anthropic.StopReasonMaxTokens || msg.StopReason == anthropic.StopReasonModelContextWindowExceeded
+	truncated := msg.stopReason == string(anthropic.StopReasonMaxTokens) || msg.stopReason == string(anthropic.StopReasonModelContextWindowExceeded)
 	if len(calls) == 0 {
 		// Claude's thinking text is often left out of the answer (only a
 		// signature is returned), so a cut-off answer with none is judged by
 		// its thinking blocks being there at all.
 		thought := reasoning.String()
-		if thought == "" && hasThinking(msg) {
+		if thought == "" && thinking {
 			thought = "(thinking)"
 		}
 		if err := reasoningExhausted(text.String(), thought, truncated, maxTokens); err != nil {
 			return nil, err
 		}
 	}
-	u := msg.Usage
 	return &Response{
 		Content:          text.String(),
 		ToolCalls:        calls,
 		Reasoning:        reasoning.String(),
-		PromptTokens:     int(u.InputTokens + u.CacheReadInputTokens + u.CacheCreationInputTokens),
-		CompletionTokens: int(u.OutputTokens),
+		PromptTokens:     min(int(msg.input+msg.cacheRead+msg.cacheCreation), maxTokenCount),
+		CompletionTokens: int(msg.output),
 		Truncated:        truncated,
 		Duration:         time.Since(start),
 		// Sent back as it came, so the next turn keeps its signed thinking.
-		Native: anthropicTurn{model: a.cfg.Model, param: msg.ToParam()},
+		Native: anthropicTurn{model: a.cfg.Model, param: anthropic.NewAssistantMessage(turn...)},
 	}, nil
 }
 
-func hasThinking(msg anthropic.Message) bool {
-	for _, b := range msg.Content {
-		if b.Type == "thinking" || b.Type == "redacted_thinking" {
-			return true
+// claudeMessage is an answer put together from its stream's events. The bot
+// does this itself, reading only the fields it uses: the SDK's own way costs
+// far more memory than the events' size, and what it builds from them can't
+// be bounded from outside.
+type claudeMessage struct {
+	blocks      []*claudeBlock
+	size        int // the bytes of the blocks so far
+	stopReason  string
+	stopDetails claudeStopDetails
+
+	input, output, cacheRead, cacheCreation tokenCount
+}
+
+type claudeStopDetails struct {
+	Category    string `json:"category"`
+	Explanation string `json:"explanation"`
+}
+
+// claudeUsage are the token counts an event gives: totals so far, not to be
+// added up. One it leaves out hasn't changed.
+type claudeUsage struct {
+	Input         *tokenCount `json:"input_tokens"`
+	Output        *tokenCount `json:"output_tokens"`
+	CacheRead     *tokenCount `json:"cache_read_input_tokens"`
+	CacheCreation *tokenCount `json:"cache_creation_input_tokens"`
+}
+
+func (m *claudeMessage) count(u claudeUsage) {
+	set := func(to, from *tokenCount) {
+		if from != nil {
+			*to = *from
 		}
 	}
-	return false
+	set(&m.input, u.Input)
+	set(&m.output, u.Output)
+	set(&m.cacheRead, u.CacheRead)
+	set(&m.cacheCreation, u.CacheCreation)
+}
+
+// claudeBlock is one content block: as its start event gave it, and what the
+// events after it added.
+type claudeBlock struct {
+	raw   json.RawMessage // the start event's content_block
+	start struct {
+		Type        string          `json:"type"`
+		ID          string          `json:"id"`
+		Name        string          `json:"name"`
+		Text        string          `json:"text"`
+		Thinking    string          `json:"thinking"`
+		Signature   string          `json:"signature"`
+		Data        string          `json:"data"`
+		Input       json.RawMessage `json:"input"`
+		ToolsetName *string         `json:"toolset_name"`
+		Caller      json.RawMessage `json:"caller"`
+	}
+	text, thinking, signature, input strings.Builder
+}
+
+// toolInput is a tool call's arguments. Ones cut off part-way aren't JSON,
+// and are left out so the turn can still be sent back.
+func (b *claudeBlock) toolInput() json.RawMessage {
+	in := b.start.Input
+	if b.input.Len() > 0 {
+		in = json.RawMessage(b.input.String())
+	}
+	if !json.Valid(in) {
+		return json.RawMessage("{}")
+	}
+	return in
+}
+
+// param is the block as it's sent back on the conversation's next turn.
+func (b *claudeBlock) param() anthropic.ContentBlockParamUnion {
+	switch b.start.Type {
+	case "text":
+		return anthropic.NewTextBlock(b.text.String())
+	case "thinking":
+		return anthropic.NewThinkingBlock(b.signature.String(), b.thinking.String())
+	case "redacted_thinking":
+		return anthropic.NewRedactedThinkingBlock(b.start.Data)
+	case "tool_use":
+		p := anthropic.NewToolUseBlock(b.start.ID, b.toolInput(), b.start.Name)
+		if b.start.ToolsetName != nil {
+			p.OfToolUse.ToolsetName = anthropic.String(*b.start.ToolsetName)
+		}
+		if len(b.start.Caller) > 0 && string(b.start.Caller) != "null" {
+			p.OfToolUse.Caller = param.Override[anthropic.ToolUseBlockParamCallerUnion](b.start.Caller)
+		}
+		return p
+	}
+	// A kind the bot doesn't use goes back as it came.
+	return param.Override[anthropic.ContentBlockParamUnion](b.raw)
+}
+
+// event adds one event of the stream resp to the message: done once the
+// message is complete.
+func (m *claudeMessage) event(name, data string, resp *http.Response) (done bool, err error) {
+	var ev struct {
+		Type    string `json:"type"`
+		Index   int    `json:"index"`
+		Message struct {
+			Content []struct{}  `json:"content"`
+			Usage   claudeUsage `json:"usage"`
+		} `json:"message"`
+		ContentBlock json.RawMessage `json:"content_block"`
+		Delta        struct {
+			Type        string            `json:"type"`
+			Text        string            `json:"text"`
+			PartialJSON string            `json:"partial_json"`
+			Thinking    string            `json:"thinking"`
+			Signature   string            `json:"signature"`
+			StopReason  string            `json:"stop_reason"`
+			StopDetails claudeStopDetails `json:"stop_details"`
+		} `json:"delta"`
+		Usage claudeUsage `json:"usage"`
+	}
+	if name == "ping" {
+		return false, nil
+	}
+	if name == "error" {
+		return false, claudeStreamError([]byte(data), resp)
+	}
+	if err := outputLimits.decode([]byte(data), &ev); err != nil {
+		return false, fmt.Errorf("read Claude's answer: %w", err)
+	}
+	switch ev.Type {
+	case "message_start":
+		if len(ev.Message.Content) > 0 {
+			return false, badAnswerf("its first event already has content")
+		}
+		*m = claudeMessage{size: m.size}
+		m.count(ev.Message.Usage)
+	case "message_delta":
+		m.stopReason, m.stopDetails = ev.Delta.StopReason, ev.Delta.StopDetails
+		m.count(ev.Usage)
+	case "content_block_start":
+		if ev.Index != len(m.blocks) {
+			return false, badAnswerf("content block %d came where block %d was due", ev.Index, len(m.blocks))
+		}
+		if len(m.blocks) == maxParts {
+			return false, badAnswerf("it has more than %d content blocks", maxParts)
+		}
+		b := &claudeBlock{raw: ev.ContentBlock}
+		if json.Unmarshal(b.raw, &b.start) != nil || b.start.Type == "" {
+			return false, badAnswerf("content block %d isn't one", ev.Index)
+		}
+		b.text.WriteString(b.start.Text)
+		b.thinking.WriteString(b.start.Thinking)
+		b.signature.WriteString(b.start.Signature)
+		m.blocks = append(m.blocks, b)
+		return false, m.grow(len(b.raw))
+	case "content_block_delta":
+		if ev.Index < 0 || ev.Index >= len(m.blocks) {
+			return false, badAnswerf("an event is for content block %d of %d", ev.Index, len(m.blocks))
+		}
+		b, d := m.blocks[ev.Index], &ev.Delta
+		var to *strings.Builder
+		var add string
+		switch d.Type {
+		case "text_delta":
+			to, add = &b.text, d.Text
+		case "input_json_delta":
+			to, add = &b.input, d.PartialJSON
+		case "thinking_delta":
+			to, add = &b.thinking, d.Thinking
+		case "signature_delta":
+			to, add = &b.signature, d.Signature
+		default:
+			return false, nil
+		}
+		if err := m.grow(len(add)); err != nil {
+			return false, err
+		}
+		to.WriteString(add)
+	case "message_stop":
+		return true, nil
+	case "error":
+		return false, claudeStreamError([]byte(data), resp)
+	}
+	return false, nil
+}
+
+// grow counts n more bytes of the answer.
+func (m *claudeMessage) grow(n int) error {
+	if m.size += n; m.size > maxAnswerText {
+		return tooLarge(maxAnswerText)
+	}
+	return nil
+}
+
+// claudeStatus is the HTTP status each kind of error has when it comes
+// before the answer. One that comes in the stream gets the same, so it's
+// handled alike (a rate limit, say).
+var claudeStatus = map[string]int{
+	"invalid_request_error": http.StatusBadRequest,
+	"authentication_error":  http.StatusUnauthorized,
+	"billing_error":         http.StatusPaymentRequired,
+	"permission_error":      http.StatusForbidden,
+	"not_found_error":       http.StatusNotFound,
+	"request_too_large":     http.StatusRequestEntityTooLarge,
+	"rate_limit_error":      http.StatusTooManyRequests,
+	"api_error":             http.StatusInternalServerError,
+	"timeout_error":         http.StatusGatewayTimeout,
+	"overloaded_error":      529,
+}
+
+func claudeStreamError(data []byte, resp *http.Response) error {
+	e := claudeErrorIn(data)
+	status, ok := claudeStatus[e.Type]
+	if !ok {
+		status = http.StatusBadGateway
+	}
+	return claudeHTTPError(e.Type, e.Message, resp.Header.Get("request-id"), status, resp.Request, resp.Header)
+}
+
+// claudeHTTPError is an error the API reported, as the package's own.
+func claudeHTTPError(kind, msg, requestID string, status int, req *http.Request, h http.Header) error {
+	body := strings.TrimSpace(msg)
+	if kind != "" {
+		body = strings.TrimSpace(kind + ": " + body)
+	}
+	if requestID != "" {
+		body += " (request " + requestID + ")"
+	}
+	var method, u string
+	if req != nil {
+		method, u = req.Method, req.URL.String()
+	}
+	return newHTTPError(method, u, status, body, h)
+}
+
+// maxRetryWait is the longest the SDK may wait before it asks again. A call
+// holds a review slot while it waits.
+const maxRetryWait = 10 * time.Second
+
+// guardClaude sees each response before the SDK does. The SDK would wait as
+// long as the server says before a retry; and it reads a refusal whole,
+// decoding all of it, so it's given one with only the parts the bot shows.
+func guardClaude(req *http.Request, next option.MiddlewareNext) (*http.Response, error) {
+	resp, err := next(req)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now()
+	h := resp.Header
+	h.Del("Retry-After-Ms")
+	switch wait := parseWait(strings.TrimSpace(h.Get("Retry-After")), now, false); {
+	case resp.StatusCode == http.StatusTooManyRequests, wait.After(now.Add(maxRetryWait)):
+		// A rate limit goes back to the caller at once, as from the other
+		// clients: it pauses the account, and the job gives up its slot.
+		h.Set("X-Should-Retry", "false")
+	case wait.IsZero():
+		h.Del("Retry-After") // not a time this package knows, so none for the SDK
+	}
+	if resp.StatusCode >= 400 {
+		data := readErrorBody(resp.Body)
+		resp.Body.Close()
+		plain, _ := json.Marshal(map[string]any{"error": claudeErrorIn(data)})
+		resp.Body = io.NopCloser(bytes.NewReader(plain))
+	}
+	return resp, nil
+}
+
+// claudeErrorDetail is what the bot shows of an error the API reports.
+type claudeErrorDetail struct {
+	Type    string `json:"type"`
+	Message string `json:"message"`
+}
+
+// claudeErrorIn reads an error's body or event. One of another form (a
+// proxy's page, say) becomes the message.
+func claudeErrorIn(data []byte) claudeErrorDetail {
+	var e struct {
+		Error claudeErrorDetail `json:"error"`
+	}
+	if docLimits.decode(data, &e) != nil || e.Error == (claudeErrorDetail{}) {
+		return claudeErrorDetail{Message: textutil.Truncate(strings.TrimSpace(string(data)), 4000)}
+	}
+	return e.Error
 }
 
 // anthropicTurn is an answer as Claude gave it, sent back as it is on the
@@ -244,36 +527,61 @@ func anthropicError(err error) error {
 	if !errors.As(err, &ae) {
 		return err
 	}
-	body := strings.TrimSpace(ae.Message)
-	if t := string(ae.Type()); t != "" {
-		body = strings.TrimSpace(t + ": " + body)
-	}
-	if ae.RequestID != "" {
-		body += " (request " + ae.RequestID + ")"
-	}
-	var method, u string
-	if ae.Request != nil {
-		method, u = ae.Request.Method, ae.Request.URL.String()
-	}
 	var h http.Header
 	if ae.Response != nil {
 		h = ae.Response.Header
 	}
-	he := newHTTPError(method, u, ae.StatusCode, body, h)
-	return he
+	return claudeHTTPError(string(ae.Type()), ae.Message, ae.RequestID, ae.StatusCode, ae.Request, h)
 }
 
+// get reads a JSON answer whole, for the caller to decode: the SDK's own
+// decoding takes over a thousand times the memory of some answers' text.
+func (a *anthropicClient) get(ctx context.Context, path string, opts ...option.RequestOption) ([]byte, error) {
+	var resp *http.Response
+	if err := a.client.Get(ctx, path, nil, &resp, opts...); err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	return readLimited(resp.Body, a.cfg.jsonLimit())
+}
+
+// maxModelPages is the most pages of a model list that are read. The API's
+// have 20 models each.
+const maxModelPages = 200
+
 func (a *anthropicClient) Models(ctx context.Context) ([]string, error) {
-	pager := a.client.Models.ListAutoPaging(ctx, anthropic.ModelListParams{})
 	var ids []string
-	for pager.Next() {
-		ids = append(ids, pager.Current().ID)
+	var opts []option.RequestOption
+	var size int64
+	for range maxModelPages {
+		data, err := a.get(ctx, "v1/models", opts...)
+		if err != nil {
+			return nil, anthropicError(err)
+		}
+		// All pages together may be as large as another server's one list.
+		if size += int64(len(data)); size > a.cfg.jsonLimit() {
+			return nil, tooLarge(a.cfg.jsonLimit())
+		}
+		var page struct {
+			Data []struct {
+				ID string `json:"id"`
+			} `json:"data"`
+			HasMore *bool  `json:"has_more"`
+			LastID  string `json:"last_id"`
+		}
+		if err := listLimits.decode(data, &page); err != nil {
+			return nil, fmt.Errorf("decode the model list: %w", err)
+		}
+		for _, m := range page.Data {
+			ids = append(ids, m.ID)
+		}
+		if len(page.Data) == 0 || page.LastID == "" || page.HasMore != nil && !*page.HasMore {
+			sort.Strings(ids)
+			return ids, nil
+		}
+		opts = []option.RequestOption{option.WithQuery("after_id", page.LastID)}
 	}
-	if err := pager.Err(); err != nil {
-		return nil, anthropicError(err)
-	}
-	sort.Strings(ids)
-	return ids, nil
+	return nil, badAnswerf("its model list has more than %d pages", maxModelPages)
 }
 
 // Limits reads the model's context window and output cap from the Models
@@ -282,7 +590,7 @@ func (a *anthropicClient) Limits(ctx context.Context) (Limits, error) {
 	if a.cfg.Model == "" {
 		return Limits{}, errors.New("no model selected")
 	}
-	m, err := a.client.Models.Get(ctx, a.cfg.Model, anthropic.ModelGetParams{})
+	data, err := a.get(ctx, "v1/models/"+url.PathEscape(a.cfg.Model))
 	if err != nil {
 		var ae *anthropic.Error
 		if errors.As(err, &ae) && ae.StatusCode == http.StatusNotFound {
@@ -290,8 +598,15 @@ func (a *anthropicClient) Limits(ctx context.Context) (Limits, error) {
 		}
 		return Limits{}, anthropicError(err)
 	}
-	if m.MaxInputTokens <= 0 && m.MaxTokens <= 0 {
+	var m struct {
+		Input  tokenCount `json:"max_input_tokens"`
+		Output tokenCount `json:"max_tokens"`
+	}
+	if err := docLimits.decode(data, &m); err != nil {
+		return Limits{}, fmt.Errorf("decode the model's limits: %w", err)
+	}
+	if m.Input == 0 && m.Output == 0 {
 		return Limits{}, errNoLimits
 	}
-	return Limits{Context: int(m.MaxInputTokens), Output: int(m.MaxTokens)}, nil
+	return Limits{Context: int(m.Input), Output: int(m.Output)}, nil
 }

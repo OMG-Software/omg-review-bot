@@ -24,6 +24,9 @@ type botThread struct {
 	// (see isFixNote). The bot said it, and the thread is still open: closing
 	// it failed, so it is not said again.
 	confirmed bool
+	// byPerson: resolved by someone, or by the bot after a discussion, rather
+	// than by the bot on finding the code fixed.
+	byPerson bool
 }
 
 // The starts of the replies that close a finding as fixed.
@@ -78,34 +81,6 @@ func botRoots(comments []github.ReviewComment, login string) []github.ReviewComm
 		}
 	}
 	return out
-}
-
-// loadBotThreads pairs the bot's findings with their thread state. known is
-// false when GitHub's GraphQL API couldn't be read; every thread then counts
-// as unresolved, so the bot errs towards not approving.
-func (b *Bot) loadBotThreads(ctx context.Context, cl *github.Client, pr *store.PR, mine []github.ReviewComment) (threads []botThread, known bool) {
-	threads = make([]botThread, 0, len(mine))
-	for i := range mine {
-		threads = append(threads, botThread{root: &mine[i]})
-	}
-	if len(threads) == 0 {
-		return threads, true
-	}
-	ts, err := cl.ReviewThreads(ctx, pr.Repo, pr.Number)
-	if err != nil {
-		b.logf("warn", pr.Repo, pr.Number, "could not read review thread states: %v", err)
-		return threads, false
-	}
-	byRoot := make(map[int64]github.ReviewThread, len(ts))
-	for _, t := range ts {
-		byRoot[t.RootCommentID] = t
-	}
-	for i := range threads {
-		if t, ok := byRoot[threads[i].root.ID]; ok {
-			threads[i].nodeID, threads[i].resolved = t.ID, t.IsResolved
-		}
-	}
-	return threads, true
 }
 
 // atOrAbove reports whether a finding at sev reaches level (the approval or
@@ -169,6 +144,9 @@ func (b *Bot) logResolveDenied(pr *store.PR, root *github.ReviewComment, err err
 // With noResolve the thread is only answered: a refusal to resolve threads has
 // already come, so asking again would only get it again.
 func (b *Bot) replyAndResolve(ctx context.Context, cl *github.Client, pr *store.PR, t *botThread, text string, noResolve bool) error {
+	// The thread is open, so it's owed no reopen; and the reply below isn't the
+	// one that would have settled it (see settleArrived).
+	b.clearReopenOwed(pr, t.root)
 	if len(t.replies) == 0 && !t.confirmed {
 		if _, err := cl.ReplyToReviewComment(ctx, pr.Repo, pr.Number, t.root.ID, text); err != nil {
 			return fmt.Errorf("reply: %w", err)
@@ -182,10 +160,23 @@ func (b *Bot) replyAndResolve(ctx context.Context, cl *github.Client, pr *store.
 		return fmt.Errorf("resolve thread: %w", err)
 	}
 	t.resolved = true
+	b.recordResolved(pr, t.root.ID, false)
 	for _, id := range t.replies {
 		_ = b.store.MarkHandled(id, "thread-fixed", pr.Repo, pr.Number, 0)
 	}
 	return nil
+}
+
+// recordResolved records that the bot resolved the thread that starts at
+// commentID (settled: after a discussion). The next read of the threads would
+// too, unless the comment is deleted before it.
+// It reports whether it could.
+func (b *Bot) recordResolved(pr *store.PR, commentID int64, settled bool) bool {
+	if err := b.store.ResolvePostedFinding(commentID, settled); err != nil {
+		b.logf("warn", pr.Repo, pr.Number, "could not record that a finding is resolved: %v", err)
+		return false
+	}
+	return true
 }
 
 // ---------- fix verification ----------
@@ -300,6 +291,21 @@ func (b *Bot) verifyFixes(ctx context.Context, st settings.Settings, lc llm.Clie
 	for _, path := range paths {
 		idx := byPath[path]
 		st0, inPR := status[path]
+		if !inPR && github.FilesCut(files) {
+			// The list ends before it has every file, so the PR may well
+			// change this one still.
+			fmt.Fprintf(raw, "findings on %s kept: GitHub's list of this pull request's files is cut short, and the file isn't in it\n\n", path)
+			continue
+		}
+		if !inPR && changed == nil {
+			// The commits couldn't be compared, so any file listed may be this
+			// one under another name (even a modified one, if it was renamed
+			// back). None is if this one is still there.
+			if _, err := cl.FileContent(ctx, pr.Repo, path, head); err != nil {
+				fmt.Fprintf(raw, "findings on %s kept: the file may have another name now (%v)\n\n", path, err)
+				continue
+			}
+		}
 		if !inPR || st0 == "removed" {
 			why := "this file is no longer changed by the pull request"
 			if st0 == "removed" {
@@ -332,8 +338,9 @@ func (b *Bot) verifyFixes(ctx context.Context, st settings.Settings, lc llm.Clie
 			b.logf("warn", pr.Repo, pr.Number, "model context too small to verify fixes in %s", path)
 			continue
 		}
-		user := fmt.Sprintf("Pull request %s#%d: %s\nFile: %s (latest commit %s)\n\nCurrent file (line numbers on the left):\n```\n%s```\n\nIssues raised earlier on this file:\n%s\nRespond with the JSON object only.",
-			pr.Repo, pr.Number, pr.Title, path, short(head), fileView(content, lines, budget), issues.String())
+		view := viewFile(content, lines, budget)
+		user := fmt.Sprintf("Pull request %s#%d: %s\nFile: %s (latest commit %s)\n\n%s:\n```\n%s```\n\nIssues raised earlier on this file:\n%s\nRespond with the JSON object only.",
+			pr.Repo, pr.Number, pr.Title, path, short(head), view.describe(), view.text, issues.String())
 		var out verifyOutput
 		usage, rawOut, err := b.chatJSON(ctx, lc, st, verifySchema, "fix_check", verifySystemPrompt, user, &out)
 		fmt.Fprintf(raw, "===== fix check: %s =====\n%s\n\n", path, rawOut)
@@ -353,6 +360,10 @@ func (b *Bot) verifyFixes(ctx context.Context, st settings.Settings, lc llm.Clie
 				continue
 			}
 			delete(want, r.ID) // one reply per thread even if the model repeats an id
+			if why := view.unsure(threads[i].root.AnyLine(), hunkLine(threads[i].root.DiffHunk)); why != "" {
+				fmt.Fprintf(raw, "issue %d kept open: %s\n\n", r.ID, why)
+				continue
+			}
 			reason := sanitizeModelText(textutil.Truncate(r.Reason, 500))
 			text := fmt.Sprintf("%s%s`.", confirmedFixedNote, short(head))
 			if reason != "" {
@@ -370,6 +381,16 @@ func stripFooter(body string) string {
 		return body[:i]
 	}
 	return body
+}
+
+// hunkLine is the code a comment was made on: the last line of its diff hunk,
+// without the diff's mark.
+func hunkLine(hunk string) string {
+	l := lastLines(hunk, 1)
+	if l == "" || strings.HasPrefix(l, "@@") {
+		return ""
+	}
+	return l[1:]
 }
 
 func lastLines(s string, n int) string {
@@ -399,9 +420,10 @@ func sortedUnique(xs []int) []int {
 // COMMENT review replaces neither an approval nor a change request on
 // GitHub, so each has to be dismissed once it no longer holds.
 type standing struct {
-	withdrawApproval bool // something at the approval level is open
-	blocking         int  // how many, for the dismissal message
-	liftRequest      bool // nothing at the request-changes level is open
+	withdrawApproval bool   // something at the approval level is open, or why says what else
+	blocking         int    // how many, for the dismissal message
+	why              string // what the dismissal message says instead, if not ""
+	liftRequest      bool   // nothing at the request-changes level is open
 }
 
 // dismissStanding dismisses the bot's approvals and/or change requests, as s
@@ -413,13 +435,35 @@ type standing struct {
 // are only dismissed when one is in force: the bot's latest approval or
 // change request is one, or the approvals that replaced it are being
 // withdrawn now.
+//
+// What GitHub refuses, or can't be asked, is recorded as owed (see
+// store.OwedDismissal), for syncApproval to try again.
 func (b *Bot) dismissStanding(ctx context.Context, st settings.Settings, cl *github.Client, pr *store.PR, login string, s standing, reviews []github.Review) {
 	if !s.withdrawApproval && !s.liftRequest {
 		return
 	}
+	withdraw := s.why
+	if withdraw == "" {
+		withdraw = fmt.Sprintf("%d unresolved finding(s) at %s or above.", s.blocking, settings.SeverityInfo(st.Review.ApprovalLevel).Label)
+	}
+	// What s doesn't ask for stays as it is.
+	owe := func(approval, request bool) {
+		b.oweDismissal(pr, func(o *store.OwedDismissal) {
+			if s.withdrawApproval {
+				o.Withdraw = ""
+				if approval {
+					o.Withdraw = withdraw
+				}
+			}
+			if s.liftRequest {
+				o.Lift = request
+			}
+		})
+	}
 	if reviews == nil {
 		var err error
 		if reviews, err = cl.Reviews(ctx, pr.Repo, pr.Number); err != nil {
+			owe(true, true)
 			b.logf("warn", pr.Repo, pr.Number, "could not list reviews to update the bot's approval or change request: %v", err)
 			return
 		}
@@ -441,9 +485,10 @@ func (b *Bot) dismissStanding(ctx context.Context, st settings.Settings, cl *git
 	withdrawing := s.withdrawApproval && approvals > 0
 	lifting := s.liftRequest && requests > 0 && (latest == "CHANGES_REQUESTED" || withdrawing)
 	if !withdrawing && !lifting {
+		owe(false, false)
 		return
 	}
-	withdraw := fmt.Sprintf("%d unresolved finding(s) at %s or above.", s.blocking, settings.SeverityInfo(st.Review.ApprovalLevel).Label)
+	var approvalLeft, requestLeft bool // one couldn't be dismissed
 	lift := "Changes are no longer requested by this bot."
 	if st.Review.RequestChangesOn() {
 		lift = fmt.Sprintf("No unresolved findings at %s or above.", settings.SeverityInfo(st.Review.RequestChangesLevel).Label)
@@ -452,22 +497,96 @@ func (b *Bot) dismissStanding(ctx context.Context, st settings.Settings, cl *git
 		if r.User.Login != login {
 			continue
 		}
-		var msg, what string
+		var msg, what, event string
 		switch {
 		case r.State == "APPROVED" && withdrawing:
-			msg, what = withdraw, "approval"
+			msg, what, event = withdraw, "approval", "APPROVE"
 		case r.State == "CHANGES_REQUESTED" && lifting:
-			msg, what = lift, "change request"
+			msg, what, event = lift, "change request", "REQUEST_CHANGES"
 		default:
 			continue
 		}
+		// Recorded first: an approval that reads as dismissed by someone else
+		// isn't given again (see dismissedByOthers).
+		if err := b.store.SetVerdictWithdrawn(pr.AccountID, pr.Repo, pr.Number, r.ID, event, true); err != nil {
+			b.logf("warn", pr.Repo, pr.Number, "could not record the withdrawal of %s %d: %v", what, r.ID, err)
+		}
 		if err := cl.DismissReview(ctx, pr.Repo, pr.Number, r.ID, msg); err != nil {
+			if err := b.store.SetVerdictWithdrawn(pr.AccountID, pr.Repo, pr.Number, r.ID, event, false); err != nil {
+				b.logf("warn", pr.Repo, pr.Number, "could not record that %s %d stands: %v", what, r.ID, err)
+			}
 			b.logf("warn", pr.Repo, pr.Number, "could not withdraw %s %d: %v", what, r.ID, err)
+			if event == "APPROVE" {
+				approvalLeft = true
+			} else {
+				requestLeft = true
+			}
 			continue
 		}
 		b.logf("info", pr.Repo, pr.Number, "withdrew %s: %s", what, msg)
 	}
+	owe(approvalLeft, requestLeft)
 }
+
+// oweDismissal has change update what pr's reviews are owed.
+func (b *Bot) oweDismissal(pr *store.PR, change func(o *store.OwedDismissal)) {
+	was, err := b.store.OwedDismissal(pr.AccountID, pr.Repo, pr.Number)
+	if err == nil {
+		now := was
+		if change(&now); now == was {
+			return
+		}
+		err = b.store.SetOwedDismissal(pr.AccountID, pr.Repo, pr.Number, now)
+	}
+	if err != nil {
+		b.logf("warn", pr.Repo, pr.Number, "could not record which of the bot's reviews are still to be withdrawn: %v", err)
+	}
+}
+
+// retryDismissal tries again what dismissStanding couldn't do, for a PR whose
+// commit has no review of its own to say what should stand. A change request is
+// lifted only if nothing that it's for has been opened again since.
+func (b *Bot) retryDismissal(ctx context.Context, st settings.Settings, cl *github.Client, pr *store.PR, login string) error {
+	owed, err := b.store.OwedDismissal(pr.AccountID, pr.Repo, pr.Number)
+	if err != nil {
+		return err
+	}
+	s := standing{withdrawApproval: st.Review.ApprovalOn() && owed.Withdraw != "", why: owed.Withdraw}
+	if owed.Lift {
+		t, err := b.loadThreads(ctx, cl, pr, login)
+		if err != nil {
+			return err
+		}
+		held, _, err := b.loadHeld(pr)
+		if err != nil {
+			return err
+		}
+		level := st.Review.RequestChangesLevel
+		s.liftRequest = t.known && t.open(level)+countFindings(level, held) == 0
+	}
+	b.dismissStanding(ctx, st, cl, pr, login, s, nil)
+	return nil
+}
+
+// dismissedByOthers reports whether one of the bot's approvals of head, from
+// its latest review on (whose GitHub ID is since), was dismissed by someone
+// else, a person or a rule of the repository. A dismissed review doesn't say
+// what it was, so one that isn't recorded counts as an approval.
+func dismissedByOthers(reviews []github.Review, verdicts map[int64]store.Verdict, login, head string, since int64) bool {
+	for _, r := range reviews {
+		if r.User.Login != login || r.State != "DISMISSED" || r.CommitID != head || r.ID < since {
+			continue
+		}
+		if v, ok := verdicts[r.ID]; !ok || v.Event == "APPROVE" && !v.Withdrawn {
+			return true
+		}
+	}
+	return false
+}
+
+// approvalMarker is in the body of an approval that isn't a review (see
+// syncApproval), to tell the two apart.
+const approvalMarker = "<!-- prbot:approval -->"
 
 // syncApproval keeps the approval and change request in line with the
 // findings between pushes, e.g. after a thread is resolved in conversation:
@@ -476,54 +595,164 @@ func (b *Bot) dismissStanding(ctx context.Context, st settings.Settings, cl *git
 // request once nothing at or above the request-changes level is open. It
 // doesn't request changes between pushes: a thread reopened by hand only
 // withdraws the approval, and the next review requests changes again.
+//
+// It never approves what a review couldn't have: a commit with files that no
+// model was shown, or one that isn't the head any more. An approval someone
+// else dismissed isn't given again until another review. One given for
+// another base branch, or for an earlier commit when the later ones won't be
+// reviewed, is withdrawn.
 func (b *Bot) syncApproval(ctx context.Context, st settings.Settings, cl *github.Client, pr *store.PR, login string) error {
-	if (!st.Review.ApprovalOn() && !st.Review.RequestChangesOn()) || pr.HeadSHA == "" || pr.ReviewedSHA != pr.HeadSHA || !pr.Open {
+	apOn := st.Review.ApprovalOn()
+	if (!apOn && !st.Review.RequestChangesOn()) || pr.HeadSHA == "" || !pr.Open {
 		return nil
 	}
-	comments, err := cl.ReviewComments(ctx, pr.Repo, pr.Number)
+	if pr.Status == "limit" || pr.Status == "error" {
+		// Not reviewed again, but its last review may have reached GitHub
+		// without the bot hearing so: its approval stands then.
+		if _, err := b.confirmPosted(ctx, st, pr); err != nil {
+			return err
+		}
+	}
+	rv, err := b.store.LatestPostedReview(pr.AccountID, pr.Repo, pr.Number)
 	if err != nil {
 		return err
 	}
-	threads, known := b.loadBotThreads(ctx, cl, pr, botRoots(comments, login))
-	if !known {
+	if rv == nil {
+		return b.retryDismissal(ctx, st, cl, pr, login)
+	}
+	why := ""
+	// The PR is at a commit, or on a base branch, that the review wasn't of.
+	behind := rv.HeadSHA != pr.HeadSHA || pr.ReviewedSHA != pr.HeadSHA
+	switch {
+	case rv.BaseRef != "" && pr.BaseRef != "" && rv.BaseRef != pr.BaseRef:
+		why = "The pull request was moved to another base branch since this approval."
+	case pr.Status == "limit" && behind:
+		why = "The pull request changed since this approval, and I don't review it again: it reached its review limit."
+	case pr.Status == "error" && behind:
+		why = "The pull request changed since this approval, and I couldn't review it again."
+	}
+	if why != "" {
+		b.dismissStanding(ctx, st, cl, pr, login, standing{withdrawApproval: apOn, why: why}, nil)
 		return nil
+	}
+	missed := missedFiles(rv)
+	if pr.ReviewedSHA != pr.HeadSHA || rv.HeadSHA != pr.HeadSHA {
+		// No review was posted for this commit (e.g. nothing reviewable), or
+		// only part of one.
+		if rv.HeadSHA == pr.HeadSHA && missed != "" {
+			b.dismissStanding(ctx, st, cl, pr, login, standing{withdrawApproval: apOn, why: missed}, nil)
+			return nil
+		}
+		return b.retryDismissal(ctx, st, cl, pr, login)
+	}
+	t, err := b.loadThreads(ctx, cl, pr, login)
+	if err != nil {
+		return err
+	}
+	if !t.known {
+		return nil
+	}
+	// The findings without a thread: listed in the review's text, or held for
+	// the next one.
+	held, _, err := b.loadHeld(pr)
+	if err != nil {
+		return err
 	}
 	reviews, err := cl.Reviews(ctx, pr.Repo, pr.Number)
 	if err != nil {
 		return err
 	}
 	var notes []string
-	reviewedHead, approvedHead := false, false
+	approvedHead := false
 	for _, r := range reviews { // oldest first
-		if r.User.Login != login {
+		if r.User.Login != login || r.CommitID != pr.HeadSHA {
 			continue
 		}
-		if ns, ok := noteSeverities(r.Body); ok && r.CommitID == pr.HeadSHA {
-			notes, reviewedHead = ns, true
+		if ns, ok := noteSeverities(r.Body); ok {
+			notes = ns
 		}
-		if r.State == "APPROVED" && r.CommitID == pr.HeadSHA {
+		if r.State == "APPROVED" {
 			approvedHead = true
 		}
 	}
-	if !reviewedHead {
-		return nil // no review was posted for this commit (e.g. nothing reviewable)
+	open := func(level string) int {
+		// The review's own marker has the same findings. It can be edited, so
+		// it only ever adds to what's stored (which lacks the notes of a review
+		// from before they were).
+		return t.open(level) + max(countFindings(level, held), countLevels(level, notes))
 	}
-	apOn := st.Review.ApprovalOn()
-	blocking := countOpen(st.Review.ApprovalLevel, threads) + countLevels(st.Review.ApprovalLevel, notes)
-	requesting := countOpen(st.Review.RequestChangesLevel, threads) + countLevels(st.Review.RequestChangesLevel, notes)
+	blocking, requesting := open(st.Review.ApprovalLevel), open(st.Review.RequestChangesLevel)
+	if apOn && blocking == 0 && missed != "" {
+		// Nor does an approval stand that was given before this review.
+		b.dismissStanding(ctx, st, cl, pr, login, standing{withdrawApproval: true, why: missed, liftRequest: requesting == 0}, reviews)
+		return nil
+	}
 	if apOn && blocking == 0 && !approvedHead {
+		// A review from before the bot recorded what it left out (its BaseRef
+		// is empty) can't say that it saw everything. The next one does.
+		if rv.BaseRef == "" {
+			b.liftIfClear(ctx, st, cl, pr, login, requesting, reviews)
+			return nil
+		}
+		verdicts, err := b.store.Verdicts(pr.AccountID, pr.Repo, pr.Number)
+		if err != nil {
+			return err
+		}
+		if dismissedByOthers(reviews, verdicts, login, pr.HeadSHA, rv.GHReviewID) {
+			b.liftIfClear(ctx, st, cl, pr, login, requesting, reviews)
+			return nil
+		}
+		if why := b.moved(ctx, cl, pr, pr.HeadSHA, pr.BaseRef); why != "" {
+			b.logf("info", pr.Repo, pr.Number, "not approving %s: %s", short(pr.HeadSHA), why)
+			return nil
+		}
 		// An approval replaces the bot's change request too, so nothing to lift.
 		level := settings.SeverityInfo(st.Review.ApprovalLevel).Label
-		body := fmt.Sprintf("✅ **Approved:** every finding at %s or above is now resolved.\n<!-- prbot:approval -->", level)
-		if _, err := cl.CreateReview(ctx, pr.Repo, pr.Number, github.ReviewRequest{CommitID: pr.HeadSHA, Body: body, Event: "APPROVE"}); err != nil {
+		body := fmt.Sprintf("✅ **Approved:** every finding at %s or above is now resolved.\n"+approvalMarker, level)
+		posted, err := cl.CreateReview(ctx, pr.Repo, pr.Number, github.ReviewRequest{CommitID: pr.HeadSHA, Body: body, Event: "APPROVE"})
+		if err != nil {
 			return fmt.Errorf("approve: %w", err)
 		}
+		b.recordVerdict(pr, posted.ID, "APPROVE")
 		b.logf("info", pr.Repo, pr.Number, "approved %s: no unresolved findings at %s or above", short(pr.HeadSHA), level)
 		return nil
+	}
+	if apOn && blocking == 0 { // the approval of this commit holds after all
+		b.oweDismissal(pr, func(o *store.OwedDismissal) { o.Withdraw = "" })
 	}
 	b.dismissStanding(ctx, st, cl, pr, login, standing{
 		withdrawApproval: apOn && blocking > 0, blocking: blocking,
 		liftRequest: requesting == 0,
 	}, reviews)
 	return nil
+}
+
+// liftIfClear lifts the bot's change request, when it isn't replaced by an
+// approval, if nothing at the request-changes level is open.
+func (b *Bot) liftIfClear(ctx context.Context, st settings.Settings, cl *github.Client, pr *store.PR, login string, requesting int, reviews []github.Review) {
+	b.dismissStanding(ctx, st, cl, pr, login, standing{liftRequest: requesting == 0}, reviews)
+}
+
+// unlistedFiles stands, among the files a review skipped, for those that
+// GitHub's list of the pull request's files left out (see github.FilesCut).
+var unlistedFiles = store.SkippedFile{Holds: true}
+
+// missedFiles is why rv, a posted review, can't leave its commit approved, or ""
+// if it saw every file that matters.
+func missedFiles(rv *store.Review) string {
+	if len(rv.Unreviewed) == 0 && holding(rv.Skipped) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("Not approved any more: the review of %s couldn't cover every file.", short(rv.HeadSHA))
+}
+
+// holding counts the skipped files that hold back approval.
+func holding(skipped []store.SkippedFile) int {
+	n := 0
+	for _, f := range skipped {
+		if f.Holds {
+			n++
+		}
+	}
+	return n
 }

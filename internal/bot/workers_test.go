@@ -3,8 +3,6 @@ package bot
 import (
 	"context"
 	"fmt"
-	"io"
-	"log/slog"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -36,7 +34,7 @@ func newWorkerEnv(t *testing.T) *workerEnv {
 	t.Cleanup(func() { _ = st.Close() })
 	e := &workerEnv{
 		t:       t,
-		b:       New(st, t.TempDir(), slog.New(slog.NewTextHandler(io.Discard, nil))),
+		b:       newTestBot(t, st, t.TempDir()),
 		started: make(chan job, 16),
 		release: map[string]chan struct{}{},
 		running: map[string]bool{},
@@ -229,7 +227,7 @@ func TestWorkingOrderedByJobStart(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
-	b := New(st, t.TempDir(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	b := newTestBot(t, st, t.TempDir())
 	slot := func(i int) context.Context { return context.WithValue(context.Background(), workerSlot{}, i) }
 	pr := &store.PR{Repo: "acme/web", Number: 1}
 
@@ -369,7 +367,7 @@ func TestAdmitIsTheStopBarrier(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
-	b := New(st, t.TempDir(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	b := newTestBot(t, st, t.TempDir())
 	if !b.admit(context.Background(), 0, job{repo: "acme/web", number: 1}) {
 		t.Fatal("not admitted while reviews run")
 	}

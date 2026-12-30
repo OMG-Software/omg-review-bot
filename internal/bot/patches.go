@@ -32,8 +32,14 @@ const (
 	// removed) before it stops trying: such a file leaves its slot for the
 	// next, so without a cap a pull request full of assets would cost a
 	// fetch of each on every push. Files set aside without a fetch (a known
-	// binary type, or no merge base) don't count.
+	// binary type, one that hasn't changed, or no merge base) don't count.
 	maxFailedRebuilds = 20
+	// maxUnchangedRebuilds is the same for files that turn out not to have
+	// changed. That's no failure: nothing in them needs a review. Nearly all
+	// are known without a fetch (see markUnchanged).
+	maxUnchangedRebuilds = 100
+	// emptyBlob is the SHA git gives contents of no bytes.
+	emptyBlob = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
 )
 
 // binaryExts are the extensions of files taken as binary without fetching
@@ -52,6 +58,26 @@ func init() {
 	}
 }
 
+// Why GitHub's or the bot's diff of a file is missing (PRFile.NoDiff), where
+// the review's plan goes by it.
+const (
+	noDiffBinary    = "binary"
+	noDiffUnchanged = "unchanged"
+	noDiffLimit     = "file limit reached"
+)
+
+// isMedia reports whether a file is an image, a font, or sound or video, by
+// its extension.
+func isMedia(name string) bool {
+	switch strings.ToLower(path.Ext(name)) {
+	case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".icns", ".tif", ".tiff", ".avif", ".heic",
+		".woff", ".woff2", ".ttf", ".otf", ".eot",
+		".mp3", ".mp4", ".m4a", ".mov", ".avi", ".wav", ".ogg", ".flac", ".webm", ".mkv":
+		return true
+	}
+	return false
+}
+
 // fillPatches gives each file in files that GitHub sent no patch for a patch
 // built from its contents, or, where that can't be done, a NoDiff saying why.
 // Deleted and ignored files are left alone. Files are rebuilt until there
@@ -61,7 +87,7 @@ func init() {
 func (b *Bot) fillPatches(ctx context.Context, cl *github.Client, st settings.Settings, pr *store.PR, files []github.PRFile, base, head string) {
 	ignore := compileGlobs(st.Review.IgnorePatterns)
 	var todo []int
-	have, needBase := 0, false
+	have, needBase, mayBeSame := 0, false, false
 	for i, f := range files {
 		switch {
 		case f.Status == "removed" || matchAny(ignore, f.Filename):
@@ -70,19 +96,19 @@ func (b *Bot) fillPatches(ctx context.Context, cl *github.Client, st settings.Se
 				have++
 			}
 		case binaryExts[strings.ToLower(path.Ext(f.Filename))]:
-			files[i].NoDiff = "binary"
+			files[i].NoDiff = noDiffBinary
+		case f.Status == "added" && f.SHA == emptyBlob:
+			files[i].NoDiff = noDiffUnchanged // an empty file: nothing to review
 		default:
 			todo = append(todo, i)
 			needBase = needBase || f.Status != "added"
+			mayBeSame = mayBeSame || f.Status != "added" && f.SHA != ""
 		}
 	}
-	if len(todo) == 0 {
-		return
-	}
 	room := max(st.Review.MaxFiles-have, 0)
-	if room == 0 {
+	if len(todo) == 0 || room == 0 && !mayBeSame {
 		for _, i := range todo {
-			files[i].NoDiff = "file limit reached"
+			files[i].NoDiff = noDiffLimit
 		}
 		return
 	}
@@ -94,6 +120,9 @@ func (b *Bot) fillPatches(ctx context.Context, cl *github.Client, st settings.Se
 		}
 		mergeBase = mb
 	}
+	if mayBeSame && mergeBase != "" {
+		todo = b.markUnchanged(ctx, cl, pr, files, todo, mergeBase)
+	}
 
 	// Each file is handed out only while fewer patches that take a review
 	// slot than room have been rebuilt, and fewer than maxFailedRebuilds
@@ -101,15 +130,17 @@ func (b *Bot) fillPatches(ctx context.Context, cl *github.Client, st settings.Se
 	// overshoot by at most a few files, which the review's own file limit
 	// then leaves out. stop says why the rest aren't tried.
 	var mu sync.Mutex
-	rebuilt, failed := 0, 0
+	rebuilt, failed, unchanged := 0, 0, 0
 	stop := func() string {
 		mu.Lock()
 		defer mu.Unlock()
 		switch {
 		case rebuilt >= room:
-			return "file limit reached"
+			return noDiffLimit
 		case failed >= maxFailedRebuilds:
 			return "GitHub sent no diff, and the review stopped rebuilding after " + strconv.Itoa(maxFailedRebuilds) + " files it couldn't use"
+		case unchanged >= maxUnchangedRebuilds:
+			return "GitHub sent no diff, and the review stopped looking after " + strconv.Itoa(maxUnchangedRebuilds) + " files that hadn't changed"
 		}
 		return ""
 	}
@@ -119,11 +150,21 @@ func (b *Bot) fillPatches(ctx context.Context, cl *github.Client, st settings.Se
 		wg.Go(func() {
 			for i := range work {
 				f := &files[i]
-				f.Patch, f.Additions, f.Deletions, f.NoDiff = rebuildPatch(ctx, cl, pr.Repo, *f, mergeBase, head)
+				var failure error
+				func() {
+					defer b.recovered(pr.Repo, pr.Number, "rebuilding a diff", &failure)
+					f.Patch, f.Additions, f.Deletions, f.NoDiff = rebuildPatch(ctx, cl, pr.Repo, *f, mergeBase, head)
+				}()
+				if failure != nil {
+					f.Patch, f.NoDiff = "", failure.Error()
+				}
 				mu.Lock()
-				if takesSlot(f.Patch) {
+				switch {
+				case takesSlot(f.Patch):
 					rebuilt++
-				} else {
+				case f.NoDiff == noDiffUnchanged:
+					unchanged++
+				default:
 					failed++ // fetched, and nothing the review can comment on
 				}
 				mu.Unlock()
@@ -147,6 +188,37 @@ func (b *Bot) fillPatches(ctx context.Context, cl *github.Client, st settings.Se
 	close(work)
 	wg.Wait()
 	b.logf("info", pr.Repo, pr.Number, "GitHub sent no diff for %d file(s); rebuilt %d for review from their contents", len(todo), rebuilt)
+}
+
+// markUnchanged sets aside the files of todo whose contents are those they had
+// at the merge base (they were only renamed, or given other permissions), and
+// returns the others. GitHub's line counts can't tell:
+// they're 0 for a large diff it left out too. One listing of the repository
+// covers them all; without it, or where it's cut short, they're fetched.
+func (b *Bot) markUnchanged(ctx context.Context, cl *github.Client, pr *store.PR, files []github.PRFile, todo []int, mergeBase string) []int {
+	tree, _, err := cl.TreeFiles(ctx, pr.Repo, mergeBase)
+	if err != nil {
+		b.logf("warn", pr.Repo, pr.Number, "could not list the files at %s, so files that may only have been renamed are compared one by one: %v", short(mergeBase), err)
+		return todo
+	}
+	was := make(map[string]string, len(tree))
+	for _, f := range tree {
+		was[f.Path] = f.SHA
+	}
+	var rest []int
+	for _, i := range todo {
+		f := &files[i]
+		name := f.Filename
+		if f.PreviousFilename != "" {
+			name = f.PreviousFilename
+		}
+		if f.Status != "added" && f.SHA != "" && was[name] == f.SHA {
+			f.NoDiff = noDiffUnchanged
+			continue
+		}
+		rest = append(rest, i)
+	}
+	return rest
 }
 
 // noMergeBase is why a file that isn't new isn't rebuilt without the merge base.
@@ -174,7 +246,7 @@ func rebuildPatch(ctx context.Context, cl *github.Client, repo string, f github.
 		case err != nil:
 			return "", unread
 		case gitBinary(text):
-			return "", "binary"
+			return "", noDiffBinary
 		case len(text) > maxRebuildBytes:
 			return "", "too large for a diff"
 		}
@@ -196,7 +268,7 @@ func rebuildPatch(ctx context.Context, cl *github.Client, repo string, f github.
 	}
 	patch, added, removed = diff.Unified(oldText, newText, patchContext)
 	if patch == "" {
-		return "", 0, 0, "unchanged"
+		return "", 0, 0, noDiffUnchanged
 	}
 	return patch, added, removed, ""
 }

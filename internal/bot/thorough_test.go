@@ -1009,7 +1009,7 @@ func TestNumberedFileEndsAtLastLine(t *testing.T) {
 			t.Errorf("numberedFile(%q) = %q; want %q", c.in, got, c.want)
 		}
 	}
-	if got := fileView("a\nb\n", []int{2}, 1); strings.Contains(got, "    3 |") {
+	if got := viewFile("a\nb\n", []int{2}, 1).text; strings.Contains(got, "    3 |") {
 		t.Errorf("fileView numbers a line past the end: %q", got)
 	}
 }

@@ -207,6 +207,15 @@ func TestAccountKey(t *testing.T) {
 	if accountKey(s1) == accountKey(s2) {
 		t.Error("two ChatGPT sign-ins share an account")
 	}
+	u1 := settings.LLM{Provider: "openai", BaseURL: "http://ann:hush-1@models.example/v1"}
+	u2 := u1
+	u2.BaseURL = "http://bob:hush-2@models.example/v1"
+	if accountKey(u1) == accountKey(u2) {
+		t.Error("two users of one server share an account")
+	}
+	if k := accountKey(u1); strings.Contains(k, "ann") || strings.Contains(k, "hush") {
+		t.Errorf("the account key %q holds the address's user or password", k)
+	}
 }
 
 func TestPauseUntil(t *testing.T) {
