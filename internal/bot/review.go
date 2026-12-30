@@ -359,16 +359,16 @@ func (b *Bot) settleReview(ctx context.Context, j job, r *startedReview, fetched
 		return
 	}
 	defer b.clearInterrupted(cur)
+	closed := false
 	cur.Status = "" // leave "reviewing" so recompute can decide
 	cur.ForceRetry = false
 	switch {
 	case errors.Is(err, errSkip):
 		uncountAttempt(cur)
-		if fetchedPull != nil && !newerOnGitHub(cur.GHUpdatedAt, fetchedPull.UpdatedAt) {
+		if closed = fetchedPull != nil && closedSince(cur, pr, fetchedPull); closed {
 			// Merged or closed, before a poll or webhook said so. Left open, it
 			// would be due, and queued again, until one did.
 			cur.Open, cur.GHUpdatedAt = false, fetchedPull.UpdatedAt
-			defer b.prClosed(cur) // once it's saved
 		}
 		b.recompute(cur, st)
 	case errors.Is(err, errSuperseded):
@@ -439,10 +439,24 @@ func (b *Bot) settleReview(ctx context.Context, j job, r *startedReview, fetched
 		cur.Status = "reviewed"
 		b.recompute(cur, st) // the head may have moved while we were reviewing
 	}
-	b.saveOutcome(cur)
+	if b.saveOutcome(cur) && closed {
+		b.prClosed(cur) // else settleLeftReviews does, once it's saved
+	}
 	// The run loop may be asleep until a deadline worked out before this
 	// one (a retry, say) existed.
 	b.kickDue()
+}
+
+// closedSince reports whether fetched, which found the PR closed, is newer than
+// cur, the PR as stored now (pr is the PR as the review started). GitHub's
+// times are to the second, so one equal to cur's only counts if nothing was
+// saved meanwhile: a reopen in the same second would carry it too. If that
+// leaves a closed PR open, it's still due, and its next review fetches it again.
+func closedSince(cur, pr *store.PR, fetched *github.PullRequest) bool {
+	if cur.GHUpdatedAt == pr.GHUpdatedAt && cur.UpdatedAt == pr.UpdatedAt {
+		return !newerOnGitHub(cur.GHUpdatedAt, fetched.UpdatedAt)
+	}
+	return newerOnGitHub(fetched.UpdatedAt, cur.GHUpdatedAt)
 }
 
 // syncHead moves the stored PR cur to the head the review fetched, when the
