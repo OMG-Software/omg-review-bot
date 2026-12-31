@@ -959,3 +959,22 @@ func TestReviewSharesItsWaitAcrossModels(t *testing.T) {
 		t.Errorf("budgets = %v, want a new one for the second review", budgets)
 	}
 }
+
+// A refused request that the caller can ask in another way goes back to it at
+// once, though there is a paused model to wait for: the one that refused works.
+func TestRefusalWithAFallbackIsNotWaitedOn(t *testing.T) {
+	e := newReviewEnv(t, "{}", noApproval)
+	clk := newFakeClock()
+	waited := e.waits(clk)
+	url, requests := refusing(t, http.StatusBadRequest, nil)
+	f := e.chatWith(t, e.cfg.LLM, modelAt("second", url))
+	e.b.pauses.limit(accountKey(e.cfg.LLM), clk.now().Add(30*time.Second), pausedModel{})
+	req := hello
+	req.HasFallback = true
+	if _, err := f.Chat(e.ctx, req); !llm.BadRequest(err) || isPause(err) {
+		t.Errorf("err = %v, want the second model's refusal", err)
+	}
+	if requests() != 1 || len(*waited) != 0 || inUse(f) != 1 {
+		t.Errorf("%d requests, waits %v, model %d in use; want one request, no wait, and the second model kept", requests(), *waited, inUse(f))
+	}
+}

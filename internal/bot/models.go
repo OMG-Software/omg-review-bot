@@ -397,7 +397,7 @@ func (f *failover) Chat(ctx context.Context, req llm.Request) (*llm.Response, er
 	c := &chatCall{asked: map[int]bool{}}
 	for {
 		resp, passedOver, err := f.try(ctx, req, c)
-		if err == nil || ctx.Err() != nil || errors.Is(err, llm.ErrToolsUnsupported) {
+		if err == nil || ctx.Err() != nil || errors.Is(err, llm.ErrToolsUnsupported) || req.HasFallback && llm.BadRequest(err) {
 			return resp, err
 		}
 		switch {
@@ -528,9 +528,10 @@ func (f *failover) try(ctx context.Context, req llm.Request, c *chatCall) (resp 
 		if ctx.Err() != nil {
 			return nil, false, err // the job is over, not the model
 		}
-		if errors.Is(err, llm.ErrToolsUnsupported) {
-			// The model works, just not with tools: the caller asks again
-			// without, and that goes to this model, not the ones that failed.
+		if errors.Is(err, llm.ErrToolsUnsupported) || req.HasFallback && llm.BadRequest(err) {
+			// The model works, just not with tools or with this request: the
+			// caller asks again in another way, and that goes to this model,
+			// not the ones that failed.
 			f.note(i, nil)
 			f.mu.Lock()
 			f.cur = i
