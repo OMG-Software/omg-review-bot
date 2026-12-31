@@ -32,6 +32,8 @@ Signed-off-by: Your Name <you@example.com>
 
 CI checks every commit in a pull request except merge commits. Commits already on `main` aren't
 checked, but every other one needs a sign-off, even if it was made before the DCO was introduced.
+The check is a reminder, not a safeguard: it runs the pull request's own copy of the script, so
+look closely at changes to `.github/` before merging.
 
 ### Adding a missing sign-off
 

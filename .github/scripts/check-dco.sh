@@ -23,11 +23,14 @@ for c in $commits; do
         continue
     fi
     missing=$((missing + 1))
-    git show -s --format='No sign-off from <%ae>: %h %s' "$c"
+    wanted="<$author>"
+    [[ "$committer" = "$author" ]] || wanted+=" or <$committer>"
+    found=${signed:+, only from <${signed//$'\n'/>, <}>}
+    echo "::error::$(git show -s --format='%h %s' "$c"): no sign-off from $wanted$found"
 done
 
 if [[ "$missing" -gt 0 ]]; then
-    echo "::error::$missing of $total commits have no matching Signed-off-by line. See CONTRIBUTING.md for how to add it."
+    echo "$missing of $total commits have no matching Signed-off-by line. See CONTRIBUTING.md for how to add it."
     exit 1
 fi
 echo "All $total commits are signed off."
