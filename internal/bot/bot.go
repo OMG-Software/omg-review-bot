@@ -620,6 +620,7 @@ func (b *Bot) admit(ctx context.Context, slot int, j job) bool {
 	if ctx.Err() != nil {
 		return false
 	}
+	account := b.accountNow(j) // it reads the store, so before the locks
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if !b.hasRoom(slot) {
@@ -631,7 +632,7 @@ func (b *Bot) admit(ctx context.Context, slot int, j job) bool {
 		return false
 	}
 	now := time.Now()
-	b.working[slot] = Activity{What: "Starting", Repo: j.repo, Number: j.number, Account: j.ownOrg(), Since: now, Started: now}
+	b.working[slot] = Activity{What: "Starting", Repo: j.repo, Number: j.number, Account: account, Since: now, Started: now}
 	return true
 }
 
@@ -1020,6 +1021,16 @@ func (b *Bot) jobOrg(j job) int64 {
 	return 0
 }
 
+// accountNow returns the account whose settings and models j runs with: the one
+// its PR belongs to now, whose name may have passed to it since j was queued.
+// If the PR isn't tracked, it's the one j was queued for.
+func (b *Bot) accountNow(j job) int64 {
+	if account := b.jobOrg(j); account != 0 {
+		return account
+	}
+	return j.ownOrg()
+}
+
 // refreshSlots reads the number of review slots, and one organization's share
 // of them, from the stored settings. With more, waiting jobs start at once.
 // With fewer, no job is cut short: those running finish, and no more start
@@ -1262,7 +1273,7 @@ var (
 
 // jobTime is how long j may take.
 func (b *Bot) jobTime(j job) time.Duration {
-	if own, err := b.store.OrgHasOwnModels(j.ownOrg()); err == nil && own {
+	if own, err := b.store.OrgHasOwnModels(b.accountNow(j)); err == nil && own {
 		return ownJobLimit
 	}
 	return jobLimit

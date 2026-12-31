@@ -388,27 +388,59 @@ func TestReplyCheckOfAPostedReviewIsForThePRsAccount(t *testing.T) {
 	}
 }
 
-// A job in another account's share is still its own account's: it's shown
-// against that account's PR as it starts, and has its models' time limit.
-func TestJobInAnothersShareIsItsOwnAccounts(t *testing.T) {
+// A job is shown, as it starts, against the PR of the account it runs for, and
+// has the time limit of that account's models: whose the PR is now, whichever
+// account it was queued for or has the share it's in. If the PR isn't tracked,
+// it's the account it was queued for.
+func TestJobRunsForThePRsAccount(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		tracked int64 // the PR's account now; 0 if it isn't tracked
+		job     job
+	}{
+		{"in another's share", 600, job{org: 500, owner: 600, ownerSet: true}},
+		{"moved since it was queued", 600, job{org: 500, owner: 500, ownerSet: true}},
+		{"queued for no known account", 600, job{org: 500, ownerSet: true}},
+		{"not tracked", 0, job{org: 500, owner: 600, ownerSet: true}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			b := newProgressBot(t)
+			if err := b.store.UpsertOrg(600, "acme", "Organization", 10); err != nil {
+				t.Fatal(err)
+			}
+			if err := b.store.SetOrgModels(600, "sealed"); err != nil {
+				t.Fatal(err)
+			}
+			if c.tracked != 0 {
+				if err := b.store.SavePR(&store.PR{Repo: "acme/web", Number: 7, AccountID: c.tracked, Open: true}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			j := c.job
+			j.kind, j.repo, j.number = jobReview, "acme/web", 7
+			if got := b.jobTime(j); got != ownJobLimit {
+				t.Errorf("it may take %s, want the limit on 600's own models, %s", got, ownJobLimit)
+			}
+			if !b.admit(t.Context(), 0, j) {
+				t.Fatal("it didn't start")
+			}
+			if _, working, _ := b.PRWork("acme/web", 7, 600); !working {
+				t.Error("it isn't shown against 600's PR")
+			}
+			if _, working, _ := b.PRWork("acme/web", 7, 500); working {
+				t.Error("it's shown against a PR of 500, whose share it's in")
+			}
+		})
+	}
+}
+
+// A job queued again whose account isn't known doesn't become that of the
+// account whose share it ran in, nor get its repository's priority.
+func TestRequeuedJobOfNoKnownAccount(t *testing.T) {
 	b := newProgressBot(t)
-	if err := b.store.UpsertOrg(600, "acme", "Organization", 10); err != nil {
-		t.Fatal(err)
-	}
-	if err := b.store.SetOrgModels(600, "sealed"); err != nil {
-		t.Fatal(err)
-	}
-	j := job{kind: jobReview, repo: "acme/web", number: 7, org: 500, owner: 600, ownerSet: true}
-	if got := b.jobTime(j); got != ownJobLimit {
-		t.Errorf("it may take %s, want the limit on 600's own models, %s", got, ownJobLimit)
-	}
-	if !b.admit(t.Context(), 0, j) {
-		t.Fatal("it didn't start")
-	}
-	if _, working, _ := b.PRWork("acme/web", 7, 600); !working {
-		t.Error("it isn't shown against its own account's PR")
-	}
-	if _, working, _ := b.PRWork("acme/web", 7, 500); working {
-		t.Error("it's shown against the PR of the account whose share it's in")
+	setPriority(t, b, 1, 500, "acme/web", 10)
+	b.enqueue(job{kind: jobReview, repo: "acme/web", number: 1, org: 500, ownerSet: true})
+	if q := b.Queue(); len(q) != 1 || q[0].Account != 0 || q[0].Priority != store.DefaultRepoPriority {
+		t.Errorf("queue = %+v, want one job of no known account with the default priority", q)
 	}
 }
