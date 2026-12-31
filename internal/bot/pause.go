@@ -139,6 +139,36 @@ func (p *pauseSet) shortWait(ctx context.Context, until time.Time, left time.Dur
 	return d, d <= busyPause && d <= left
 }
 
+// waitBudget is what a job has spent of busyWait. A job can have several model
+// clients, side by side too, and all of them draw on it: runJob puts it in the
+// job's context.
+type waitBudget struct {
+	mu    sync.Mutex
+	spent time.Duration
+	upTo  time.Time // counted so far: clients that wait at the same time count once
+}
+
+type waitBudgetKey struct{}
+
+// spend counts the time from from to to.
+func (w *waitBudget) spend(from, to time.Time) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if from.Before(w.upTo) {
+		from = w.upTo
+	}
+	if to.After(from) {
+		w.spent += to.Sub(from)
+		w.upTo = to
+	}
+}
+
+func (w *waitBudget) left() time.Duration {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return busyWait - w.spent
+}
+
 // until reports whether key is paused, and until when. resumed is true once
 // when it finds a pause that has ended.
 func (p *pauseSet) until(key string) (until time.Time, paused, resumed bool) {

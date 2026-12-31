@@ -836,3 +836,126 @@ func TestAJobWaitsSoLongInAll(t *testing.T) {
 		t.Errorf("waits = %v, want 5 of 2 minutes", *waited)
 	}
 }
+
+// A model that failed once is asked again when the paused one can't be waited
+// for: it may work by then, and no other is left.
+func TestFailedModelIsAskedWhenThereIsNoWaiting(t *testing.T) {
+	for name, spent := range map[string]time.Duration{"a usage limit": 0, "the job has waited enough": busyWait} {
+		t.Run(name, func(t *testing.T) {
+			e := newReviewEnv(t, "{}", noApproval)
+			clk := newFakeClock()
+			waited := e.waits(clk)
+			var mu sync.Mutex
+			requests := 0
+			// Fails the first time only.
+			second := &fakeLLM{}
+			answer := second.handler(t)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				requests++
+				first := requests == 1
+				mu.Unlock()
+				if first {
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
+				answer.ServeHTTP(w, r)
+			}))
+			t.Cleanup(srv.Close)
+			f := e.chatWith(t, e.cfg.LLM, modelAt("second", srv.URL))
+			pause := time.Hour
+			if spent > 0 {
+				pause = 30 * time.Second
+			}
+			f.own.spend(clk.now(), clk.now().Add(spent))
+			e.b.pauses.limit(accountKey(e.cfg.LLM), clk.now().Add(pause), pausedModel{})
+
+			if _, err := f.Chat(e.ctx, hello); err == nil || isPause(err) {
+				t.Fatalf("first request: %v, want the second model's failure", err)
+			}
+			mu.Lock()
+			if requests != 1 {
+				t.Errorf("the second model was sent the first request %d times, want once", requests)
+			}
+			mu.Unlock()
+			if _, err := f.Chat(e.ctx, hello); err != nil || f.Label() != "second" || len(*waited) != 0 {
+				t.Errorf("second request: %v by %s after waits %v; want the second model's answer at once", err, f.Label(), *waited)
+			}
+		})
+	}
+}
+
+// All of a job's clients draw on one budget, and waits side by side count once.
+func TestAJobsClientsShareTheWait(t *testing.T) {
+	e := newReviewEnv(t, "{}", noApproval)
+	clk := newFakeClock()
+	waited := e.waits(clk)
+	key := accountKey(e.cfg.LLM)
+	job := context.WithValue(e.ctx, waitBudgetKey{}, &waitBudget{})
+	var clients []*failover
+	for range 8 {
+		clients = append(clients, e.chatWith(t, e.cfg.LLM))
+	}
+	for i, f := range clients {
+		e.b.pauses.limit(key, clk.now().Add(2*time.Minute), pausedModel{})
+		_, err := f.Chat(job, hello)
+		if i < 5 && err != nil || i >= 5 && !isPause(err) {
+			t.Fatalf("client %d: %v; want 5 answers after 2 minutes each, then the pause", i+1, err)
+		}
+	}
+	if len(*waited) != 5 {
+		t.Errorf("waits = %v, want 5 of 2 minutes", *waited)
+	}
+
+	var b waitBudget
+	start := clk.now()
+	b.spend(start, start.Add(2*time.Minute))
+	b.spend(start.Add(time.Minute), start.Add(3*time.Minute)) // overlaps
+	b.spend(start, start.Add(time.Minute))                    // all counted already
+	b.spend(start.Add(5*time.Minute), start.Add(6*time.Minute))
+	if got := busyWait - b.left(); got != 4*time.Minute {
+		t.Errorf("spent %v, want 4m", got)
+	}
+}
+
+// The models of a review wait on the budget of its job, and the next job has
+// one of its own.
+func TestReviewSharesItsWaitAcrossModels(t *testing.T) {
+	const clean = `{"summary":"Looks fine.","comments":[]}`
+	second := &fakeLLM{review: clean, quotaOffer: 1, retryAfter: "45"}
+	srv := httptest.NewServer(second.handler(t))
+	t.Cleanup(srv.Close)
+	e := newReviewEnv(t, clean, func(cfg *settings.Settings) {
+		noApproval(cfg)
+		cfg.Models = settings.Models{Strategy: settings.StrategyCollate, Configs: []settings.LLM{cfg.LLM, modelAt("second", srv.URL)}}
+	})
+	e.waits(newFakeClock())
+	var mu sync.Mutex
+	var budgets []*waitBudget
+	wait := e.b.pauses.sleep
+	e.b.pauses.sleep = func(ctx context.Context, d time.Duration) error {
+		b, _ := ctx.Value(waitBudgetKey{}).(*waitBudget)
+		mu.Lock()
+		budgets = append(budgets, b)
+		mu.Unlock()
+		return wait(ctx, d)
+	}
+	e.lm.quotaOffer, e.lm.retryAfter = 1, "45"
+	e.b.pollOnce(e.ctx)
+	drain(e.ctx, e.b)
+	if len(budgets) != 2 || budgets[0] == nil || budgets[0] != budgets[1] || budgets[0].left() >= busyWait {
+		t.Fatalf("budgets = %v, want both models to have drawn on one", budgets)
+	}
+
+	e.lm.mu.Lock()
+	e.lm.quotaOffer = e.lm.toolOffers + 1
+	e.lm.mu.Unlock()
+	pr, _ := e.st.GetPR("acme/web", 7)
+	if err := e.b.ReviewNow(pr.Repo, pr.Number, pr.AccountID); err != nil {
+		t.Fatal(err)
+	}
+	drain(e.ctx, e.b)
+	if len(budgets) != 3 || budgets[2] == nil || budgets[2] == budgets[0] {
+		t.Errorf("budgets = %v, want a new one for the second review", budgets)
+	}
+}

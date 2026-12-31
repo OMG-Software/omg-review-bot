@@ -1253,6 +1253,7 @@ func (b *Bot) runJob(ctx context.Context, j job) {
 	defer cancelCause(nil)
 	jctx, cancel := context.WithTimeout(jctx, b.jobTime(j))
 	defer cancel()
+	jctx = context.WithValue(jctx, waitBudgetKey{}, &waitBudget{})
 	switch j.kind {
 	case jobReview:
 		defer b.reviewDone(j)
