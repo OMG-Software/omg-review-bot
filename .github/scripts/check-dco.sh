@@ -4,7 +4,7 @@
 #   .github/scripts/check-dco.sh BASE HEAD
 set -euo pipefail
 
-if [ $# -ne 2 ]; then
+if [[ $# -ne 2 ]]; then
     echo "usage: $0 BASE HEAD" >&2
     exit 2
 fi
@@ -26,7 +26,7 @@ for c in $commits; do
     git show -s --format='No sign-off from <%ae>: %h %s' "$c"
 done
 
-if [ "$missing" -gt 0 ]; then
+if [[ "$missing" -gt 0 ]]; then
     echo "::error::$missing of $total commits have no matching Signed-off-by line. See CONTRIBUTING.md for how to add it."
     exit 1
 fi

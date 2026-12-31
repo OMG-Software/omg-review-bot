@@ -16,7 +16,7 @@ commit() { git commit -q --allow-empty -m "$1"; }
 check() { # check NAME WANTED_STATUS [BASE]
     bash "$script" "${3:-$base}" HEAD >"$t/out.log" 2>&1
     local got=$?
-    if [ "$got" -eq "$2" ]; then
+    if [[ "$got" -eq "$2" ]]; then
         echo "ok   $1"
     else
         echo "FAIL $1: exit status $got, want $2"
@@ -59,4 +59,4 @@ check "unsigned merge commit" 0
 commit "Change"$'\n\n'"$ann"
 check "unknown base" 128 0000000000000000000000000000000000000001
 
-[ "$fails" -eq 0 ] || { echo "$fails failed"; exit 1; }
+[[ "$fails" -eq 0 ]] || { echo "$fails failed"; exit 1; }

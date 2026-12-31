@@ -30,8 +30,8 @@ Signed-off-by: Your Name <you@example.com>
 - Only a person can sign off. If you used an AI tool, you're the one certifying the result. Credit
   the tool with a `Co-authored-by` line if you like, not a sign-off.
 
-CI checks every commit in a pull request except merge commits. Commits made before the DCO was
-introduced don't need a sign-off.
+CI checks every commit in a pull request except merge commits. Commits already on `main` aren't
+checked, but every other one needs a sign-off, even if it was made before the DCO was introduced.
 
 ### Adding a missing sign-off
 
