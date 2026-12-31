@@ -97,7 +97,8 @@ func released(pr *store.PR) bool {
 }
 
 // releaseDailyCapped lets PRs held by the daily review limit be reviewed
-// again, longest held first, as far as their organization has room. Freeing
+// again, as far as their organization has room: those of the repositories with
+// the highest priority first, and of these the longest held. Freeing
 // only as many as fit keeps the others from being queued and held again
 // (and told about it again). It also notes when the next place frees up, so
 // the run loop wakes then.
@@ -107,6 +108,7 @@ func (b *Bot) releaseDailyCapped(st settings.Settings) {
 		b.log.Warn("PRs at their daily review limit", "err", err)
 		return
 	}
+	b.sortByPriority(prs)
 	now := time.Now()
 	var wake time.Time
 	free := map[int64]int{}

@@ -375,18 +375,14 @@ func TestAdmitIsTheStopBarrier(t *testing.T) {
 		t.Fatalf("working = %+v, want the admitted job", w)
 	}
 	b.StopReviews()
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	defer cancel()
-	if b.admit(ctx, 1, job{repo: "acme/web", number: 2}) {
+	if b.admit(context.Background(), 1, job{repo: "acme/web", number: 2}) {
 		t.Fatal("admitted after StopReviews returned")
 	}
 	if s := b.Status(); len(s.Working) != 1 || s.Slots[1].What != "" {
 		t.Fatalf("status = %+v, want only the job admitted before the stop", s)
 	}
-	done := make(chan bool)
-	go func() { done <- b.admit(context.Background(), 1, job{repo: "acme/web", number: 2}) }()
 	b.ResumeReviews()
-	if !<-done {
+	if !b.admit(context.Background(), 1, job{repo: "acme/web", number: 2}) {
 		t.Fatal("not admitted after resuming")
 	}
 }

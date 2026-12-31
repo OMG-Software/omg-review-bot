@@ -136,7 +136,7 @@ func (s *Server) orgRepos(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	d := reposData(repos, orgBase(org)+"/repos", me(r).CanManage(org.ID))
+	d := reposData(repos, orgBase(org)+"/repos", me(r).CanManage(org.ID), me(r).Admin)
 	s.render(w, r, "repos.html", page{Title: org.Login + " · Repositories", Nav: "orgs", Org: org, Tab: "repos", D: d})
 }
 
@@ -170,6 +170,22 @@ func (s *Server) orgRepoToggle(w http.ResponseWriter, r *http.Request) {
 	}
 	s.bot.Wake()
 	http.Redirect(w, r, orgBase(org)+"/repos", http.StatusSeeOther)
+}
+
+// orgRepoPriority is for administrators only (see routes): priorities decide
+// between organizations too, so no organization sets its own.
+func (s *Server) orgRepoPriority(w http.ResponseWriter, r *http.Request) {
+	org := s.orgFor(w, r, true)
+	if org == nil {
+		return
+	}
+	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	rp, err := s.store.GetRepo(id)
+	if err != nil || rp == nil || rp.AccountID != org.ID {
+		s.notFound(w, r)
+		return
+	}
+	s.setRepoPriority(w, r, rp, orgBase(org)+"/repos")
 }
 
 // ---------- members ----------

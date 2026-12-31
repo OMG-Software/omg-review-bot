@@ -183,6 +183,7 @@ func (s *Server) routes() {
 	a("POST /reviews/resume", s.reviewsResume)
 	a("POST /repos/all", s.reposAll)
 	a("POST /repos/{id}/toggle", s.repoToggle)
+	a("POST /repos/{id}/priority", s.repoPriority)
 	a("GET /settings", s.settingsPage)
 	a("POST /settings", s.settingsSubmit)
 	a("GET /settings/models", s.instanceModelsPage)
@@ -197,6 +198,7 @@ func (s *Server) routes() {
 	a("POST /admin/users/{id}/disable", s.userSetDisabled)
 	a("GET /admin/webhooks", s.webhooksPage)
 	a("POST /orgs/{org}/daily-limit", s.orgDailyLimit)
+	a("POST /orgs/{org}/repos/{id}/priority", s.orgRepoPriority)
 	a("POST /api/test/github", s.apiTestGitHub)
 	s.mux = m
 }

@@ -1,0 +1,228 @@
+package bot
+
+import (
+	"fmt"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/OMG-Software/omg-review-bot/internal/store"
+)
+
+// setPriority stores repository id of organization org, if it isn't yet, and
+// sets its priority.
+func setPriority(t *testing.T, b *Bot, id, org int64, name string, priority int) {
+	t.Helper()
+	if err := b.store.UpsertRepo(id, org, org, name, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.SetRepoPriority(id, priority); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// queueKeys is the queue as Queue lists it, by repository and number.
+func queueKeys(b *Bot) (out []string) {
+	for _, q := range b.Queue() {
+		out = append(out, fmt.Sprintf("%s#%d", q.Repo, q.Number))
+	}
+	return out
+}
+
+// runsInOrder finishes running and then each job as it starts, with one slot,
+// and fails unless they start in the order want, which Queue must list too.
+func (e *workerEnv) runsInOrder(running job, want ...string) {
+	e.t.Helper()
+	if got := queueKeys(e.b); !slices.Equal(got, want) {
+		e.t.Errorf("Queue lists %v, want %v", got, want)
+	}
+	var got []string
+	for range want {
+		e.finish(running)
+		running = e.next()
+		got = append(got, fmt.Sprintf("%s#%d", running.repo, running.number))
+	}
+	e.finish(running)
+	if !slices.Equal(got, want) {
+		e.t.Errorf("ran %v, want %v", got, want)
+	}
+}
+
+// Of the waiting jobs, reviews and reply checks alike, those of the repository
+// with the highest priority run first, and equals in the order queued. A
+// repository whose priority was never set has 3.
+func TestHighestPriorityRunsFirst(t *testing.T) {
+	e := newWorkerEnv(t)
+	e.setSlots(1, 100)
+	setPriority(t, e.b, 1, 500, "acme/low", 1)
+	setPriority(t, e.b, 2, 500, "acme/High", 10)
+	setPriority(t, e.b, 3, 500, "acme/mid", 4)
+	of := func(kind jobKind, repo string, n int) job { return job{kind: kind, repo: repo, number: n, org: 500} }
+	first := of(jobReview, "acme/low", 1)
+	e.enqueue(first)
+	e.next()
+	e.enqueue(of(jobReview, "acme/low", 2), of(jobReview, "acme/unset", 3), of(jobReview, "acme/mid", 4),
+		of(jobReplies, "acme/high", 5), of(jobReview, "acme/high", 6), of(jobReview, "acme/unset", 7))
+	e.runsInOrder(first, "acme/high#5", "acme/high#6", "acme/mid#4", "acme/unset#3", "acme/unset#7", "acme/low#2")
+}
+
+// Priority counts before sharing the slots between organizations: one with a
+// job running gets the free slot over one with none, if its repository's
+// priority is higher.
+func TestPriorityGoesBeforeTheOrgWithTheFewestRunning(t *testing.T) {
+	e := newWorkerEnv(t)
+	e.setSlots(3, 100)
+	setPriority(t, e.b, 1, 1, "org1/web", 10)
+	of := func(org int64, n int) job {
+		return job{kind: jobReview, repo: fmt.Sprintf("org%d/web", org), number: n, org: org}
+	}
+	e.enqueue(of(1, 1), of(1, 2), of(2, 1))
+	for range 3 {
+		e.next()
+	}
+	e.enqueue(of(3, 1), of(1, 3))
+	if got, want := queueKeys(e.b), []string{"org1/web#3", "org3/web#1"}; !slices.Equal(got, want) {
+		t.Errorf("Queue lists %v, want %v", got, want)
+	}
+	e.finish(of(2, 1))
+	if j := e.next(); j.repo != "org1/web" {
+		t.Errorf("%s took the free slot, want org1/web", j.key())
+	}
+}
+
+// An organization's share of the slots holds whatever its priorities: at its
+// limit, its jobs wait, and another's of a lower priority runs.
+func TestPriorityKeepsToTheOrgsShare(t *testing.T) {
+	e := newWorkerEnv(t)
+	e.setSlots(4, 50)
+	setPriority(t, e.b, 1, 1, "org1/web", 10)
+	of := func(org int64, n int) job {
+		return job{kind: jobReview, repo: fmt.Sprintf("org%d/web", org), number: n, org: org}
+	}
+	e.enqueue(of(1, 1), of(1, 2), of(1, 3))
+	e.next()
+	e.next()
+	e.quiet()
+	e.enqueue(of(2, 1))
+	if j := e.next(); j.org != 2 {
+		t.Errorf("%s ran, want organization 2's", j.key())
+	}
+}
+
+// A change of priority reorders the jobs that wait already.
+func TestPriorityChangeReordersTheQueue(t *testing.T) {
+	e := newWorkerEnv(t)
+	e.setSlots(1, 100)
+	of := func(repo string, n int) job { return job{kind: jobReview, repo: repo, number: n, org: 500} }
+	first := of("acme/a", 1)
+	e.enqueue(first)
+	e.next()
+	e.enqueue(of("acme/a", 2), of("acme/b", 3))
+	if got, want := queueKeys(e.b), []string{"acme/a#2", "acme/b#3"}; !slices.Equal(got, want) {
+		t.Fatalf("Queue lists %v, want %v", got, want)
+	}
+	setPriority(t, e.b, 1, 500, "acme/b", 4)
+	e.runsInOrder(first, "acme/b#3", "acme/a#2")
+}
+
+// A PR's own jobs still run one after another in the order they were asked
+// for, with those of other PRs of the same priority after them.
+func TestPriorityKeepsAPRsJobsInOrder(t *testing.T) {
+	e := newWorkerEnv(t)
+	e.setSlots(1, 100)
+	setPriority(t, e.b, 1, 500, "acme/high", 10)
+	first := job{kind: jobReview, repo: "acme/low", number: 1, org: 500}
+	e.enqueue(first)
+	e.next()
+	var want []string
+	for _, j := range []job{{kind: jobReplies, number: 2}, {kind: jobReview, number: 2}, {kind: jobReview, number: 3}} {
+		j.repo, j.org = "acme/high", 500
+		e.enqueue(j)
+		want = append(want, j.key())
+	}
+	running := first
+	for _, k := range want {
+		e.finish(running)
+		if running = e.next(); running.key() != k {
+			t.Fatalf("%s ran, want %s", running.key(), k)
+		}
+	}
+	e.finish(running)
+}
+
+// The daily limit's free places go to the held PRs of the highest priority
+// first, not the ones held longest.
+func TestDailyLimitReleasesTheHighestPriorityFirst(t *testing.T) {
+	b := newProgressBot(t)
+	if err := b.store.UpsertOrg(500, "acme", "Organization", 10); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.store.SetOrgDailyReviews(500, 1); err != nil {
+		t.Fatal(err)
+	}
+	setPriority(t, b, 1, 500, "acme/high", 10)
+	now := time.Now().Unix()
+	for i, repo := range []string{"acme/other", "acme/high"} { // the other was held first
+		p := store.PR{Repo: repo, Number: 1, AccountID: 500, Open: true, Status: "daily", HeadSHA: "abc", HeldAt: now - 200 + int64(100*i)}
+		if err := b.store.SavePR(&p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b.releaseDailyCapped(b.Settings())
+	for repo, want := range map[string]string{"acme/high": "pending", "acme/other": "daily"} {
+		if pr, _ := b.store.GetPR(repo, 1); pr.Status != want {
+			t.Errorf("%s is %s, want %s", repo, pr.Status, want)
+		}
+	}
+}
+
+// PRs that fall due together are queued highest priority first, as an idle
+// slot takes the first one there.
+func TestDuePRsAreQueuedByPriority(t *testing.T) {
+	b := newProgressBot(t)
+	setPriority(t, b, 1, 500, "acme/high", 9)
+	prs := []store.PR{{Repo: "acme/a", Number: 1}, {Repo: "acme/b", Number: 2}, {Repo: "acme/high", Number: 3}, {Repo: "acme/high", Number: 4}}
+	b.sortByPriority(prs)
+	var got []int
+	for _, p := range prs {
+		got = append(got, p.Number)
+	}
+	if want := []int{3, 4, 1, 2}; !slices.Equal(got, want) {
+		t.Errorf("order %v, want %v", got, want)
+	}
+}
+
+// Jobs queued while new work is stopped run by priority once it's resumed,
+// and equals in the order queued: none is kept by a worker that was idle.
+func TestPriorityAfterResume(t *testing.T) {
+	e := newWorkerEnv(t)
+	e.setSlots(2, 100)
+	setPriority(t, e.b, 1, 500, "acme/high", 10)
+	time.Sleep(20 * time.Millisecond) // the idle workers are waiting for a job
+	if err := e.b.StopReviews(); err != nil {
+		t.Fatal(err)
+	}
+	of := func(repo string, n int) job { return job{kind: jobReplies, repo: repo, number: n, org: 500} }
+	for _, j := range []job{of("acme/a", 1), of("acme/a", 2), of("acme/a", 3), of("acme/high", 4), of("acme/high", 5)} {
+		e.enqueue(j)
+		time.Sleep(20 * time.Millisecond)
+	}
+	want := []string{"acme/high#4", "acme/high#5", "acme/a#1", "acme/a#2", "acme/a#3"}
+	if got := queueKeys(e.b); !slices.Equal(got, want) {
+		t.Errorf("Queue lists %v, want %v", got, want)
+	}
+	if err := e.b.ResumeReviews(); err != nil {
+		t.Fatal(err)
+	}
+	a, b := e.next(), e.next()
+	if a.repo != "acme/high" || b.repo != "acme/high" {
+		t.Fatalf("%s and %s ran first, want acme/high's", a.key(), b.key())
+	}
+	running := a
+	for n := 1; n <= 3; n++ {
+		e.finish(running)
+		if running = e.next(); running.number != n {
+			t.Errorf("%s ran, want #%d", running.key(), n)
+		}
+	}
+}

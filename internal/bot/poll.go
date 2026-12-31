@@ -220,6 +220,7 @@ func (b *Bot) syncRepos(ctx context.Context, st settings.Settings, app *github.A
 	b.suspended = suspended
 	b.retrySync(failed, time.Duration(st.Poll.RepoRefreshMinutes)*time.Minute)
 	b.mu.Unlock()
+	b.refreshPriorities() // they go by name, and some may be new
 	return len(keep), nil
 }
 
@@ -701,6 +702,7 @@ func (b *Bot) enqueueDue(st settings.Settings) {
 		b.log.Warn("due PRs", "err", err)
 		return
 	}
+	b.sortByPriority(prs) // a slot that's idle takes the first one queued
 	var interrupted []store.PR
 	queue := func(p *store.PR) {
 		b.enqueue(job{kind: jobReview, repo: p.Repo, number: p.Number, org: p.AccountID})
@@ -738,6 +740,7 @@ func (b *Bot) maybeSweep(st settings.Settings) {
 	if err != nil {
 		return
 	}
+	b.sortByPriority(prs)
 	cutoff := time.Now().Add(-14 * 24 * time.Hour)
 	for _, p := range prs {
 		if !conversationsOn(b.settingsFor(st, p.AccountID)) || !allowedRepo(st, p.Repo) || b.modelsUnset(st, p.AccountID) ||

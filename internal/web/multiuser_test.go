@@ -1973,3 +1973,62 @@ func TestQueuePage(t *testing.T) {
 		t.Error("the dashboard doesn't link to the queue")
 	}
 }
+
+// TestRepoPriority: administrators set a repository's priority, on either
+// repositories page; an organization's owners only see it, as it also decides
+// between organizations. The queue follows it.
+func TestRepoPriority(t *testing.T) {
+	s := newTestSite(t)
+	s.seedOrgs()
+	s.signIn()
+	priority := func(id int64) int {
+		t.Helper()
+		r, err := s.st.GetRepo(id)
+		if err != nil || r == nil {
+			t.Fatal(r, err)
+		}
+		return r.Priority
+	}
+	if _, body, _ := s.get("/orgs/acme/repos"); !strings.Contains(body, "<th>Priority</th>") || strings.Contains(body, "/priority") ||
+		!strings.Contains(body, "set by the bot's administrators") {
+		t.Errorf("the owner's page should show the priority but no form for it:\n%s", body)
+	}
+	for _, p := range []string{"/orgs/acme/repos/100/priority", "/repos/100/priority"} {
+		if code, _ := s.post(p, url.Values{"priority": {"10"}}); code != http.StatusForbidden || priority(100) != 3 {
+			t.Errorf("owner POST %s = %d, priority %d", p, code, priority(100))
+		}
+	}
+
+	if err := s.st.SetUserAdmin(aliceID, true); err != nil {
+		t.Fatal(err)
+	}
+	for _, err := range []error{s.b.CheckReplies("other/secret", 3, otherID), s.b.ReviewNow("acme/web", 7, acmeID)} {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	for base, p := range map[string]string{"/repos": "8", "/orgs/acme/repos": "9"} {
+		code, hdr := s.post(base+"/100/priority", url.Values{"priority": {p}})
+		if code != http.StatusSeeOther || !strings.HasPrefix(hdr.Get("Location"), base+"?") || fmt.Sprint(priority(100)) != p {
+			t.Errorf("admin POST %s = %d to %s, priority %d", base, code, hdr.Get("Location"), priority(100))
+		}
+		if _, body, _ := s.get(base); !strings.Contains(body, `<option value="`+p+`" selected>`) || !strings.Contains(body, `action="`+base+`/100/priority"`) {
+			t.Errorf("%s doesn't show the priority chosen:\n%s", base, body)
+		}
+	}
+	was := priority(100)
+	for _, bad := range []string{"0", "11", "-1", "2.5", "high", ""} {
+		if _, hdr := s.post("/repos/100/priority", url.Values{"priority": {bad}}); !strings.Contains(hdr.Get("Location"), "err=") || priority(100) != was {
+			t.Errorf("priority %q accepted (now %d)", bad, priority(100))
+		}
+	}
+	for _, p := range []string{"/orgs/acme/repos/200/priority", "/repos/12345/priority"} { // another organization's; none
+		if code, _ := s.post(p, url.Values{"priority": {"5"}}); code != http.StatusNotFound {
+			t.Errorf("POST %s = %d, want 404", p, code)
+		}
+	}
+	// The reply check was queued first.
+	if _, body, _ := s.get("/queue"); strings.Index(body, "Acme change") > strings.Index(body, "Secret change") {
+		t.Errorf("the queue doesn't follow the priorities:\n%s", body)
+	}
+}
