@@ -1,6 +1,7 @@
 package bot
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -37,6 +38,19 @@ const (
 	// aren't sent again at once, which a server that keeps saying 0 would
 	// turn into a loop.
 	pauseShortest = 30 * time.Second
+
+	// A provider also answers 429 when it is only busy, and says to try again
+	// in a moment. A job under way waits out a pause of up to busyPause and
+	// asks again, rather than ending: with several reviews running, one such
+	// answer would end them all, and what they had left to look at. A job
+	// spends busyWait on this in all, the time a server takes to refuse it
+	// again included, so one that never has room doesn't hold the job's slot
+	// until its time is up. Nor does it wait if less than busySpare would be
+	// left for the request: running out of time counts as a failed attempt, and
+	// a pause doesn't.
+	busyPause = 2 * time.Minute
+	busyWait  = 10 * time.Minute
+	busySpare = 5 * time.Minute
 )
 
 // pauseTimeFormat shows when a pause ends, to the second: a pause can be
@@ -77,6 +91,8 @@ func normBaseURL(s string) string {
 // pauseSet holds the paused accounts. It is safe for concurrent use.
 type pauseSet struct {
 	now func() time.Time // the clock (tests replace it)
+	// sleep waits for d, or fails when ctx ends first (tests replace it).
+	sleep func(ctx context.Context, d time.Duration) error
 
 	mu sync.Mutex
 	m  map[string]*pause
@@ -97,7 +113,61 @@ type pausedModel struct {
 	set             int64
 }
 
-func newPauseSet() *pauseSet { return &pauseSet{now: time.Now, m: map[string]*pause{}} }
+func newPauseSet() *pauseSet {
+	return &pauseSet{now: time.Now, sleep: sleepFor, m: map[string]*pause{}}
+}
+
+func sleepFor(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// shortWait is how long a call has to wait for a pause that ends at until. ok
+// is false if it shouldn't: the pause is a long one, or longer than what is left
+// of the job's wait, or leaves less than busySpare of ctx's time.
+func (p *pauseSet) shortWait(ctx context.Context, until time.Time, left time.Duration) (d time.Duration, ok bool) {
+	d = max(until.Sub(p.now()), time.Second) // never nothing, so calls don't follow at once
+	if dl, has := ctx.Deadline(); has && time.Until(dl) < d+busySpare {
+		return 0, false
+	}
+	return d, d <= busyPause && d <= left
+}
+
+// waitBudget is what a job has spent of busyWait. A job can have several model
+// clients, side by side too, and all of them draw on it: runJob puts it in the
+// job's context.
+type waitBudget struct {
+	mu    sync.Mutex
+	spent time.Duration
+	upTo  time.Time // counted so far: clients that wait at the same time count once
+}
+
+type waitBudgetKey struct{}
+
+// spend counts the time from from to to.
+func (w *waitBudget) spend(from, to time.Time) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if from.Before(w.upTo) {
+		from = w.upTo
+	}
+	if to.After(from) {
+		w.spent += to.Sub(from)
+		w.upTo = to
+	}
+}
+
+func (w *waitBudget) left() time.Duration {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return busyWait - w.spent
+}
 
 // until reports whether key is paused, and until when. resumed is true once
 // when it finds a pause that has ended.
@@ -264,8 +334,12 @@ func (b *Bot) noteResult(u modelUse, err error) error {
 	}
 	until, fresh := b.pauses.limit(key, reset, pausedModel{label: u.cfg.Label(), provider: u.cfg.Provider, set: u.set})
 	if fresh {
-		line := fmt.Sprintf("model %s (%s) hit its usage limit; its account is paused until %s, with no requests sent on it meanwhile: %s",
-			u.cfg.Label(), u.cfg.Provider, until.UTC().Format(pauseTimeFormat), textutil.Truncate(msg, 200))
+		what := "hit its usage limit"
+		if until.Sub(b.pauses.now()) <= busyPause {
+			what = "is busy or at a limit that lifts soon"
+		}
+		line := fmt.Sprintf("model %s (%s) %s; its account is paused until %s, with no requests sent on it meanwhile: %s",
+			u.cfg.Label(), u.cfg.Provider, what, until.UTC().Format(pauseTimeFormat), textutil.Truncate(msg, 200))
 		b.store.LogAs(u.set, "warn", "", 0, line)
 		b.log.Warn(line)
 	}

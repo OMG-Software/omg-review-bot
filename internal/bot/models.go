@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -365,7 +366,10 @@ func (t tuned) Models(ctx context.Context) ([]string, error) { return t.lc.Model
 func (t tuned) Label() string                                { return t.cfg.Label() }
 
 // failover tries its models in order. Once one fails, the next takes over
-// for the rest of the job: the failed one isn't tried again.
+// for the rest of the job: the failed one isn't tried again. One whose account
+// was only paused is, when no other model is left and the pause is short (see
+// busyPause): the call waits for it. A job's only model is a failover of one,
+// so that it waits too.
 type failover struct {
 	uses     []tuned
 	onSwitch func(from, to string, err error)
@@ -373,49 +377,185 @@ type failover struct {
 	mu   sync.Mutex
 	cur  int
 	used []string // labels of the models that answered, in order
+	// failed is the last error of each model whose last request failed, and
+	// paused the models among them for which that was a pause.
+	paused []int
+	failed map[int]error
+
+	own waitBudget // used outside a job, whose context has the job's
+}
+
+// chatCall is the state of one Chat across its rounds of asking the models.
+type chatCall struct {
+	resumed time.Time    // when its last wait ended
+	asked   map[int]bool // the models it has sent the request to
+	// rest is set for a last round, of the models passed over so far.
+	rest bool
 }
 
 func (f *failover) Chat(ctx context.Context, req llm.Request) (*llm.Response, error) {
+	c := &chatCall{asked: map[int]bool{}}
+	for {
+		resp, passedOver, err := f.try(ctx, req, c)
+		if err == nil || ctx.Err() != nil || errors.Is(err, llm.ErrToolsUnsupported) || req.HasFallback && llm.BadRequest(err) {
+			return resp, err
+		}
+		switch {
+		case f.waitForOne(ctx, c):
+			c.rest = false
+		case passedOver && ctx.Err() == nil:
+			// Nothing to wait for after all: a model that failed earlier in
+			// the job may work again by now.
+			c.rest = true
+		default:
+			return nil, err
+		}
+	}
+}
+
+// waitForOne waits for the first of the paused models to resume, if that is
+// soon, and makes it the one in use. It's called when every model from the one
+// in use on has failed.
+func (f *failover) waitForOne(ctx context.Context, c *chatCall) bool {
+	f.mu.Lock()
+	paused := slices.Clone(f.paused)
+	f.mu.Unlock()
+	if len(paused) == 0 {
+		return false
+	}
+	next, until := -1, time.Time{}
+	for _, i := range paused {
+		// Zero if the pause has ended since.
+		at, _ := f.uses[i].bot.accountPausedUntil(f.uses[i].cfg, f.uses[i].set)
+		if next < 0 || at.Before(until) {
+			next, until = i, at
+		}
+	}
+	bot := f.uses[next].bot
+	budget, ok := ctx.Value(waitBudgetKey{}).(*waitBudget)
+	if !ok {
+		budget = &f.own
+	}
+	now := bot.pauses.now()
+	if !c.resumed.IsZero() {
+		budget.spend(c.resumed, now) // waited, then refused again: that took time too
+	}
+	d, ok := bot.pauses.shortWait(ctx, until, budget.left())
+	if !ok {
+		return false
+	}
+	budget.spend(now, now.Add(d))
+	bot.noteDoing(ctx, "waiting for the model's server, which is busy")
+	if bot.pauses.sleep(ctx, d) != nil {
+		return false
+	}
+	c.resumed = bot.pauses.now()
+	bot.noteDoing(ctx, "thinking")
+	f.mu.Lock()
+	f.cur = next
+	f.mu.Unlock()
+	return true
+}
+
+// note keeps how model i's last request went: err is nil if it answered.
+func (f *failover) note(i int, err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.paused = slices.DeleteFunc(f.paused, func(j int) bool { return j == i })
+	delete(f.failed, i)
+	if err == nil {
+		return
+	}
+	if f.failed == nil {
+		f.failed = map[int]error{}
+	}
+	f.failed[i] = err
+	if isPause(err) {
+		f.paused = append(f.paused, i)
+	}
+}
+
+func (f *failover) lastError(i int) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.failed[i]
+}
+
+// failedBefore is the error of model i if it is passed over: it failed for good
+// earlier in the job, and there is a paused model to wait for instead.
+func (f *failover) failedBefore(i int) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.paused) == 0 || slices.Contains(f.paused, i) {
+		return nil
+	}
+	return f.failed[i]
+}
+
+// try asks each model in turn, from the one in use, until one answers. It
+// passes over those that failed before (see failedBefore), and says whether
+// that left out any that this call hasn't asked. In c's last round it asks only
+// those.
+func (f *failover) try(ctx context.Context, req llm.Request, c *chatCall) (resp *llm.Response, passedOver bool, err error) {
 	f.mu.Lock()
 	start := f.cur
 	f.mu.Unlock()
+	skip := func(i int) bool {
+		if c.rest {
+			return c.asked[i]
+		}
+		return i > start && f.failedBefore(i) != nil
+	}
 	var errs []error
 	for i := start; i < len(f.uses); i++ {
+		if skip(i) {
+			passedOver = passedOver || !c.asked[i]
+			errs = append(errs, fmt.Errorf("%s: %w", f.uses[i].Label(), f.lastError(i)))
+			continue
+		}
+		c.asked[i] = true
 		resp, err := f.uses[i].Chat(ctx, req)
 		if err == nil {
+			f.note(i, nil)
 			f.mu.Lock()
 			f.cur = i
 			if n := len(f.used); n == 0 || f.used[n-1] != f.uses[i].Label() {
 				f.used = append(f.used, f.uses[i].Label())
 			}
 			f.mu.Unlock()
-			return resp, nil
+			return resp, false, nil
 		}
 		if ctx.Err() != nil {
-			return nil, err // the job is over, not the model
+			return nil, false, err // the job is over, not the model
 		}
 		if errors.Is(err, llm.ErrToolsUnsupported) || req.HasFallback && llm.BadRequest(err) {
 			// The model works, just not with tools or with this request: the
 			// caller asks again in another way, and that goes to this model,
 			// not the ones that failed.
+			f.note(i, nil)
 			f.mu.Lock()
 			f.cur = i
 			f.mu.Unlock()
-			return nil, err
+			return nil, false, err
 		}
+		f.note(i, err)
 		errs = append(errs, fmt.Errorf("%s: %w", f.uses[i].Label(), err))
 		// A model skipped because its account is paused is no news: the
 		// pause was logged when it began.
 		var pe *pauseError
 		skipped := errors.As(err, &pe) && pe.blocked
-		if i+1 < len(f.uses) && f.onSwitch != nil && !skipped {
-			f.onSwitch(f.uses[i].Label(), f.uses[i+1].Label(), err)
+		next := i + 1
+		for next < len(f.uses) && skip(next) {
+			next++
+		}
+		if next < len(f.uses) && f.onSwitch != nil && !skipped {
+			f.onSwitch(f.uses[i].Label(), f.uses[next].Label(), err)
 		}
 	}
 	if len(errs) == 1 {
-		return nil, errors.Unwrap(errs[0])
+		return nil, passedOver, errors.Unwrap(errs[0])
 	}
-	return nil, errors.Join(errs...)
+	return nil, passedOver, errors.Join(errs...)
 }
 
 func (f *failover) Models(ctx context.Context) ([]string, error) {
@@ -465,6 +605,7 @@ func (f *failover) skip(err error) bool {
 	}
 	f.cur = i + 1
 	f.mu.Unlock()
+	f.note(i, err)
 	if f.onSwitch != nil {
 		f.onSwitch(f.uses[i].Label(), f.uses[i+1].Label(), err)
 	}
@@ -591,10 +732,10 @@ func (b *Bot) chatClient(st settings.Settings, pr *store.PR) (modelClient, error
 	}
 	switch st.Models.Strategy {
 	case settings.StrategyRoundRobin:
-		return uses[b.nextRoundRobin(st, len(uses))], nil
+		return &failover{uses: []tuned{uses[b.nextRoundRobin(st, len(uses))]}}, nil
 	case settings.StrategyFailover, settings.StrategyCollate:
 		if len(uses) == 1 {
-			return uses[0], nil
+			break
 		}
 		return &failover{uses: uses, onSwitch: func(from, to string, err error) {
 			if pr != nil {
@@ -604,7 +745,7 @@ func (b *Bot) chatClient(st settings.Settings, pr *store.PR) (modelClient, error
 			}
 		}}, nil
 	}
-	return uses[0], nil
+	return &failover{uses: uses[:1]}, nil
 }
 
 // jobClient is the model client of a job that makes many separate calls (a
@@ -636,7 +777,7 @@ func (b *Bot) reviewClients(st settings.Settings, pr *store.PR) ([]modelClient, 
 		}
 		out := make([]modelClient, len(uses))
 		for i, u := range uses {
-			out[i] = u
+			out[i] = &failover{uses: []tuned{u}}
 		}
 		return out, nil
 	}
