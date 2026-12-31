@@ -436,6 +436,8 @@ type fakeLLM struct {
 	batchCalls  []map[string]any // calls made all at once, by the first tool-offering request
 	toolResults []string         // "tool" messages the bot sent back
 	toolOffers  int              // requests that offered tools
+	reasoning   string           // the reasoning each of toolCalls' answers comes with
+	reasoned    []int            // how many messages of each tool-offering request brought reasoning back
 	refuseTools bool             // reject requests offering tools, as a server without tool support does
 	refuseFrom  int              // if > 0: reject them from this tool offer on (1 = the first)
 	failOffer   int              // the Nth request offering tools fails with a 500 (0: none)
@@ -469,8 +471,9 @@ func (l *fakeLLM) handler(t *testing.T) http.Handler {
 		}
 		var req struct {
 			Messages []struct {
-				Role    string `json:"role"`
-				Content string `json:"content"`
+				Role      string `json:"role"`
+				Content   string `json:"content"`
+				Reasoning string `json:"reasoning_content"`
 			} `json:"messages"`
 			ResponseFormat *struct {
 				JSONSchema struct {
@@ -497,6 +500,13 @@ func (l *fakeLLM) handler(t *testing.T) http.Handler {
 				kind = "held_check"
 			}
 			l.toolOffers++
+			n := 0
+			for _, m := range req.Messages {
+				if m.Reasoning != "" {
+					n++
+				}
+			}
+			l.reasoned = append(l.reasoned, n)
 			if l.failOffer > 0 && l.toolOffers == l.failOffer {
 				w.WriteHeader(http.StatusInternalServerError)
 				_, _ = io.WriteString(w, `{"error":"the model server fell over"}`)
@@ -527,7 +537,7 @@ func (l *fakeLLM) handler(t *testing.T) http.Handler {
 					l.toolCalls = l.toolCalls[1:]
 				}
 				_ = json.NewEncoder(w).Encode(map[string]any{
-					"choices": []any{map[string]any{"message": map[string]any{"content": "", "tool_calls": calls}, "finish_reason": "tool_calls"}},
+					"choices": []any{map[string]any{"message": map[string]any{"content": "", "tool_calls": calls, "reasoning_content": l.reasoning}, "finish_reason": "tool_calls"}},
 					"usage":   map[string]any{"prompt_tokens": 100, "completion_tokens": 10},
 				})
 				return

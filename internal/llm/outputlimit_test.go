@@ -65,3 +65,14 @@ func TestOutputLimitFromOllamaServer(t *testing.T) {
 		t.Fatalf("OutputLimit(%v) = %d, %v; want 131072", err, n, ok)
 	}
 }
+
+func TestBadRequest(t *testing.T) {
+	for status, want := range map[int]bool{400: true, 413: true, 422: true, 401: false, 429: false, 500: false} {
+		if got := BadRequest(fmt.Errorf("model: %w", &httpError{status: status})); got != want {
+			t.Errorf("BadRequest(HTTP %d) = %v, want %v", status, got, want)
+		}
+	}
+	if BadRequest(nil) || BadRequest(errors.New("connection refused")) {
+		t.Error("an error that isn't the server's answer was taken as a refused request")
+	}
+}

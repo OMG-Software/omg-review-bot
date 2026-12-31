@@ -748,9 +748,12 @@ func (rt *repoTools) search(ctx context.Context, ref, pattern, glob string) stri
 
 // chatTools asks for structured output like chatJSON, but first lets the
 // model call the repository tools. room caps the characters of tool results
-// added to the conversation; once it's used up the model must answer. The
-// answer is asked for with the schema and without tools (servers can't do
-// both at once), with the investigation flattened into plain messages.
+// added to the conversation; once it's used up the model must answer. It's
+// asked to in the same conversation, which holds its reasoning so far: asked in
+// a new one, a reasoning model works all of it out again, for minutes. If that
+// gives no usable answer, it's asked for with the schema and without tools
+// (servers can't do both at once), with the investigation flattened into plain
+// messages.
 // system renders the system prompt with or without the tools mentioned.
 func (b *Bot) chatTools(ctx context.Context, lc llm.Client, st settings.Settings, rt *repoTools, schema map[string]any, schemaName string, system func(tools bool) string, user string, room int, out any) (llm.Response, string, error) {
 	plain := func() []llm.Message {
@@ -765,13 +768,21 @@ func (b *Bot) chatTools(ctx context.Context, lc llm.Client, st settings.Settings
 	used := 0
 	perCall := min(24000, max(room/3, 2000))
 	for step := 0; ; step++ {
-		if step == maxToolSteps || used >= room {
-			msgs = append(msgs, llm.Message{Role: "user", Content: "You have used all the tool calls this review allows. Don't call any more tools: give your final answer now."})
-			break
+		last := step == maxToolSteps || used >= room
+		doing := "thinking"
+		if last {
+			msgs = append(msgs, llm.Message{Role: "user", Content: "You have used all the tool calls this review allows. Don't call any more tools: give your final answer now, as the JSON object alone, with every issue you found."})
+			doing = "writing up the findings"
 		}
 		// MaxTokens 0: the answering model's own output cap (see tuned).
-		b.noteDoing(ctx, "thinking")
+		b.noteDoing(ctx, doing)
 		resp, err := lc.Chat(ctx, llm.Request{Messages: msgs, Tools: rt.defs(), Temperature: st.LLM.Temperature})
+		if last && (errors.Is(err, llm.ErrToolsUnsupported) || llm.BadRequest(err)) {
+			// The server won't take this turn (the conversation is too long
+			// with its reasoning, say). The plain messages are shorter.
+			fmt.Fprintf(&raw, "(the server refused the request for the final answer, so it's asked for in plain messages: %v)\n", err)
+			break
+		}
 		if errors.Is(err, llm.ErrToolsUnsupported) {
 			rt.disable()
 			fmt.Fprintf(&raw, "(tools refused by the model server, so the review goes on without them: %v)\n", err)
@@ -802,6 +813,10 @@ func (b *Bot) chatTools(ctx context.Context, lc llm.Client, st settings.Settings
 			msgs = append(msgs, llm.Message{Role: "assistant", Content: textutil.Truncate(llm.StripThinking(resp.Content), 4000)},
 				llm.Message{Role: "user", Content: "That was not the JSON object asked for (" + why + ")."})
 			raw.WriteString("\n----- asking for the JSON answer -----\n")
+			break
+		}
+		if last {
+			fmt.Fprintf(&raw, "(asked for the final answer, the model made %d more tool calls: not run)\n", len(resp.ToolCalls))
 			break
 		}
 		content := textutil.Truncate(llm.StripThinking(resp.Content), 2000)

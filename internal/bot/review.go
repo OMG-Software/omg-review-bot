@@ -1698,7 +1698,8 @@ func (ps reviewPass) usable() bool { return ps.err != nil && ps.finished > 0 && 
 // reviewPass runs the plan's batches through lc. Each part is reviewed again
 // and again, told what's been found so far, until a pass finds nothing new
 // that would hold back approval (see passRank): one review should find
-// everything that matters, not leave it for the next push. A re-review
+// everything that matters, not leave it for the next push. The passes that
+// follow only lesser findings come last (see promptRank). A re-review
 // (in.scope set) only looks at the parts with code changed since the last
 // review, and keeps only findings on those changes. many: other models
 // review the same diff alongside, so
@@ -1728,9 +1729,10 @@ func (b *Bot) reviewPass(ctx context.Context, st settings.Settings, pr *store.PR
 		}
 	}()
 	// take adds what a model reported to the review, and says how many of its
-	// findings are new at a level that sends the part through another pass.
+	// findings are new at a level that sends the part through another pass, and
+	// how many of those are serious (see promptRank): that pass comes at once.
 	// wide: the findings are from blastPass, which set their Repo itself.
-	take := func(out modelOutput, wide bool) (fresh int) {
+	take := func(out modelOutput, wide bool) (fresh, serious int) {
 		for _, f := range out.Comments {
 			f.Seen, f.SeenPath, f.Note, f.Posted, f.Code, f.OnPost = "", "", false, false, "", "" // set by the bot, not by the model
 			f.Repo = wide && f.Repo
@@ -1769,30 +1771,40 @@ func (b *Bot) reviewPass(ctx context.Context, st settings.Settings, pr *store.PR
 			}
 			all = append(all, f)
 			ps.findings = append(ps.findings, f)
-			if settings.SeverityRank(f.Severity) <= maxRank {
+			switch r := settings.SeverityRank(f.Severity); {
+			case r <= promptRank(maxRank):
+				fresh++
+				serious++
+			case r <= maxRank:
 				fresh++
 			}
 		}
-		return fresh
+		return fresh, serious
 	}
-	for i, bt := range p.batches {
-		if !in.scope.touches(bt) {
-			fmt.Fprintf(&raw, "===== part %d/%d: unchanged since %s, so not reviewed again =====\n\n", i+1, len(p.batches), short(in.scope.since))
-			continue
-		}
-		reviewed = true
+	summarized := map[int]bool{} // a part's summary is the first a pass gives
+	// look runs part i's passes, from pass on, until one finds nothing new. A
+	// pass whose only news is lesser findings also ends it, with the pass to go
+	// on with in later: that one is left for when everything else is done (see
+	// promptRank). last: this is then, so the part goes on while there is any
+	// news. err is what a pass failed with.
+	look := func(i, pass int, last bool) (later int, err error) {
+		bt := p.batches[i]
 		inPart := map[string]bool{}
 		for _, path := range bt.paths {
 			inPart[path] = true
 		}
-		summarized := false // a part's summary is the first a pass gives
-		counted := false    // the part is counted as done (see reviewRun.pastHalf)
 		whole := touchedParts(p, in.scope) == 1
-		for pass := 1; pass <= maxFindPasses; pass++ {
+		for ; pass <= maxFindPasses; pass++ {
 			label := fmt.Sprintf("part %d/%d, pass %d", i+1, len(p.batches), pass)
-			if many {
+			switch {
+			case many:
 				label = lc.Label() + ", " + label
-			} else {
+			case last && len(p.batches) > 1:
+				// Every part is done: this one isn't shown as the one the
+				// review has got to, with those after it still waiting.
+				b.setStep(ctx, pr, doneParts(p, len(all), fmt.Sprintf("Looking again at part %d of %d", i+1, len(p.batches))),
+					"Reviewing %s#%d (%s)", pr.Repo, pr.Number, label)
+			default:
 				b.setStep(ctx, pr, Progress{Phase: "Reviewing", Parts: len(p.batches), Part: i + 1, Pass: pass, Found: len(all)},
 					"Reviewing %s#%d (%s)", pr.Repo, pr.Number, label)
 			}
@@ -1810,36 +1822,76 @@ func (b *Bot) reviewPass(ctx context.Context, st settings.Settings, pr *store.PR
 			ps.usage.PromptTokens += usage.PromptTokens
 			ps.usage.CompletionTokens += usage.CompletionTokens
 			if err != nil {
-				if pass == 1 {
-					ps.err = fmt.Errorf("model (part %d/%d): %w", i+1, len(p.batches), err)
-					ps.said, ps.unreviewed = said, unreviewedFrom(p, i, in.scope)
-					return ps
+				if pass > 1 {
+					// What earlier passes found still stands.
+					b.logf("warn", pr.Repo, pr.Number, "review pass %d of part %d/%d by %s failed, so the part ends there: %v", pass, i+1, len(p.batches), lc.Label(), err)
 				}
-				// What earlier passes found still stands.
-				b.logf("warn", pr.Repo, pr.Number, "review pass %d of part %d/%d by %s failed, so the part ends there: %v", pass, i+1, len(p.batches), lc.Label(), err)
-				break
+				return 0, err
 			}
 			if s := strings.TrimSpace(out.Summary); s != "" {
 				said = true
-				if !summarized {
-					ps.summaries, summarized = append(ps.summaries, s), true
+				if !summarized[i] {
+					ps.summaries, summarized[i] = append(ps.summaries, s), true
 				}
 			}
 			if pass == 1 {
 				ps.finished++
+				if whole {
+					// The only part has no later one to count: its first pass
+					// is the review, and the rest look again.
+					b.partDone(pr)
+				}
 			}
-			if whole && !counted {
-				// The only part has no later one to count: its first pass is
-				// the review, and the rest look again.
-				counted = true
-				b.partDone(pr)
-			}
-			if fresh := take(out, false); fresh == 0 && pass >= minPasses(bt, in.scope) {
-				break
+			fresh, serious := take(out, false)
+			switch {
+			case pass < minPasses(bt, in.scope):
+			case fresh == 0:
+				return 0, nil
+			case serious == 0 && !last && pass < maxFindPasses:
+				return pass + 1, nil
 			}
 		}
-		if !counted {
-			b.partDone(pr)
+		return 0, nil
+	}
+	type repeat struct{ part, pass int }
+	var later []repeat // the passes left for the end, by part
+	// lookLater runs them. Nothing waits for them, so if the time is up they
+	// are left out; and with stop set, the first that fails is the last tried.
+	lookLater := func(stop bool) {
+		for k, r := range later {
+			if ctx.Err() != nil {
+				fmt.Fprintf(&raw, "no time left for another look at %d part(s) whose last pass found only lesser issues\n\n", len(later)-k)
+				return
+			}
+			if _, err := look(r.part, r.pass, true); err != nil && stop {
+				return
+			}
+		}
+	}
+	for i, bt := range p.batches {
+		if !in.scope.touches(bt) {
+			fmt.Fprintf(&raw, "===== part %d/%d: unchanged since %s, so not reviewed again =====\n\n", i+1, len(p.batches), short(in.scope.since))
+			continue
+		}
+		reviewed = true
+		finished := ps.finished
+		pass, err := look(i, 1, false)
+		if ps.finished == finished { // its first pass failed
+			ps.err = fmt.Errorf("model (part %d/%d): %w", i+1, len(p.batches), err)
+			ps.unreviewed = unreviewedFrom(p, i, in.scope)
+			// The parts before it still get the looks they were promised,
+			// while the model answers.
+			if !isPause(err) {
+				lookLater(true)
+			}
+			ps.said = said
+			return ps
+		}
+		if pass > 0 {
+			later = append(later, repeat{i, pass})
+		}
+		if touchedParts(p, in.scope) > 1 {
+			b.partDone(pr) // an only part was counted after its first pass
 		}
 	}
 	// Each part had its own review, by a model that saw only that part. What
@@ -1847,12 +1899,24 @@ func (b *Bot) reviewPass(ctx context.Context, st settings.Settings, pr *store.PR
 	if ps.err == nil && reviewed && in.scope == nil && len(p.batches) > 1 && in.rt.on() {
 		b.integrationPass(ctx, st, pr, lc, many, p, in, all, &ps, &raw, take)
 	}
-	// What the change reaches in the code it didn't change, looked for last.
-	// take has added every finding so far to all.
+	// What the change reaches in the code it didn't change. take has added every
+	// finding so far to all.
 	if ps.err == nil && reviewed && blastLook(p, in.scope) && in.rt.on() {
 		b.blastPass(ctx, st, pr, lc, many, p, in, all, &ps, &raw, take)
 	}
+	lookLater(false)
 	return ps
+}
+
+// promptRank is the least severe level whose new findings send a part through
+// another pass at once, given the level that calls for one at all (maxRank,
+// see passRank). The passes that follow only lesser findings wait until every
+// part has been reviewed and the passes across the parts and past the diff are
+// done. They seldom find a serious problem, and in a review that runs out of
+// time they used to take the place of passes that often do: whole parts went
+// unreviewed. Nothing is skipped to save time; only the order differs.
+func promptRank(maxRank int) int {
+	return min(maxRank, settings.SeverityRank("P3"))
 }
 
 // blastLook says whether a review gets the pass over the code that relies on
@@ -1876,7 +1940,7 @@ func blastLook(p plan, scope *reviewScope) bool {
 // outside the diff is posted in the review's body (prepareFindings). A
 // finding on a file the repository doesn't have is dropped.
 func (b *Bot) blastPass(ctx context.Context, st settings.Settings, pr *store.PR, lc modelClient, many bool,
-	p plan, in reviewInputs, all []finding, ps *reviewPass, raw *strings.Builder, take func(modelOutput, bool) int) {
+	p plan, in reviewInputs, all []finding, ps *reviewPass, raw *strings.Builder, take func(modelOutput, bool) (fresh, serious int)) {
 	label := "the code that relies on the change"
 	if many {
 		label = lc.Label() + ", " + label
@@ -2070,7 +2134,7 @@ func passHeader(label string, took time.Duration, u llm.Response) string {
 // cross-part integration as what remained unchecked. A failed pass keeps what
 // the parts found, as a failed later pass of a part does.
 func (b *Bot) integrationPass(ctx context.Context, st settings.Settings, pr *store.PR, lc modelClient, many bool,
-	p plan, in reviewInputs, all []finding, ps *reviewPass, raw *strings.Builder, take func(modelOutput, bool) int) {
+	p plan, in reviewInputs, all []finding, ps *reviewPass, raw *strings.Builder, take func(modelOutput, bool) (fresh, serious int)) {
 	label := fmt.Sprintf("how the %d parts fit together", len(p.batches))
 	if many {
 		label = lc.Label() + ", " + label

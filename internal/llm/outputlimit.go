@@ -46,3 +46,17 @@ func outputLimitIn(body string) (int, bool) {
 	}
 	return 0, false
 }
+
+// BadRequest reports whether the server refused a request for what it is (its
+// shape or its size), so that another one, asking the same differently, may do.
+func BadRequest(err error) bool {
+	var he *httpError
+	if !errors.As(err, &he) {
+		return false
+	}
+	switch he.status {
+	case http.StatusBadRequest, http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity:
+		return true
+	}
+	return false
+}
