@@ -63,6 +63,10 @@ type Request struct {
 	Tools       []Tool // offered to the model; its calls come back in Response.ToolCalls
 	Temperature float64
 	MaxTokens   int
+	// HasFallback says the caller has another way to ask if this request is
+	// refused (see BadRequest): a failover then returns the refusal, rather
+	// than take it for a failure of the model and go on to the next.
+	HasFallback bool
 }
 
 type Response struct {
