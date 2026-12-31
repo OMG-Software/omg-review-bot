@@ -52,6 +52,7 @@ Covers `.cs`, `.fs`, `.vb`, `.csproj`, `.razor`, `.cshtml`. Use with `review-ang
 ## API and build
 - Public API changes in libraries (binary versus source compatibility): optional params are baked into callers at compile time; adding interface members breaks implementers (unless default interface methods are used).
 - `csproj`: package version ranges, `PrivateAssets`, `TreatWarningsAsErrors` turned off.
+- Upgraded packages (`axes/dependencies.md`, "Upgrades"): an interface member added without a default breaks every implementer, and one removed breaks explicit implementations (`IFoo.Member`) and every caller. Check implementations inside `#if WINDOWS` (or `ANDROID`, `IOS`) blocks and in projects that build only for a platform target framework (`net8.0-windows`), which a build for another target skips.
 
 ## Tests
 - `async void` test methods (the framework may not await them).

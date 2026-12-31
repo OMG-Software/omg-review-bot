@@ -52,6 +52,7 @@ Covers `.py`, `.pyi`, `.ipynb`. Use with `review-angles.md`; this file lists onl
 - Type hints that lie (`Optional` missing, `Any` leaking through public APIs).
 - Changing a public function's positional parameter order breaks callers; prefer keyword-only (`*`) for new params.
 - Removing or renaming something in `__all__` or a public module is a breaking change.
+- Upgraded packages (`axes/dependencies.md`, "Upgrades"): a new `@abstractmethod` on a base class raises `TypeError` only when a subclass is instantiated, and a renamed `Enum` member or `Literal` value fails only when that code runs. Code behind `sys.platform` or `os.name` checks runs only on that platform, so no test on another platform reaches it: check it by reading.
 
 ## Tests (pytest/unittest)
 - Fixtures with broad scope (`session`/`module`) mutated by tests, causing order dependence.

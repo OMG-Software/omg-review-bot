@@ -56,6 +56,7 @@ Covers `.go` (plus `go.mod`/`go.sum` changes). Use with `review-angles.md`. Chec
 - Accept interfaces, return structs; don't define interfaces on the producer side without need.
 - Package naming (no `util`/`common` dumping grounds, no stutter like `user.UserService`).
 - `go.mod`: a major version bump requires a `/vN` module path.
+- Upgraded modules (`axes/dependencies.md`, "Upgrades"): a method added to an interface this code satisfies breaks every type that implements it, and a method removed or renamed breaks every call through it. Check every implementation and call, including those behind `//go:build` tags and in `_windows.go`, `_linux.go` or `_darwin.go` files, which a host `go build` skips. A `var _ Iface = (*T)(nil)` assertion catches it only in a build that compiles that file. A `switch` on the module's constants with a `default` arm takes new or renamed values silently.
 
 ## Tests
 - Table-driven tests with `t.Run` closures capturing the loop var (pre-1.22) plus `t.Parallel()`.

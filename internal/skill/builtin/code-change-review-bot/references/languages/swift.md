@@ -43,6 +43,7 @@ Covers `.swift` (plus `Package.swift`, Xcode project changes). Use with `review-
 - Public API changes in packages: `public` to `internal`, changed signatures, `@frozen` types.
 - Availability: new APIs used without `#available`/`@available` checks against the deployment target.
 - SPM dependency version ranges (`from:` versus `exact:`); `Package.resolved` committed for apps.
+- Upgraded packages (`axes/dependencies.md`, "Upgrades"): a new protocol requirement without a default implementation breaks every conforming type, including those inside `#if os(…)` or `#if canImport(…)` blocks that a build for another platform skips. A `switch` with `default` over the package's enum takes new cases silently.
 
 ## Tests
 - Async tests without proper expectations or `await`; timing-based waits.

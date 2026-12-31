@@ -20,7 +20,8 @@ Covers `.sql` files, migration files in any framework, and SQL embedded in other
 - Read-modify-write without `SELECT ... FOR UPDATE`, optimistic version checks or atomic `UPDATE ... SET x = x + 1`.
 - Upserts: `INSERT ... ON CONFLICT` / `MERGE` correctness and race-free uniqueness (backed by a unique index).
 - Isolation-level assumptions (READ COMMITTED allows non-repeatable reads); long transactions holding locks; transactions spanning network calls.
-- Deadlock risk from inconsistent lock ordering across code paths.
+- Deadlock risk from inconsistent lock ordering across code paths. Count the implicit locks. In Postgres, inserting or updating a foreign key takes `FOR KEY SHARE` on the referenced row, which waits for a `SELECT ... FOR UPDATE` on it. Triggers take what their bodies take. Advisory locks taken in a helper count too. A path that holds an advisory lock and then inserts a row referencing a person deadlocks with a path that locks that person `FOR UPDATE` and then waits for the advisory lock.
+- Same-transaction checks: "written by this transaction" is not "written after this transaction began". Under READ COMMITTED a trigger sees rows that other transactions committed after this one started, so a timestamp comparison accepts them. In Postgres, compare the row's `xmin` with `pg_current_xact_id()`, and watch for savepoints, which give subtransaction IDs.
 
 ## Migrations (high-risk; review carefully)
 - **Locking:** on large or hot tables, what lock does the DDL take, and for how long?
@@ -44,6 +45,8 @@ Covers `.sql` files, migration files in any framework, and SQL embedded in other
 - New indexes have write cost; duplicate or redundant indexes.
 
 ## Security and data
+- Triggers and constraints that enforce a rule against a database role: list the columns each check compares and the roles with `INSERT`/`UPDATE` on each (the `GRANT`s, including column grants, and `SECURITY DEFINER` functions that write them). A check that compares two values the constrained role writes holds nothing against that role. The column it trusts must be written only by another role, or derived by the database itself.
+- Function volatility: `IMMUTABLE` on a function whose body reads a table, the clock or a setting, or uses a `STABLE` operator such as `timestamptz + interval`, lets the planner fold or index it wrongly. Declare it `STABLE` (or `VOLATILE` if it writes or reads `clock_timestamp()`).
 - Grants or permissions widened; `SECURITY DEFINER` functions with an unsafe `search_path`.
 - Row-level security policies bypassed or not added for new tables.
 - PII in new columns: encryption, retention, inclusion in logs and exports.

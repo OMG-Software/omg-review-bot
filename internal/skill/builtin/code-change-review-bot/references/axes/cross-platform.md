@@ -1,9 +1,20 @@
 # Axis: Cross-Platform Behaviour
 
-Load when the change builds file paths, runs processes or shell commands, reads or writes text files, or branches on the operating system, in code meant to run on more than one platform. Use with `review-angles.md`; `languages/shell.md` covers shell scripts themselves.
+Load when the change builds file paths, runs processes or shell commands, reads or writes text files, or branches on the operating system, in code meant to run on more than one platform. Load it too when the change touches, or upgrades a dependency of, code compiled only for some platforms, targets, features or configurations, or when a CI leg that builds or tests one did not run. Use with `review-angles.md`; `languages/shell.md` covers shell scripts themselves.
 
 - Path separators and roots: paths joined with `/` or `\` by hand, drive letters, UNC paths, assumptions that absolute paths start with `/`.
 - Line endings: `\r\n` versus `\n` in parsing, hashing, comparison and generated files; `.gitattributes` settings for files that must keep one form.
 - Case sensitivity: two files differing only in case, or a lookup that works on macOS and Windows but not Linux.
 - Shell and process differences: `shell=True`, quoting, commands and flags that exist on one platform only, executable bits, `PATH` lookup.
 - Locale and encoding defaults: text read or written without an explicit encoding, number and date parsing that depends on the system locale.
+- File locking and replacement: on Windows, opening a file that another process holds open can fail with a sharing violation (`ERROR_SHARING_VIOLATION`, os error 32), and replacing or deleting a file that is open without delete sharing fails instead of succeeding. Code that counts only the lock call's "would block" as contention fails at once there instead of waiting. A comment that "a reader sees the whole old file or the whole new one" holds only where readers take the writer's lock, or the platform lets a rename replace an open file: check it on each platform.
+
+## Platform-gated code and skipped CI legs
+
+Code compiled only for some platforms is invisible to every build that doesn't target them, your own included. It breaks there first, and nobody sees it until someone builds for that platform.
+
+- **Find the gated code.** Its common forms: `#[cfg(windows)]`, `#[cfg(unix)]`, `#[cfg(target_os = "…")]` and `[target.'cfg(…)'.dependencies]` in Rust; `#ifdef _WIN32`, `__APPLE__` or `__linux__` in C and C++; `//go:build` tags and `_windows.go`, `_linux.go` or `_darwin.go` file names in Go; `#if WINDOWS` and `net8.0-windows` targets in .NET; `#if os(…)` in Swift; platform source sets (`windowsMain`, `iosMain`) in Kotlin Multiplatform; `sys.platform` and `process.platform` branches. Feature flags (`cfg(feature = …)`, build tags, optional extras) gate code the same way.
+- **Match each gated part to the CI leg that builds it.** For every gated file or block the change touches, or that uses something the change alters (a dependency upgrade included), find the leg that compiles and tests it. A leg that was skipped, cancelled or never started at the pinned head leaves that code unverified, and so does a supported platform with no leg at all. List it in the step ledger and the verdict. It is not a process note.
+- **Check unverified code by reading.** For each such part, compare against the definitions at the pinned dependency versions: every trait or interface it implements (methods removed, new required methods, changed signatures), every API it calls, and every type it matches on (new, renamed or split variants; exhaustive matches). Both sides are readable, so a mismatch is Confirmed, not Plausible.
+- **Severity.** A required build that cannot compile, on a platform, target or configuration the project ships, is at least `[P1] CRITICAL`: nothing ships for that platform. Code only an advisory leg builds is ranked by what breaks for whoever builds it.
+- **Build for the other target only when allowed.** Cross-checking (`cargo check --target x86_64-pc-windows-msvc`, `GOOS=windows go vet ./...`) runs build scripts and other project code, so it needs authorization and a sandbox (`SKILL.md`, review safety). Otherwise read, and say in the step ledger that you read rather than built.
