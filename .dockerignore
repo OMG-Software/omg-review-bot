@@ -1,0 +1,10 @@
+# Only list files that git doesn't track: with a tracked one missing, Go
+# records the build as "modified".
+/data
+/data-*
+/dist
+/prbot
+/status
+.claude
+.env
+**/*.pem

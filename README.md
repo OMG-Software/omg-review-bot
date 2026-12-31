@@ -65,6 +65,7 @@ built in, and you can install your own instead.
 - [Settings](#settings)
 - [Running as a service](#running-as-a-service)
 - [Linux packages](#linux-packages)
+- [Docker and Unraid](#docker-and-unraid)
 - [Behind a reverse proxy (nginx, Apache)](#behind-a-reverse-proxy)
 - [Troubleshooting](#troubleshooting)
 - [Security](#security)
@@ -1000,7 +1001,7 @@ defaults; an org owner can override them for their org (see
 
 | Flag | Environment variable | Default | |
 |---|---|---|---|
-| `-listen` | `PRBOT_LISTEN` | `127.0.0.1:8080` | Web UI address. Use `0.0.0.0:8080` to allow other machines on your LAN. |
+| `-listen` | `PRBOT_LISTEN` | `127.0.0.1:8080` | Web UI address. Use `0.0.0.0:8080` to allow other machines on your LAN. The [Docker image](#docker-and-unraid) sets that itself. |
 | `-hosts` | `PRBOT_HOSTS` | | Further host names the web UI may be opened under, separated by commas, such as `nas.lan,prbot.example.com`. See [Host names](#host-names). |
 | `-data` | `PRBOT_DATA` | `data` | Folder for the database and skill. A relative path is resolved next to the binary when running as a Windows service. |
 | `-reset-password` | | | Clears the admin password so you can set a new one, then exits. |
@@ -1071,7 +1072,8 @@ key and the other keys and secrets in **Settings**.
 and replies under way finish, but no new ones start; due ones wait. Once every slot is idle, the
 dashboard says it's safe to restart. Then run
 `go install github.com/OMG-Software/omg-review-bot/cmd/prbot@latest` (or rebuild, or install the
-newer package) and restart the bot. Reviews stay stopped over the restart: click **Resume
+newer package) and restart the bot; for a container, see
+[Docker and Unraid](#docker-and-unraid) instead. Reviews stay stopped over the restart: click **Resume
 reviews** on the dashboard once the bot is back. Reviews interrupted anyway start again on startup. When
 updating from a version without organizations, the database is migrated on startup and each
 repository is linked to its org on the next repo sync (**Sync from GitHub** does it at once).
@@ -1146,6 +1148,78 @@ The version is in [internal/version/version.go](internal/version/version.go). Pa
 `latest` release take that version, with the CI run number as the package release (for example
 `0.1.0-42`), so each build upgrades the one before. To build the packages yourself, see
 [packaging/build-packages.sh](packaging/build-packages.sh).
+
+## Docker and Unraid
+
+Each push to `main` publishes a small x86_64 image (about 25 MB to download) to
+`ghcr.io/omg-software/omg-review-bot`, tagged `latest` and with its version and CI run number, such
+as `0.1.0-42`. A fork's image is under the fork's own name. GitHub may make a new package private:
+if the pull says `unauthorized`, its owner has to make it public in the package's settings, or you
+have to run `docker login ghcr.io` first. To build the image yourself, run `docker build -t prbot .`
+in a clone.
+
+```bash
+sudo install -d -o 99 -g 100 -m 0700 /srv/prbot
+docker run -d --name prbot --init --restart unless-stopped --stop-timeout 30 \
+  -p 8080:8080 -v /srv/prbot:/data ghcr.io/omg-software/omg-review-bot:latest
+```
+
+Open `http://<the machine's IP address>:8080` and set the administrator password straight away: until
+then, anyone who can open the page can set it. To open the bot by a name, such as `tower.local`, add
+`-e PRBOT_HOSTS=tower.local` (see [Host names](#host-names)).
+
+- **Data.** Everything is in `/data`: the database with the GitHub App key, `secret.key` and the
+  clones, which can take 10 GiB. Map it to a folder on a local disk, not a network share, or it's
+  lost with the container.
+- **User.** The bot runs as `99:100`, Unraid's `nobody:users`, and the folder must belong to that
+  account. For another account, add `--user` and give it the folder.
+- **Reverse proxy.** With a [proxy](#behind-a-reverse-proxy) on the same host, publish the port with
+  `-p 127.0.0.1:8080:8080`, so the only way in is through the proxy. Leave `PRBOT_LISTEN` at the
+  image's `0.0.0.0:8080`: on `127.0.0.1` the bot could be reached only from inside the container.
+- **Models on the same machine.** In a container, `localhost` is the container itself. Use the
+  machine's IP address for LM Studio or Ollama, and let the server accept network connections: turn
+  on *Serve on local network* in LM Studio, or start Ollama with `OLLAMA_HOST=0.0.0.0`.
+- **Admin password.** To clear it, stop the container, then run the command below with the
+  container's own data folder (`/mnt/user/appdata/prbot` in the Unraid example) and its `--user`, if
+  you gave it one. Then start the container and set the new password straight away.
+
+  ```bash
+  docker run --rm -v /srv/prbot:/data ghcr.io/omg-software/omg-review-bot:latest -reset-password
+  ```
+- **Linked skill.** The bot sees only the folders you map. To [link a clone](#4-choose-your-skill-optional)
+  of a skill, put it under `/data` or map its folder too, and enter its path inside the container.
+
+**Updating.** Restarting a container keeps its old image. Click **Stop reviews** on the dashboard and
+wait until every slot is idle. Then get the new image and remove the container:
+
+```bash
+docker pull ghcr.io/omg-software/omg-review-bot:latest
+docker stop prbot && docker rm prbot
+```
+
+Create it again with the same `docker run` command as before, and click **Resume reviews**. The data
+folder keeps everything. On Unraid, use the container's **Update** in the **Docker** tab in place of
+these commands.
+
+**Unraid.** Create the folder in Unraid's terminal:
+`install -d -o 99 -g 100 -m 0700 /mnt/user/appdata/prbot`. Then go to **Docker → Add Container**
+and turn on **Advanced View**:
+
+| Field | Value |
+|---|---|
+| Repository | `ghcr.io/omg-software/omg-review-bot:latest` |
+| WebUI | `http://[IP]:[PORT:8080]/` |
+| Extra Parameters | `--init` |
+| Port (add) | container `8080`, host `8080` or any free port |
+| Path (add) | container `/data`, host `/mnt/user/appdata/prbot` |
+| Variable (add, optional) | `PRBOT_HOSTS`, the names you open the bot by |
+
+Also raise **Docker Stop Timeout** in **Settings → Docker** to 30 seconds. Unraid stops containers
+with that setting, 10 seconds by default, whatever the container's own `--stop-timeout` is. The bot
+can need about 15 seconds, and after an unclean stop it signs everyone out.
+
+If you have a cache pool, use its own path (such as `/mnt/cache/appdata/prbot`) for both, as SQLite
+is more reliable there than through `/mnt/user`.
 
 ## Behind a reverse proxy
 
@@ -1350,8 +1424,10 @@ Notes:
 To report a vulnerability, see [SECURITY.md](SECURITY.md). Please report it privately, not in
 a public issue.
 
-- The UI listens on `127.0.0.1` only by default. Until an admin password is set, anyone who can
-  open the UI can set one, so set it right away if you change `-listen`. A website can't do it
+- The UI listens on `127.0.0.1` only by default, except in the [Docker image](#docker-and-unraid),
+  which listens on `0.0.0.0:8080`: who can reach it depends on the port you publish. Until an admin
+  password is set, anyone who can open the UI can set one, so set it right away if you change
+  `-listen` or use the image. A website can't do it
   through your browser: the bot answers only under [host names](#host-names) it's known by.
 - The GitHub App private key and the instance's model API keys are stored unencrypted in
   `data/prbot.db`. Keep the `data` folder private; it's gitignored. On Linux the bot closes it
@@ -1434,9 +1510,10 @@ CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) checks formatting, vet
 the tests with the race detector on Linux amd64 and arm64 for every pull request and push to
 `main`. On pull requests it also checks that every commit is signed off; see
 [CONTRIBUTING.md](CONTRIBUTING.md).
-[.github/workflows/release.yml](.github/workflows/release.yml) builds the packages; it also runs
-on pull requests that change `packaging/` or `deploy/`, without publishing. To release a new
-version, change `Version` in `internal/version/version.go`.
+[.github/workflows/release.yml](.github/workflows/release.yml) builds the packages and the Docker
+image; it also runs on pull requests that change `packaging/`, `deploy/`, `Dockerfile` or
+`.dockerignore`, among others, without publishing. To release a new version, change `Version` in
+`internal/version/version.go`.
 
 | Package | Responsibility |
 |---|---|
