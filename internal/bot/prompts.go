@@ -407,7 +407,7 @@ func queuedBody(head string, at time.Time, rereview bool) string {
 	if rereview {
 		kind = "re-review"
 	}
-	return fmt.Sprintf("⏳ **Queued for %s** on `%s`\n\n- **Queued:** %s\n\n<sub>The %s starts when the bot gets to it; this comment will be updated then.</sub>\n%s",
+	return commentHeader + fmt.Sprintf("⏳ **Queued for %s** on `%s`\n\n- **Queued:** %s\n\n<sub>The %s starts when the bot gets to it; this comment will be updated then.</sub>\n%s",
 		kind, short(head), at.UTC().Format("2006-01-02 15:04:05 UTC"), kind, noticeMarker(head))
 }
 
@@ -417,7 +417,7 @@ func notStartedBody(head, reason string, rereview bool) string {
 	if rereview {
 		kind = "Re-review"
 	}
-	return fmt.Sprintf("⏭️ **%s skipped** on `%s`\n\n<sub>%s</sub>\n%s", kind, short(head), reason, noticeMarker(head))
+	return commentHeader + fmt.Sprintf("⏭️ **%s skipped** on `%s`\n\n<sub>%s</sub>\n%s", kind, short(head), reason, noticeMarker(head))
 }
 
 func (n reviewNotice) body(title, note string) string {
@@ -425,7 +425,7 @@ func (n reviewNotice) body(title, note string) string {
 	if n.since != "" {
 		since = fmt.Sprintf("- **Changes since:** `%s`, the last review\n", short(n.since))
 	}
-	return fmt.Sprintf("%s on `%s`\n\n- **Started:** %s\n%s- **Model:** %s\n- **Review skill:** %s\n\n<sub>%s</sub>\n%s",
+	return commentHeader + fmt.Sprintf("%s on `%s`\n\n- **Started:** %s\n%s- **Model:** %s\n- **Review skill:** %s\n\n<sub>%s</sub>\n%s",
 		title, short(n.head), n.started.UTC().Format("2006-01-02 15:04:05 UTC"), since, inlineCode(n.model), inlineCode(n.skill),
 		note, noticeMarker(n.head))
 }
@@ -653,6 +653,7 @@ func reviewBody(ri reviewInfo) (body string, shown []bool) {
 	if ri.rereview {
 		title = "Automated re-review"
 	}
+	sb.WriteString(commentHeader)
 	fmt.Fprintf(&sb, "### 🤖 %s of `%s`\n\n", title, short(ri.head))
 	if l := roundLine(ri.round, ri.maxRounds); l != "" {
 		fmt.Fprintf(&sb, "_%s_\n\n", l)
