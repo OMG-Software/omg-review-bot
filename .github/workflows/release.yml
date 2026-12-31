@@ -215,7 +215,11 @@ jobs:
           persist-credentials: false
 
       - name: Build
-        run: docker build --pull --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" -t prbot:ci .
+        # The publish job reads the run number back from the published image.
+        run: |
+          docker build --pull -t prbot:ci \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --label "prbot.run=$GITHUB_RUN_NUMBER" .
 
       - name: Test
         run: |
@@ -271,11 +275,22 @@ jobs:
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           docker tag prbot:ci "$image:$TAG"
           docker push "$image:$TAG"
-          # An old run that's run again mustn't take "latest" back.
-          if [ "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA" ]; then
-            docker tag prbot:ci "$image:latest"
-            docker push "$image:latest"
+          # An old run that's run again mustn't take "latest" back, be it from
+          # an older commit or an older build of the same one.
+          if [ "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" != "$GITHUB_SHA" ]; then
+            echo "main has moved on; not updating latest"
+            exit 0
           fi
+          run=
+          if docker pull -q "$image:latest"; then # there's none before the first publish
+            run=$(docker image inspect -f '{{index .Config.Labels "prbot.run"}}' "$image:latest")
+          fi
+          if [[ $run =~ ^[0-9]+$ && $run -gt $GITHUB_RUN_NUMBER ]]; then
+            echo "latest has run $run, newer than run $GITHUB_RUN_NUMBER; not updating it"
+            exit 0
+          fi
+          docker tag prbot:ci "$image:latest"
+          docker push "$image:latest"
 
   publish:
     name: Publish to the latest release

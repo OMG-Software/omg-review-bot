@@ -1158,10 +1158,19 @@ then, anyone who can open the page can set it. To open the bot by a name, such a
   lost with the container.
 - **User.** The bot runs as `99:100`, Unraid's `nobody:users`, and the folder must belong to that
   account. For another account, add `--user` and give it the folder.
+- **Reverse proxy.** With a [proxy](#behind-a-reverse-proxy) on the same host, publish the port with
+  `-p 127.0.0.1:8080:8080`, so the only way in is through the proxy. Leave `PRBOT_LISTEN` at the
+  image's `0.0.0.0:8080`: on `127.0.0.1` the bot could be reached only from inside the container.
 - **Models on the same machine.** In a container, `localhost` is the container itself. Use the
-  machine's IP address for LM Studio or Ollama.
-- **Admin password.** To clear it, stop the container, then run
-  `docker run --rm -v /srv/prbot:/data ghcr.io/omg-software/omg-review-bot:latest -reset-password`.
+  machine's IP address for LM Studio or Ollama, and let the server accept network connections: turn
+  on *Serve on local network* in LM Studio, or start Ollama with `OLLAMA_HOST=0.0.0.0`.
+- **Admin password.** To clear it, stop the container, then run the command below with the
+  container's own data folder (`/mnt/user/appdata/prbot` in the Unraid example) and its `--user`, if
+  you gave it one. Then start the container and set the new password straight away.
+
+  ```bash
+  docker run --rm -v /srv/prbot:/data ghcr.io/omg-software/omg-review-bot:latest -reset-password
+  ```
 
 **Unraid.** Create the folder in Unraid's terminal:
 `install -d -o 99 -g 100 -m 0700 /mnt/user/appdata/prbot`. Then go to **Docker → Add Container**
