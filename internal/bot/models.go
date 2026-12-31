@@ -394,9 +394,10 @@ func (f *failover) Chat(ctx context.Context, req llm.Request) (*llm.Response, er
 		if ctx.Err() != nil {
 			return nil, err // the job is over, not the model
 		}
-		if errors.Is(err, llm.ErrToolsUnsupported) {
-			// The model works, just not with tools: the caller asks again
-			// without, and that goes to this model, not the ones that failed.
+		if errors.Is(err, llm.ErrToolsUnsupported) || req.HasFallback && llm.BadRequest(err) {
+			// The model works, just not with tools or with this request: the
+			// caller asks again in another way, and that goes to this model,
+			// not the ones that failed.
 			f.mu.Lock()
 			f.cur = i
 			f.mu.Unlock()

@@ -702,7 +702,9 @@ event checks it for replies, so polling only catches anything missed.
    head (or base) commit: `read_file`, `search_code` (a grep) and `list_files`. It uses them for
    the skill's context and verification steps: reading definitions, finding callers, and checking
    a finding against the real code before reporting it. The tools only read the PR's own
-   repository; nothing is run, and at most 8 calls run per model turn. Where `git` 2.32 or later
+   repository; nothing is run, and at most 8 calls run per model turn. A pass has 16 such turns, and is then
+   asked for its findings in the same conversation, so a model that reasons doesn't have to work
+   them out again. Where `git` 2.32 or later
    is installed and GitHub is served over HTTPS, they read a **local clone**: each PR gets its own,
    in a directory of its own (made unique when it's created) under the data directory's `clones`
    folder, holding only the commits its reviews asked for (a shallow fetch of each head and its
@@ -733,7 +735,11 @@ event checks it for replies, so polling only catches anything missed.
    what's been found so far, until a pass finds nothing new at the *approval level* or above
    (at most 5 passes per part), so one review finds what matters rather than leaving it for later
    pushes. With approvals off, the *request-changes level* decides, and with both off, the
-   *comment level*. Less severe findings from any pass are still posted. A part with about 40,000
+   *comment level*. Less severe findings from any pass are still posted, but bring no
+   other pass. If what a pass found at that level includes a P1, P2 or P3, the part's next pass
+   comes at once. If it is all lesser issues (P4, say, when that is the approval level), the next
+   waits until every part has been reviewed and the two passes described below are done: such a pass seldom finds a serious problem, so in a review
+   that runs out of time it's the one to go without, not a part nobody has looked at. A part with about 40,000
    characters of diff or more (roughly 800 changed lines) gets a deeper look: it always gets a
    second pass, even when the first found nothing, and its repeat passes say so and point the model
    at the defects a first read skips (what a failed or interrupted step leaves behind, saved
@@ -745,7 +751,7 @@ event checks it for replies, so polling only catches anything missed.
    more pass follows: it gets a map of the lines each part changed, what each part's review said
    and found, and no diff, and follows the changes that cross from one part to another. If that
    pass fails, the review keeps what the parts found. A review of a change with 40,000 characters
-   of diff or more (in all its parts), when the model has the tools, ends with one more pass over
+   of diff or more (in all its parts), when the model has the tools, then gets one more pass over
    the code the PR **didn't** change: given a map of what changed and no diff, the model works
    out what the change alters that other code relies on (a function's meaning, which id, owner or
    account a lookup now resolves to, a format, an error code) and searches the whole repository
