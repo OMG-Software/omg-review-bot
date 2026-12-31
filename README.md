@@ -734,10 +734,10 @@ event checks it for replies, so polling only catches anything missed.
    what's been found so far, until a pass finds nothing new at the *approval level* or above
    (at most 5 passes per part), so one review finds what matters rather than leaving it for later
    pushes. With approvals off, the *request-changes level* decides, and with both off, the
-   *comment level*. Less severe findings from any pass are still posted. After a pass that finds a
-   new P1, P2 or P3, the part's next pass comes at once. One that finds only lesser issues (P4, say,
-   when that is the approval level) leaves the next until every part has been reviewed and the two
-   passes described below are done: such a pass seldom finds a serious problem, so in a review
+   *comment level*. Less severe findings from any pass are still posted, but bring no
+   other pass. If what a pass found at that level includes a P1, P2 or P3, the part's next pass
+   comes at once. If it is all lesser issues (P4, say, when that is the approval level), the next
+   waits until every part has been reviewed and the two passes described below are done: such a pass seldom finds a serious problem, so in a review
    that runs out of time it's the one to go without, not a part nobody has looked at. A part with about 40,000
    characters of diff or more (roughly 800 changed lines) gets a deeper look: it always gets a
    second pass, even when the first found nothing, and its repeat passes say so and point the model
