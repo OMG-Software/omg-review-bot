@@ -440,6 +440,7 @@ type fakeLLM struct {
 	reasoned    []int            // how many messages of each tool-offering request brought reasoning back
 	refuseTools bool             // reject requests offering tools, as a server without tool support does
 	refuseFrom  int              // if > 0: reject them from this tool offer on (1 = the first)
+	refuseLast  int              // if > 0: the status that refuses a user message right after a tool's result, as a strict chat template does
 	failOffer   int              // the Nth request offering tools fails with a 500 (0: none)
 	quotaOffer  int              // the Nth request offering tools is refused with 429, with retryAfter (0: none)
 	prose       int              // tool-offering requests answered in prose instead of JSON
@@ -507,6 +508,11 @@ func (l *fakeLLM) handler(t *testing.T) http.Handler {
 				}
 			}
 			l.reasoned = append(l.reasoned, n)
+			if n := len(req.Messages); l.refuseLast > 0 && n > 1 && req.Messages[n-1].Role == "user" && req.Messages[n-2].Role == "tool" {
+				w.WriteHeader(l.refuseLast)
+				_, _ = io.WriteString(w, `{"error":"conversation roles must alternate"}`)
+				return
+			}
 			if l.failOffer > 0 && l.toolOffers == l.failOffer {
 				w.WriteHeader(http.StatusInternalServerError)
 				_, _ = io.WriteString(w, `{"error":"the model server fell over"}`)

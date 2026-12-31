@@ -67,7 +67,7 @@ func TestOutputLimitFromOllamaServer(t *testing.T) {
 }
 
 func TestBadRequest(t *testing.T) {
-	for status, want := range map[int]bool{400: true, 413: true, 422: true, 401: false, 429: false, 500: false} {
+	for status, want := range map[int]bool{400: true, 413: true, 422: true, 500: true, 401: false, 429: false, 502: false, 503: false} {
 		if got := BadRequest(fmt.Errorf("model: %w", &httpError{status: status})); got != want {
 			t.Errorf("BadRequest(HTTP %d) = %v, want %v", status, got, want)
 		}

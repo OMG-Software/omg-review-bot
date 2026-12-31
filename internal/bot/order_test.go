@@ -3,6 +3,7 @@ package bot
 import (
 	"context"
 	"fmt"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -179,8 +180,10 @@ func TestFinalAnswerKeepsTheReasoning(t *testing.T) {
 // refuses the request), it's asked for in plain messages, with the schema.
 func TestFinalAnswerFallsBackToPlainMessages(t *testing.T) {
 	for name, set := range map[string]func(*fakeLLM){
-		"more tool calls":    func(l *fakeLLM) { l.toolCalls = readCalls(maxToolSteps + 1) },
-		"the server refuses": func(l *fakeLLM) { l.toolCalls, l.refuseFrom = readCalls(maxToolSteps), maxToolSteps+1 },
+		"more tool calls":             func(l *fakeLLM) { l.toolCalls = readCalls(maxToolSteps + 1) },
+		"the server refuses tools":    func(l *fakeLLM) { l.toolCalls, l.refuseFrom = readCalls(maxToolSteps), maxToolSteps+1 },
+		"the server refuses with 400": func(l *fakeLLM) { l.toolCalls, l.refuseLast = readCalls(maxToolSteps), 400 },
+		"the server refuses with 500": func(l *fakeLLM) { l.toolCalls, l.refuseLast = readCalls(maxToolSteps), 500 },
 	} {
 		t.Run(name, func(t *testing.T) {
 			e := newReviewEnv(t, reviewOf(), noApproval)
@@ -196,5 +199,51 @@ func TestFinalAnswerFallsBackToPlainMessages(t *testing.T) {
 				t.Errorf("reviews = %+v, want the finding", e.gh.reviews)
 			}
 		})
+	}
+}
+
+// With failover, a model that refuses that request is asked in plain messages
+// too: it hasn't failed, so the next model doesn't take over.
+func TestRefusedFinalAnswerDoesNotSwitchModels(t *testing.T) {
+	for _, status := range []int{400, 500} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			first := &fakeLLM{review: reviewOf(), reviews: []string{reviewOf(divFinding), reviewOf()}, toolCalls: readCalls(maxToolSteps), refuseLast: status}
+			srv := httptest.NewServer(first.handler(t))
+			t.Cleanup(srv.Close)
+			e := newReviewEnv(t, reviewOf(), func(cfg *settings.Settings) {
+				noApproval(cfg)
+				cfg.Models = settings.Models{Strategy: settings.StrategyFailover, Configs: []settings.LLM{modelAt("first", srv.URL), cfg.LLM}}
+			})
+			e.b.pollOnce(e.ctx)
+			drain(e.ctx, e.b)
+			if len(e.gh.reviews) != 1 || !hasComment(e, "Division by zero panics") {
+				t.Fatalf("reviews = %+v, want the first model's finding", e.gh.reviews)
+			}
+			if r := lastReview(t, e.st); r.Model != "first" || e.lm.count() != 0 {
+				t.Errorf("reviewed by %q, with %d requests to the second model; want the first alone", r.Model, e.lm.count())
+			}
+		})
+	}
+}
+
+// With several models side by side, one that fails doesn't go on to the looks
+// it left for last: its findings are dropped if another model finishes.
+func TestFailedModelAmongSeveralStopsAtOnce(t *testing.T) {
+	failing := &fakeLLM{review: reviewOf(), reviews: []string{reviewOf(nameNit), reviewOf(commentNit)}, failOffer: 3}
+	srv := httptest.NewServer(failing.handler(t))
+	t.Cleanup(srv.Close)
+	e := newReviewEnv(t, reviewOf(), func(cfg *settings.Settings) {
+		cfg.LLM.ContextTokens, cfg.LLM.MaxOutputTokens = 400_000, 4096
+		cfg.Review.CommentLevel, cfg.Review.ApprovalLevel, cfg.Review.RequestChangesLevel = "P5", "P4", "P3"
+		bad := cfg.LLM
+		bad.Model, bad.BaseURL = "failing", modelAt("failing", srv.URL).BaseURL
+		cfg.Models = settings.Models{Strategy: settings.StrategyCollate, Configs: []settings.LLM{bad, cfg.LLM}}
+	})
+	e.gh.extraFiles = []any{addedFile("big1.go", 400), addedFile("big2.go", 400), addedFile("big3.go", 400)}
+	e.b.pollOnce(e.ctx)
+	drain(e.ctx, e.b)
+	wantOrder(t, &reviewEnv{lm: failing}, "1.1, 1.2")
+	if len(e.gh.reviews) != 1 {
+		t.Errorf("reviews = %+v, want the other model's", e.gh.reviews)
 	}
 }

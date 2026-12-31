@@ -771,15 +771,17 @@ func (b *Bot) chatTools(ctx context.Context, lc llm.Client, st settings.Settings
 		last := step == maxToolSteps || used >= room
 		doing := "thinking"
 		if last {
-			msgs = append(msgs, llm.Message{Role: "user", Content: "You have used all the tool calls this review allows. Don't call any more tools: give your final answer now, as the JSON object alone, with every issue you found."})
+			msgs = append(msgs, llm.Message{Role: "user", Content: "You have used all the tool calls this review allows. Don't call any more tools: give your final answer now, complete, as the JSON object in the required format and nothing else."})
 			doing = "writing up the findings"
 		}
 		// MaxTokens 0: the answering model's own output cap (see tuned).
 		b.noteDoing(ctx, doing)
-		resp, err := lc.Chat(ctx, llm.Request{Messages: msgs, Tools: rt.defs(), Temperature: st.LLM.Temperature})
+		resp, err := lc.Chat(ctx, llm.Request{Messages: msgs, Tools: rt.defs(), Temperature: st.LLM.Temperature, HasFallback: last})
 		if last && (errors.Is(err, llm.ErrToolsUnsupported) || llm.BadRequest(err)) {
-			// The server won't take this turn (the conversation is too long
-			// with its reasoning, say). The plain messages are shorter.
+			// The server won't take this turn: the conversation is too long
+			// with its reasoning, say, or the model's chat template wants no
+			// user message after a tool's result. The plain messages are
+			// shorter, and their roles alternate.
 			fmt.Fprintf(&raw, "(the server refused the request for the final answer, so it's asked for in plain messages: %v)\n", err)
 			break
 		}

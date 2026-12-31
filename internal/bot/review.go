@@ -1880,8 +1880,9 @@ func (b *Bot) reviewPass(ctx context.Context, st settings.Settings, pr *store.PR
 			ps.err = fmt.Errorf("model (part %d/%d): %w", i+1, len(p.batches), err)
 			ps.unreviewed = unreviewedFrom(p, i, in.scope)
 			// The parts before it still get the looks they were promised,
-			// while the model answers.
-			if !isPause(err) {
+			// while the model answers. Not with several models: the others
+			// are waited for, and one that failed is dropped if any finished.
+			if !many && !isPause(err) {
 				lookLater(true)
 			}
 			ps.said = said
