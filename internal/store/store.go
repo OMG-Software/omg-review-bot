@@ -265,6 +265,8 @@ var addedColumns = []struct{ table, column, alter string }{
 	// as a JSON array of SkippedFile. '' for none, and for reviews from before
 	// it was recorded.
 	{"reviews", "skipped", `ALTER TABLE reviews ADD COLUMN skipped TEXT NOT NULL DEFAULT ''`},
+	// priority: see Repo.Priority. The default is DefaultRepoPriority.
+	{"repos", "priority", `ALTER TABLE repos ADD COLUMN priority INTEGER NOT NULL DEFAULT 3`},
 }
 
 // postMigrate indexes the added columns, so it runs after they exist.
@@ -290,7 +292,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_orgs_login_unique ON orgs(login COLLATE NO
 -- scanPR, scanReview, scanUser, scanOrg), so queries can select * from them.
 -- They're recreated on every start, so a changed column list takes effect.
 DROP VIEW IF EXISTS repos_v;
-CREATE VIEW repos_v AS SELECT id, installation_id, account_id, full_name, enabled, synced, etag, last_polled FROM repos;
+CREATE VIEW repos_v AS SELECT id, installation_id, account_id, full_name, enabled, synced, etag, last_polled, priority FROM repos;
 DROP VIEW IF EXISTS pulls_v;
 CREATE VIEW pulls_v AS SELECT repo, number, installation_id, title, author, url, base_ref, head_ref, draft, open, labels,
   head_sha, reviewed_sha, attempt_sha, attempts, gh_updated_at, comments_seen, status, last_error, skip,
@@ -522,7 +524,17 @@ type Repo struct {
 	Synced         bool
 	ETag           string
 	LastPolled     int64
+	// Priority decides whose jobs take a free review slot first, from
+	// MinRepoPriority to MaxRepoPriority (the highest). Administrators set it.
+	Priority int
 }
+
+// The priorities a repository can have, and the one it has until it's changed.
+const (
+	MinRepoPriority     = 1
+	MaxRepoPriority     = 10
+	DefaultRepoPriority = 3
+)
 
 // UpsertRepo records a repository. When one was renamed (same ID, new name),
 // its PRs, reviews and activity move to the new name, as GitHub keeps a repository's PRs
@@ -617,12 +629,14 @@ func (s *Store) UpsertRepo(id, installationID, accountID int64, fullName string,
 		return err
 	}
 	// A repository moved to another account is a new one there: whether it's
-	// watched is that account's default, not what its earlier owner chose.
+	// watched is that account's default, not what its earlier owner chose, and
+	// its priority is the default again.
 	// (Account 0 was stored before organizations existed: the same owner.)
 	if _, err = tx.Exec(`INSERT INTO repos(id, installation_id, account_id, full_name, enabled) VALUES(?,?,?,?,?)
 ON CONFLICT(id) DO UPDATE SET installation_id=excluded.installation_id, account_id=excluded.account_id, full_name=excluded.full_name,
-  enabled=CASE WHEN repos.account_id NOT IN (0, excluded.account_id) THEN excluded.enabled ELSE repos.enabled END`,
-		id, installationID, accountID, fullName, b2i(defaultEnabled)); err != nil {
+  enabled=CASE WHEN repos.account_id NOT IN (0, excluded.account_id) THEN excluded.enabled ELSE repos.enabled END,
+  priority=CASE WHEN repos.account_id NOT IN (0, excluded.account_id) THEN ? ELSE repos.priority END`,
+		id, installationID, accountID, fullName, b2i(defaultEnabled), DefaultRepoPriority); err != nil {
 		return err
 	}
 	if oldName != "" && oldName != fullName {
@@ -689,7 +703,7 @@ func closePRs(tx *sql.Tx, repo string, accountID int64) error {
 func scanRepo(sc scanner) (*Repo, error) {
 	var r Repo
 	var en, sy int
-	if err := sc.Scan(&r.ID, &r.InstallationID, &r.AccountID, &r.FullName, &en, &sy, &r.ETag, &r.LastPolled); err != nil {
+	if err := sc.Scan(&r.ID, &r.InstallationID, &r.AccountID, &r.FullName, &en, &sy, &r.ETag, &r.LastPolled, &r.Priority); err != nil {
 		return nil, err
 	}
 	r.Enabled, r.Synced = en == 1, sy == 1
@@ -742,6 +756,35 @@ func (s *Store) SetRepoEnabled(id int64, enabled bool) error {
 func (s *Store) SetAllReposEnabled(accountID int64, enabled bool) error {
 	_, err := s.db.Exec(`UPDATE repos SET enabled=?, etag='' WHERE (?=-1 OR account_id=?)`, b2i(enabled), accountID, accountID)
 	return err
+}
+
+// SetRepoPriority sets a repository's priority.
+func (s *Store) SetRepoPriority(id int64, priority int) error {
+	if priority < MinRepoPriority || priority > MaxRepoPriority {
+		return fmt.Errorf("the priority must be a whole number from %d to %d", MinRepoPriority, MaxRepoPriority)
+	}
+	_, err := s.db.Exec(`UPDATE repos SET priority=? WHERE id=?`, priority, id)
+	return err
+}
+
+// RepoPriorities returns the priority of each repository that has another than
+// the default.
+func (s *Store) RepoPriorities() (map[RepoTarget]int, error) {
+	rows, err := s.db.Query(`SELECT full_name, account_id, priority FROM repos WHERE priority<>?`, DefaultRepoPriority)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[RepoTarget]int{}
+	for rows.Next() {
+		var r RepoTarget
+		var p int
+		if err := rows.Scan(&r.FullName, &r.AccountID, &p); err != nil {
+			return nil, err
+		}
+		out[r] = p
+	}
+	return out, rows.Err()
 }
 
 func (s *Store) SetRepoPolled(id int64, etag string) error {

@@ -41,8 +41,11 @@ built in, and you can install your own instead.
   them, take turns, or have every model review each PR and merge their findings. An org can bring
   its own models and API keys: it then uses only those, and the daily limit no longer applies.
 - **Shares the review slots fairly.** One org's jobs hold at most half of the review slots at once
-  by default (administrators can change the share), and a free slot goes to the org with the
-  fewest jobs running, so a busy org can't hold up the others.
+  by default (administrators can change the share). Between repos of equal priority, a free slot
+  goes to the org with the fewest jobs running, so a busy org can't hold up the others.
+- **Puts important repos first.** Administrators can give each repo a
+  [priority](#repository-priority) from 1 to 10. Of the orgs with room left in their share, the
+  waiting job of the repo with the highest priority gets the next free slot.
 - **Follows your project's rules.** It reads the repository's own docs (`CLAUDE.md`, `AGENTS.md`,
   `CONTRIBUTING.md`, style guides) from the base branch and reviews against them, citing the rule.
 - **Conversations.** It replies when someone answers one of its comments, and answers when
@@ -370,8 +373,20 @@ pick a number your model server, or your provider's rate limit, can take.
 **Sharing the review slots.** One org's jobs may hold at most 50% of the slots (two of four) at a
 time; its others wait for one of its own to finish, even when no other org has work. Change the
 share in the same section. If the bot only serves one org, set it to 100% so every slot is used.
-A slot that comes free goes to the org with the fewest jobs running, and between equals to the job
-queued first. A job may take 45 minutes, or 30 on an org's own models.
+An org at its limit gets no other slot, whatever its repos' priorities. Of the others' waiting jobs, a slot
+that comes free goes to that of the repo with the highest [priority](#repository-priority), then to
+the org with the fewest jobs running, and between equals to the job queued first. A job may take 45
+minutes, or 30 on an org's own models.
+
+<a id="repository-priority"></a>
+**Repository priority.** Each repo has a priority from 1 to 10, where 10 is the highest; it's 3 until
+you change it, under **Repositories** or on an org's **Repositories** page. When a slot comes free,
+the waiting job (review or reply check) of the repo with the highest priority goes next, whichever
+org it's in. An org still can't hold more than its share of the slots, and a job that's running is
+never stopped for another. Low priorities have no reserved slots: while repos with a higher priority
+keep the slots full, the others wait. A change reorders the jobs already waiting at once. Only
+administrators can set priorities, as they also decide between orgs; org owners see them. A repo
+moved to another org is back at 3.
 
 ### Adding more organizations
 
@@ -646,7 +661,8 @@ event checks it for replies, so polling only catches anything missed.
    jobs are waiting for one, split into reviews and reply checks (looking through a PR's comments for
    replies and mentions to answer). A PR can have one of each waiting. **See the order** there opens
    the *Review queue* page (administrators only), which lists the waiting jobs in the order they're
-   expected to run: normally the order they were queued in. It also says when a job waits for another
+   expected to run: the repos with the highest [priority](#repository-priority) first, and then
+   normally the order they were queued in. It also says when a job waits for another
    one on its PR, or for its org's share of the slots; jobs behind such a one can go first. PRs still
    in their *wait after push* aren't in the queue yet. When a PR is merged or closed, its queued
    review is dropped as soon as the bot hears of it (from a webhook, or the next poll), and its
@@ -870,7 +886,8 @@ event checks it for replies, so polling only catches anything missed.
    every few minutes if GitHub fails it, and brought up to date if the PR is held again before it
    was reviewed). After that nothing more is reviewed on it, new pushes
    included, and **Review now** is refused for the whole org, until a place frees up 24 hours after the oldest review in the window. Then held
-   PRs are let through automatically, longest held first, only as many as there's room for. A
+   PRs are let through automatically, those of the repos with the highest priority first and then the
+   longest held, only as many as there's room for. A
    place freed for a held PR is kept for it until its review starts, so **Review now** on another
    PR can't take it, and a PR held again keeps its place in line.
    Replies in the bot's review threads go on as usual. Only an administrator can change an org's

@@ -463,17 +463,24 @@ func (s *Server) reposPage(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	s.render(w, r, "repos.html", page{Title: "Repositories", Nav: "repos", D: reposData(repos, "/repos", true)})
+	s.render(w, r, "repos.html", page{Title: "Repositories", Nav: "repos", D: reposData(repos, "/repos", true, true)})
 }
 
-func reposData(repos []store.Repo, base string, canManage bool) map[string]any {
+// reposData is what the repositories page shows. canManage is for switching
+// reviews on and off, admin for setting priorities.
+func reposData(repos []store.Repo, base string, canManage, admin bool) map[string]any {
 	enabled := 0
 	for _, rp := range repos {
 		if rp.Enabled {
 			enabled++
 		}
 	}
-	return map[string]any{"Repos": repos, "Enabled": enabled, "Base": base, "CanManage": canManage}
+	var priorities []int // highest first
+	for p := store.MaxRepoPriority; p >= store.MinRepoPriority; p-- {
+		priorities = append(priorities, p)
+	}
+	return map[string]any{"Repos": repos, "Enabled": enabled, "Base": base, "CanManage": canManage,
+		"Admin": admin, "Priorities": priorities, "DefaultPriority": store.DefaultRepoPriority}
 }
 
 func (s *Server) reposSync(w http.ResponseWriter, r *http.Request) {
@@ -524,6 +531,31 @@ func (s *Server) repoToggle(w http.ResponseWriter, r *http.Request) {
 	}
 	s.bot.Wake()
 	http.Redirect(w, r, "/repos", http.StatusSeeOther)
+}
+
+func (s *Server) repoPriority(w http.ResponseWriter, r *http.Request) {
+	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	rp, err := s.store.GetRepo(id)
+	if err != nil || rp == nil {
+		s.notFound(w, r)
+		return
+	}
+	s.setRepoPriority(w, r, rp, "/repos")
+}
+
+// setRepoPriority saves the priority an administrator chose for rp, and
+// returns to the page back.
+func (s *Server) setRepoPriority(w http.ResponseWriter, r *http.Request, rp *store.Repo, back string) {
+	p, err := strconv.Atoi(r.FormValue("priority"))
+	if err != nil {
+		p = 0 // refused, as any other that's out of range
+	}
+	if err := s.bot.SetRepoPriority(rp.ID, p); err != nil {
+		s.redirectErr(w, r, back, err)
+		return
+	}
+	s.store.LogFor(rp.AccountID, "info", rp.FullName, 0, fmt.Sprintf("%s set the repository's priority to %d", me(r).Display(), p))
+	s.redirectMsg(w, r, back, fmt.Sprintf("%s now has priority %d.", rp.FullName, p))
 }
 
 // ---------- settings ----------

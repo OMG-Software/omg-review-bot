@@ -23,8 +23,10 @@ type QueuedJob struct {
 	Repo    string
 	Number  int
 	Account int64 // whose PR it is; 0 if not known
-	Since   time.Time
-	Waits   QueueWait
+	// Priority is the repository's.
+	Priority int
+	Since    time.Time
+	Waits    QueueWait
 }
 
 // QueueWait is what a queued job waits for.
@@ -37,35 +39,40 @@ const (
 )
 
 // Queue returns the waiting jobs, in the order they're expected to run: the
-// organization with the fewest jobs running, or ahead in the queue, goes first
-// (see takeHeld), and each one's jobs keep the order they're held or were
-// queued in. It's only what's expected: which running jobs end first isn't
-// known, and a job that waits for its PR can be overtaken by those behind it.
+// repositories with the highest priority go first, then the organization with
+// the fewest jobs running, or ahead in the queue (see takeHeld), and each one's
+// jobs of the same priority keep the order they're held or were queued in. It's
+// only what's expected: which running jobs end first isn't known, and a job that
+// waits for its PR or its organization's share can be overtaken by those behind
+// it.
 func (b *Bot) Queue() []QueuedJob {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	type waiting struct {
-		key  string
-		wait QueueWait
+		key      string
+		wait     QueueWait
+		priority int
 	}
 	// Each list is in the order its jobs run in. The lists are then merged,
-	// taking the one whose organization has the fewest jobs ahead or, between
-	// equals, whose first job was queued earliest.
+	// taking the one whose first job has the highest priority, then whose
+	// organization has the fewest jobs ahead, then whose job was queued earliest.
 	type list struct {
 		org  int64
 		jobs []waiting
 	}
 	var lists []list
 	listed := map[string]bool{}
+	byPriority := func(a, c waiting) int { return cmp.Compare(c.priority, a.priority) }
 	add := func(org int64, jobs []job, wait QueueWait) {
 		var l []waiting
 		for _, j := range jobs {
 			if _, ok := b.queued[j.key()]; ok && !listed[j.key()] {
 				listed[j.key()] = true
-				l = append(l, waiting{j.key(), wait})
+				l = append(l, waiting{j.key(), wait, b.priority(j.owner, j.repo)})
 			}
 		}
 		if len(l) > 0 {
+			slices.SortStableFunc(l, byPriority)
 			lists = append(lists, list{org, l})
 		}
 	}
@@ -82,14 +89,15 @@ func (b *Bot) Queue() []QueuedJob {
 		add(org, jobs, wait)
 	}
 	rest := map[int64][]waiting{} // still in the channel, or taken by a worker about to start it
-	for k := range b.queued {
+	for k, j := range b.queued {
 		if !listed[k] {
-			rest[b.queuedFor[k]] = append(rest[b.queuedFor[k]], waiting{k, WaitSlot})
+			org := b.queuedFor[k]
+			rest[org] = append(rest[org], waiting{k, WaitSlot, b.priority(org, j.repo)})
 		}
 	}
 	turn := func(a, c waiting) int { return cmp.Compare(b.queuedAt[a.key].n, b.queuedAt[c.key].n) }
 	for org, l := range rest {
-		slices.SortFunc(l, turn)
+		slices.SortFunc(l, func(a, c waiting) int { return cmp.Or(byPriority(a, c), turn(a, c)) })
 		lists = append(lists, list{org, l})
 	}
 	ahead := maps.Clone(b.orgBusy)
@@ -97,7 +105,8 @@ func (b *Bot) Queue() []QueuedJob {
 	for len(lists) > 0 {
 		next := 0
 		for i := range lists {
-			if cmp.Or(cmp.Compare(ahead[lists[i].org], ahead[lists[next].org]), turn(lists[i].jobs[0], lists[next].jobs[0])) < 0 {
+			a, c := lists[i], lists[next]
+			if cmp.Or(byPriority(a.jobs[0], c.jobs[0]), cmp.Compare(ahead[a.org], ahead[c.org]), turn(a.jobs[0], c.jobs[0])) < 0 {
 				next = i
 			}
 		}
@@ -111,7 +120,8 @@ func (b *Bot) Queue() []QueuedJob {
 		}
 		j := b.queued[w.key]
 		out = append(out, QueuedJob{Review: j.kind == jobReview, Manual: j.force, Repo: j.repo, Number: j.number,
-			Account: b.queuedFor[w.key], Since: b.queuedAt[w.key].at, Waits: w.wait})
+			Account: b.queuedFor[w.key], Since: b.queuedAt[w.key].at, Waits: w.wait,
+			Priority: w.priority})
 	}
 	return out
 }

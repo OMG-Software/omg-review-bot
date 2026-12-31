@@ -87,7 +87,7 @@ type Progress struct {
 // workers is how many workers there are. Only the first Bot.slots of them take
 // jobs, so that many run at once and the number can change while the bot runs;
 // the rest wait (see hasRoom). Jobs for the same PR still run one after another (see
-// claimPR).
+// claimHeld).
 const workers = settings.MaxSlots
 
 // workerSlot is the context key of the running worker's index, so a job's
@@ -113,6 +113,12 @@ type job struct {
 	// org is the account whose share of the workers the job counts against
 	// (0 = none: its PR isn't tracked). Set as a worker takes the job.
 	org int64
+	// owner is the account whose repository's priority the job has (0 = not
+	// known). It's org as the job was taken off the queue, and stays so if org
+	// becomes that of the job its PR runs for (see holdWaiting). ownerSet says
+	// it was settled, even as not known, so it's never taken from org again.
+	owner    int64
+	ownerSet bool
 	// turn is the job's queueTurn, set as it's queued, which tells it from
 	// another queued later under the same key (see gone).
 	turn int64
@@ -288,6 +294,11 @@ type Bot struct {
 	// syncRepos).
 	suspended   map[int64]bool
 	instTrouble map[int64]string
+	// priorities holds the repositories' priorities by account and lower-case
+	// name, for those with another than the default (see priority.go).
+	// priorityMu serializes reading them from the store; it's taken before mu.
+	priorities map[store.RepoTarget]int
+	priorityMu sync.Mutex
 	// lostNoted is how many findings that can't be found on GitHub were last
 	// logged for each PR (prNumberKey), so it's said once, not at every check.
 	lostNoted map[string]int
@@ -355,6 +366,7 @@ func (b *Bot) Run(ctx context.Context) {
 	go b.clones.janitor(ctx)
 	b.recoverInterrupted()
 	b.refreshSlots()
+	b.refreshPriorities()
 	for i := range workers {
 		go b.worker(ctx, i)
 	}
@@ -362,6 +374,7 @@ func (b *Bot) Run(ctx context.Context) {
 	for {
 		st := b.Settings()
 		b.refreshSlots()
+		b.refreshPriorities()
 		b.expirePauses()
 		interval := b.pollInterval(st)
 		if pollNow || time.Since(b.lastPollTime()) >= interval {
@@ -590,39 +603,28 @@ func (b *Bot) PRWork(repo string, number int, account int64) (act Activity, work
 	return Activity{}, false, false
 }
 
-// admit starts j in worker slot unless new work is stopped, in which case it
-// waits until it isn't. It's false if j wasn't started: ctx ended first, or
-// the number of slots was lowered (see hasRoom). The check and marking the
-// slot busy are one step under both locks (b.mu first, as in Status), so
-// once StopReviews returns no job starts, and every job that did shows as
-// running until it's done.
+// admit starts j in worker slot, and reports whether it did: not if ctx ended,
+// new work is stopped or the number of slots was lowered (see hasRoom). The
+// check and marking the slot busy are one step under both locks (b.mu first, as
+// in Status), so once StopReviews returns no job starts, and every job that did
+// shows as running until it's done.
 func (b *Bot) admit(ctx context.Context, slot int, j job) bool {
-	for {
-		if ctx.Err() != nil {
-			return false
-		}
-		b.mu.Lock()
-		if !b.hasRoom(slot) {
-			b.mu.Unlock()
-			return false
-		}
-		b.stopMu.Lock()
-		stopped, ch := b.stopped, b.resumed
-		if !stopped {
-			now := time.Now()
-			b.working[slot] = Activity{What: "Starting", Repo: j.repo, Number: j.number, Account: j.org, Since: now, Started: now}
-		}
-		b.stopMu.Unlock()
-		b.mu.Unlock()
-		if !stopped {
-			return true
-		}
-		select {
-		case <-ctx.Done():
-			return false
-		case <-ch:
-		}
+	if ctx.Err() != nil {
+		return false
 	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.hasRoom(slot) {
+		return false
+	}
+	b.stopMu.Lock()
+	defer b.stopMu.Unlock()
+	if b.stopped {
+		return false
+	}
+	now := time.Now()
+	b.working[slot] = Activity{What: "Starting", Repo: j.repo, Number: j.number, Account: j.org, Since: now, Started: now}
+	return true
 }
 
 // logf writes to both the process log and the activity log shown in the UI.
@@ -855,8 +857,9 @@ func (b *Bot) work(ctx context.Context, slot int, run func(context.Context, job)
 		}
 		j, ok := b.take(ctx, slot)
 		for ok {
-			// A job taken just before work stopped, or the PR's next one,
-			// waits rather than starting.
+			// A job taken by a worker that was waiting for one as work stopped,
+			// or the PR's next one, goes back rather than starting: one of a
+			// higher priority may be queued before work resumes.
 			if !b.admit(ctx, slot, j) {
 				if ctx.Err() != nil {
 					b.releasePR(j)
@@ -914,7 +917,7 @@ func (b *Bot) waitSlot(ctx context.Context, slot int) bool {
 }
 
 // take waits for a job that worker slot may run now and claims its PR: of the
-// jobs waiting, one of the organization with the fewest running (see takeHeld).
+// jobs waiting, one of the repository with the highest priority (see takeHeld).
 // It's false if there is none to run yet and the worker should look again (or
 // ctx ended). A job is taken and its PR claimed in one step, so a PR's jobs
 // are claimed in queue order and run in it. Its organization is normally
@@ -940,10 +943,9 @@ func (b *Bot) take(ctx context.Context, slot int) (job, bool) {
 	case j = <-b.jobs:
 	}
 	b.stampOrg(&j)
-	if more := b.queuedJobs(); len(more) > 0 {
-		return b.holdAndTake(append([]job{j}, more...))
-	}
-	return j, b.claimPR(j, b.orgSlots()) // read now, so the share is the current one
+	// Even a job that came alone goes with those held: one handed back while
+	// this worker waited may have a higher priority.
+	return b.holdAndTake(append([]job{j}, b.queuedJobs()...))
 }
 
 // queuedJobs takes every job off the queue without waiting for one. The caller
@@ -983,6 +985,9 @@ func (b *Bot) hold(jobs []job) {
 		if b.gone(j) {
 			continue
 		}
+		if !j.ownerSet {
+			j.owner, j.ownerSet = j.org, true
+		}
 		if waiting, busy := b.active[prKey(j)]; busy {
 			b.active[prKey(j)] = append(waiting, j)
 		} else {
@@ -1003,13 +1008,6 @@ func (b *Bot) jobOrg(j job) int64 {
 		return pr.AccountID
 	}
 	return 0
-}
-
-// orgSlots is how many workers one organization's jobs may hold at once.
-func (b *Bot) orgSlots() int {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.orgLimit
 }
 
 // refreshSlots reads the number of review slots, and one organization's share
@@ -1052,46 +1050,18 @@ func (b *Bot) SettingsSaved() {
 	b.Wake()
 }
 
-// claimPR makes the calling worker the one running j's PR's jobs, and reports
-// whether it may run j now. If another worker has the PR, j waits for that
-// worker (it stays queued until then, as it would in the queue). If j's
-// organization already has limit workers, j waits for one of them to finish
-// instead, so the rest stay free for other organizations; so does a job whose
-// PR has one held already, to run after it. One dropped from the queue is
-// forgotten.
-func (b *Bot) claimPR(j job, limit int) bool {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.gone(j) {
-		return false
-	}
-	k := prKey(j)
-	if waiting, busy := b.active[k]; busy {
-		b.active[k] = append(waiting, j)
-		return false
-	}
-	behind := slices.ContainsFunc(b.orgHeld[j.org], func(h job) bool { return prKey(h) == k })
-	if behind || j.org != 0 && b.orgBusy[j.org] >= limit {
-		b.orgHeld[j.org] = append(b.orgHeld[j.org], j)
-		return false
-	}
-	b.active[k] = nil
-	if j.org != 0 {
-		b.orgBusy[j.org]++
-	}
-	return true
-}
-
 // nextForPR gives up j's PR as j ends, and returns the job its worker runs
-// next, if one is waiting: of the organization with the fewest running, so
-// one that keeps its slots full doesn't keep the others waiting. The jobs that
-// waited for j's PR go ahead of its organization's others.
+// next, if one is waiting: of the repository with the highest priority, and
+// between equals of the organization with the fewest running, so one that keeps
+// its slots full doesn't keep the others waiting. The jobs that waited for j's
+// PR go ahead of its organization's others of the same priority.
 //
 // They count in the share of j.org, the account the PR was claimed for, even
 // if the PR has since moved to another account (a transferred repository).
 func (b *Bot) nextForPR(j job) (job, bool) {
-	// Jobs still on the queue have their turn too, or one of an organization
-	// with none running would wait there behind those held already. If another
+	// Jobs still on the queue have their turn too, or one with a higher
+	// priority, or of an organization with none running, would wait there
+	// behind those held already. If another
 	// worker is taking a job, or waits for one, it sees to them.
 	var queued []job
 	if b.takeMu.TryLock() {
@@ -1117,7 +1087,7 @@ func (b *Bot) holdWaiting(j job, first ...job) {
 	left := append(first, b.active[k]...)
 	delete(b.active, k)
 	for i := range left {
-		left[i].org = j.org // see nextForPR
+		left[i].org = j.org // see nextForPR; owner stays
 	}
 	if len(left) > 0 {
 		b.orgHeld[j.org] = append(left, b.orgHeld[j.org]...)
@@ -1125,25 +1095,32 @@ func (b *Bot) holdWaiting(j job, first ...job) {
 }
 
 // takeHeld claims a held job for a worker that has none. Of the organizations
-// with room in their share, the one with the fewest jobs running goes first,
-// so one with none running gets the next free slot; between equals, the one
-// whose job was queued first. The caller holds mu.
+// with room in their share, the one with the job of the highest priority goes
+// first (see priority.go). Between equals it's the one with the fewest jobs
+// running, so one with none running gets the next free slot; then the one whose
+// job was queued first. The caller holds mu.
 func (b *Bot) takeHeld() (job, bool) {
 	for {
-		best, found := int64(0), false
+		best, at, found := int64(0), 0, false // job at of organization best
 		for org, jobs := range b.orgHeld {
 			if len(jobs) == 0 || org != 0 && b.orgBusy[org] >= b.orgLimit {
 				continue
 			}
-			if !found || cmp.Or(cmp.Compare(b.orgBusy[org], b.orgBusy[best]),
-				cmp.Compare(b.queuedAt[jobs[0].key()].n, b.queuedAt[b.orgHeld[best][0].key()].n)) < 0 {
-				best, found = org, true
+			i := b.firstJob(jobs)
+			if !found {
+				best, at, found = org, i, true
+				continue
+			}
+			j, first := jobs[i], b.orgHeld[best][at]
+			if cmp.Or(cmp.Compare(b.priority(first.owner, first.repo), b.priority(j.owner, j.repo)), cmp.Compare(b.orgBusy[org], b.orgBusy[best]),
+				cmp.Compare(b.queuedAt[j.key()].n, b.queuedAt[first.key()].n)) < 0 {
+				best, at = org, i
 			}
 		}
 		if !found {
 			return job{}, false
 		}
-		h, ok := b.claimHeld(best)
+		h, ok := b.claimHeld(best, at)
 		if len(b.orgHeld[best]) == 0 {
 			delete(b.orgHeld, best)
 		}
@@ -1156,41 +1133,47 @@ func (b *Bot) takeHeld() (job, bool) {
 	}
 }
 
-// claimHeld claims the PR of org's oldest held job, if it has one, and returns
-// that job. The caller holds mu, and counts the worker in org's share.
-func (b *Bot) claimHeld(org int64) (job, bool) {
-	for len(b.orgHeld[org]) > 0 {
-		h := b.orgHeld[org][0]
-		b.orgHeld[org] = b.orgHeld[org][1:]
-		hk := prKey(h)
-		if waiting, busy := b.active[hk]; busy {
-			b.active[hk] = append(waiting, h) // its PR's worker runs it next
-			continue
-		}
-		// The PR's other held jobs wait for this worker now, ahead of any
-		// that come later, so they run in the order they were taken.
-		var rest, same []job
-		for _, o := range b.orgHeld[org] {
-			if prKey(o) == hk {
-				same = append(same, o)
-			} else {
-				rest = append(rest, o)
-			}
-		}
-		b.orgHeld[org] = rest
-		b.active[hk] = same
-		return h, true
+// claimHeld takes job at of org's held jobs, claims its PR and returns it. It's
+// false if another worker has the PR: that one runs the job next. The caller
+// holds mu, and counts the worker in org's share.
+func (b *Bot) claimHeld(org int64, at int) (job, bool) {
+	h := b.orgHeld[org][at]
+	hk := prKey(h)
+	left := slices.Delete(b.orgHeld[org], at, at+1)
+	if waiting, busy := b.active[hk]; busy {
+		b.orgHeld[org] = left
+		b.active[hk] = append(waiting, h)
+		return job{}, false
 	}
-	return job{}, false
+	// The PR's other held jobs wait for this worker now, ahead of any
+	// that come later, so they run in the order they were taken.
+	var rest, same []job
+	for _, o := range left {
+		if prKey(o) == hk {
+			same = append(same, o)
+		} else {
+			rest = append(rest, o)
+		}
+	}
+	b.orgHeld[org] = rest
+	b.active[hk] = same
+	return h, true
 }
 
-// handBack gives up j's PR as its worker has no room to go on (see hasRoom).
-// The jobs left for the PR (first, if any, then those waiting for it) are
-// held, for the next worker with room for them.
+// handBack gives up j's PR as its worker may not go on (see admit). The jobs
+// left for the PR (first, if any, which hasn't run, then those waiting for it)
+// are held, for the next worker with room for them.
 func (b *Bot) handBack(j job, first ...job) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.holdWaiting(j, first...)
+	if len(first) > 0 {
+		// Its place is the one it was queued in, not ahead of others that were
+		// handed back before it.
+		slices.SortStableFunc(b.orgHeld[j.org], func(x, y job) int {
+			return cmp.Compare(b.queuedAt[x.key()].n, b.queuedAt[y.key()].n)
+		})
+	}
 	b.orgDone(j.org)
 	b.wakeWorkers()
 }

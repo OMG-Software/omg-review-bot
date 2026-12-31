@@ -61,7 +61,7 @@ func prNumberKey(repo string, number int) string {
 }
 
 // startRun records j, a review job, as the one under way for its PR, until
-// the returned func is called. A PR never has two at once (see claimPR). It's
+// the returned func is called. A PR never has two at once (see claimHeld). It's
 // kept in runs under the name the job has for its repository, which is how the
 // review itself finds it, whatever the repository is called meanwhile.
 func (b *Bot) startRun(j job, cancel context.CancelCauseFunc) (end func()) {
