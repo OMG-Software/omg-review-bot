@@ -308,3 +308,26 @@ func TestPriorityOfAJobWhoseRepoMoved(t *testing.T) {
 		t.Errorf("then %s for %d, want %s in 500's share", next.key(), next.org, moved.key())
 	}
 }
+
+// A job whose account isn't known keeps the default priority, even once it has
+// counted in another account's share and gone back on the queue.
+func TestPriorityOfAJobOfNoKnownAccount(t *testing.T) {
+	b := newProgressBot(t)
+	setPriority(t, b, 1, 500, "acme/web", 10)
+	running := job{kind: jobReview, repo: "acme/web", number: 1, org: 500}
+	unknown := job{kind: jobReplies, repo: "acme/web", number: 1}
+	if !b.claimPR(running, 1) || b.claimPR(unknown, 1) {
+		t.Fatal("want the first job claimed and the second waiting for its PR")
+	}
+	got, ok := b.nextForPR(running)
+	if !ok || got.key() != unknown.key() || got.org != 500 {
+		t.Fatalf("next is %+v (%v), want the waiting job in 500's share", got, ok)
+	}
+	b.releasePR(got)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.hold(b.queuedJobs())
+	if h := b.orgHeld[500]; len(h) != 1 || b.priority(h[0].owner, h[0].repo) != store.DefaultRepoPriority {
+		t.Errorf("held %+v, want the job with the default priority", h)
+	}
+}

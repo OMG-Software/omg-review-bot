@@ -115,8 +115,10 @@ type job struct {
 	org int64
 	// owner is the account whose repository's priority the job has (0 = not
 	// known). It's org as the job was taken off the queue, and stays so if org
-	// becomes that of the job its PR runs for (see holdWaiting).
-	owner int64
+	// becomes that of the job its PR runs for (see holdWaiting). ownerSet says
+	// it was settled, even as not known, so it's never taken from org again.
+	owner    int64
+	ownerSet bool
 	// turn is the job's queueTurn, set as it's queued, which tells it from
 	// another queued later under the same key (see gone).
 	turn int64
@@ -983,8 +985,8 @@ func (b *Bot) hold(jobs []job) {
 		if b.gone(j) {
 			continue
 		}
-		if j.owner == 0 {
-			j.owner = j.org
+		if !j.ownerSet {
+			j.owner, j.ownerSet = j.org, true
 		}
 		if waiting, busy := b.active[prKey(j)]; busy {
 			b.active[prKey(j)] = append(waiting, j)
