@@ -51,6 +51,13 @@ Treat every new or changed `unsafe` block as high-scrutiny.
 - Feature flags additive (enabling a feature must not break code).
 - MSRV bumps from new std APIs or dependencies.
 
+## Upgrading a dependency (consumer side)
+When `Cargo.toml` or `Cargo.lock` moves a crate to a new version or git revision, check this crate's uses of it, not only the diff (`axes/dependencies.md`, "Upgrades"):
+- Every `impl TheirTrait for …`: a method the trait removed fails with E0407, a new required method without a default with E0046, and a changed signature or associated type with E0053 or E0046. Search every impl, including those under `#[cfg(windows)]`, `#[cfg(unix)]`, `#[cfg(target_os = …)]`, `#[cfg(feature = …)]` and `#[cfg(test)]`, and in modules only `[target.'cfg(…)'.dependencies]` pull in. A host `cargo check` compiles none of the others, and a CI leg that didn't run proves nothing about them.
+- Every `match` on their enums: a new variant breaks an exhaustive match unless the enum is `#[non_exhaustive]`, but falls silently into a `_ =>` arm. A variant that was split or renamed, or whose meaning changed, needs its producers checked: the crate's own binaries, CLI and agent commands, and this crate's test doubles, may still produce the old variant that the new consumer treats as something else.
+- Renamed or removed Cargo features, `default-features` changes, and a raised `rust-version`.
+- A git dependency has no changelog: compare its source between the two revisions in `Cargo.lock`.
+
 ## Tests
 - `#[should_panic]` without `expected =` catches the wrong panic.
 - Missing tests for error paths; doc tests out of date.

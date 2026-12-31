@@ -1496,9 +1496,11 @@ go run ./cmd/prbot -data data-dev -listen 127.0.0.1:8087
 
 CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) checks formatting, vets, builds and runs
 the tests with the race detector on Linux amd64 and arm64 for every pull request and push to
-`main`. [.github/workflows/release.yml](.github/workflows/release.yml) builds the packages; it
-also runs on pull requests that change `packaging/` or `deploy/`, without publishing. To release
-a new version, change `Version` in `internal/version/version.go`.
+`main`. On pull requests it also checks that every commit is signed off; see
+[CONTRIBUTING.md](CONTRIBUTING.md).
+[.github/workflows/release.yml](.github/workflows/release.yml) builds the packages; it also runs
+on pull requests that change `packaging/` or `deploy/`, without publishing. To release a new
+version, change `Version` in `internal/version/version.go`.
 
 | Package | Responsibility |
 |---|---|
@@ -1523,4 +1525,6 @@ a fake GitHub.
 
 ## License
 
-Apache 2.0. See [LICENSE](LICENSE).
+Apache 2.0. See [LICENSE](LICENSE). Contributions are accepted under the
+[Developer Certificate of Origin](DCO): sign off your commits with `git commit -s`, as
+[CONTRIBUTING.md](CONTRIBUTING.md) explains.

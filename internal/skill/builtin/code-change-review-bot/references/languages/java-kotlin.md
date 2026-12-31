@@ -54,6 +54,7 @@ Covers `.java`, `.kt`, `.kts`, `.scala`, `.groovy`, `.gradle` and `pom.xml`. Use
 - Public API changes in libraries: removed methods, changed signatures, new abstract methods on interfaces (use `default`).
 - Kotlin: default params need `@JvmOverloads` for Java callers; adding params breaks binary compatibility.
 - Gradle/Maven: dependency version conflicts, `implementation` versus `api` exposure, snapshot dependencies in release builds.
+- Upgraded libraries (`axes/dependencies.md`, "Upgrades"): a new abstract interface method breaks every implementer, and a new sealed subtype falls into a `when` branch's `else`. Check implementations in Kotlin Multiplatform platform source sets (`androidMain`, `iosMain`, `jvmMain`) and Android build variants, which a build of one target skips.
 
 ## Tests
 - Spring context-heavy tests where a unit test would do (slow suites).
