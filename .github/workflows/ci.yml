@@ -74,3 +74,21 @@ jobs:
       # standard library of the Go version it's built with (go.mod).
       - name: govulncheck
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+
+  dco:
+    name: DCO sign-off
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Test the check
+        run: .github/scripts/check-dco_test.sh
+
+      - name: Check the pull request's commits
+        # What's checked out is the pull request merged into its base branch:
+        # the first parent is the base, the second the pull request's head.
+        run: .github/scripts/check-dco.sh HEAD^1 HEAD^2
