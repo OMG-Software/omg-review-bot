@@ -113,7 +113,7 @@ type job struct {
 	// org is the account whose share of the workers the job counts against
 	// (0 = none: its PR isn't tracked). Set as a worker takes the job.
 	org int64
-	// owner is the account whose repository's priority the job has (0 = not
+	// owner is the account whose repository's priority a review has (0 = not
 	// known). It's org as the job was taken off the queue, and stays so if org
 	// becomes that of the job its PR runs for (see holdWaiting). ownerSet says
 	// it was settled, even as not known, so it's never taken from org again.
@@ -928,10 +928,10 @@ func (b *Bot) waitSlot(ctx context.Context, slot int) bool {
 }
 
 // take waits for a job that worker slot may run now and claims its PR: of the
-// jobs waiting, one of the repository with the highest priority (see takeHeld).
+// jobs waiting, one with the highest priority (see takeHeld).
 // It's false if there is none to run yet and the worker should look again (or
 // ctx ended). A job is taken and its PR claimed in one step, so a PR's jobs
-// are claimed in queue order and run in it. Its organization is normally
+// of the same priority are claimed in queue order and run in it. Its organization is normally
 // stamped when it was queued, so the take is in memory only.
 func (b *Bot) take(ctx context.Context, slot int) (job, bool) {
 	b.takeMu.Lock()
@@ -1072,7 +1072,7 @@ func (b *Bot) SettingsSaved() {
 }
 
 // nextForPR gives up j's PR as j ends, and returns the job its worker runs
-// next, if one is waiting: of the repository with the highest priority, and
+// next, if one is waiting: one with the highest priority (see priority.go), and
 // between equals of the organization with the fewest running, so one that keeps
 // its slots full doesn't keep the others waiting. The jobs that waited for j's
 // PR go ahead of its organization's others of the same priority.
@@ -1133,7 +1133,7 @@ func (b *Bot) takeHeld() (job, bool) {
 				continue
 			}
 			j, first := jobs[i], b.orgHeld[best][at]
-			if cmp.Or(cmp.Compare(b.priority(first.owner, first.repo), b.priority(j.owner, j.repo)), cmp.Compare(b.orgBusy[org], b.orgBusy[best]),
+			if cmp.Or(cmp.Compare(b.jobPriority(first), b.jobPriority(j)), cmp.Compare(b.orgBusy[org], b.orgBusy[best]),
 				cmp.Compare(b.queuedAt[j.key()].n, b.queuedAt[first.key()].n)) < 0 {
 				best, at = org, i
 			}

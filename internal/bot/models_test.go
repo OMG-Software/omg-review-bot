@@ -417,7 +417,7 @@ func TestOrgSlotHandoff(t *testing.T) {
 
 	// acme is at its one place with #2; #3's reply then review are held, in
 	// that order. When #2 finishes, #3's reply runs, and a newer reply for #3
-	// must wait behind the held review.
+	// waits for it, then goes ahead of the held review.
 	two := pr(2, jobReview, 500)
 	reply, review, later := pr(3, jobReplies, 500), pr(3, jobReview, 500), pr(3, jobReplies, 500)
 	later.force = true // tells it apart from the first reply
@@ -429,11 +429,11 @@ func TestOrgSlotHandoff(t *testing.T) {
 		t.Fatalf("handed %+v", got)
 	}
 	b.claimPR(later, 1)
-	if got, ok = b.nextForPR(got); !ok || got.kind != jobReview {
-		t.Fatalf("after the held reply came %+v, want the held review", got)
-	}
 	if got, ok = b.nextForPR(got); !ok || got.kind != jobReplies || !got.force {
-		t.Fatalf("then %+v, want the later reply", got)
+		t.Fatalf("after the held reply came %+v, want the later reply", got)
+	}
+	if got, ok = b.nextForPR(got); !ok || got.kind != jobReview {
+		t.Fatalf("then %+v, want the held review", got)
 	}
 	if _, ok = b.nextForPR(got); ok || len(b.orgBusy) != 0 || len(b.orgHeld) != 0 {
 		t.Fatalf("busy %v held %v", b.orgBusy, b.orgHeld)

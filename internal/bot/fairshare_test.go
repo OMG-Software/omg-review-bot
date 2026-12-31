@@ -23,8 +23,11 @@ func TestFreeSlotGoesToTheOrgWithTheFewestRunning(t *testing.T) {
 	for n := range 5 {
 		e.enqueue(of(1, 10+n), of(2, 10+n))
 	}
-	e.enqueue(job{kind: jobReplies, repo: running[0].repo, number: running[0].number, org: running[0].org})
+	for _, r := range running[:2] { // one of each organization's
+		e.enqueue(job{kind: jobReplies, repo: r.repo, number: r.number, org: r.org})
+	}
 	third := of(3, 1)
+	setPriority(t, e.b, 1, 3, third.repo, 10) // a reply check's, so they're equals
 	e.enqueue(third)
 	if q := e.b.Queue(); q[0].Repo != third.repo {
 		t.Errorf("%s#%d is listed next, want %s", q[0].Repo, q[0].Number, third.repo)

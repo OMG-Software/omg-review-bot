@@ -23,7 +23,7 @@ type QueuedJob struct {
 	Repo    string
 	Number  int
 	Account int64 // whose PR it is; 0 if not known
-	// Priority is the repository's.
+	// Priority is the repository's for a review, and the highest for a check.
 	Priority int
 	Since    time.Time
 	Waits    QueueWait
@@ -38,8 +38,8 @@ const (
 	WaitShare                  // its organization, which has its share of the slots
 )
 
-// Queue returns the waiting jobs, in the order they're expected to run: the
-// repositories with the highest priority go first, then the organization with
+// Queue returns the waiting jobs, in the order they're expected to run: those
+// with the highest priority (see jobPriority) go first, then the organization with
 // the fewest jobs running, or ahead in the queue (see takeHeld), and each one's
 // jobs of the same priority keep the order they're held or were queued in. It's
 // only what's expected: which running jobs end first isn't known, and a job that
@@ -68,7 +68,7 @@ func (b *Bot) Queue() []QueuedJob {
 		for _, j := range jobs {
 			if _, ok := b.queued[j.key()]; ok && !listed[j.key()] {
 				listed[j.key()] = true
-				l = append(l, waiting{j.key(), wait, b.priority(j.owner, j.repo)})
+				l = append(l, waiting{j.key(), wait, b.jobPriority(j)})
 			}
 		}
 		if len(l) > 0 {
@@ -92,7 +92,8 @@ func (b *Bot) Queue() []QueuedJob {
 	for k, j := range b.queued {
 		if !listed[k] {
 			org := b.queuedFor[k]
-			rest[org] = append(rest[org], waiting{k, WaitSlot, b.priority(org, j.repo)})
+			j.owner = org // not settled yet (see hold)
+			rest[org] = append(rest[org], waiting{k, WaitSlot, b.jobPriority(j)})
 		}
 	}
 	turn := func(a, c waiting) int { return cmp.Compare(b.queuedAt[a.key].n, b.queuedAt[c.key].n) }

@@ -10,7 +10,7 @@
 {{else}}
 <p class="muted">{{.D.Enabled}} of {{len .D.Repos}} watched. Owners can change which repositories are reviewed.</p>
 {{end}}
-<p class="hint">A free review slot goes to the waiting job of the repository with the highest priority: 10 is the highest, 1 the lowest, and {{.D.DefaultPriority}} the default.{{if not .D.Admin}} Priorities are set by the bot's administrators.{{end}}</p>
+<p class="hint">A free review slot goes to the waiting review of the repository with the highest priority: 10 is the highest, 1 the lowest, and {{.D.DefaultPriority}} the default. Reply checks always have priority 10.{{if not .D.Admin}} Priorities are set by the bot's administrators.{{end}}</p>
 <div class="card">
 {{if .D.Repos}}
 <table>

@@ -183,14 +183,12 @@ func TestSamePRJobsDontOverlap(t *testing.T) {
 	rev := job{kind: jobReview, repo: "acme/web", number: 1}
 	rep := replies("Acme/Web", 1) // the same PR, named in another case
 	other := replies("acme/api", 2)
-	for _, j := range []job{rev, rep, other} {
-		if !e.b.enqueue(j) {
-			t.Fatalf("%s not queued", j.key())
-		}
-	}
-	// One worker takes the review; the other takes rep, finds its PR busy,
-	// and moves on to the other PR. Those two start in either order.
-	first, second := e.next(), e.next()
+	e.enqueue(rev)
+	first := e.next()
+	// One worker has the review; another takes rep, finds its PR busy, and
+	// moves on to the other PR.
+	e.enqueue(rep, other)
+	second := e.next()
 	if got := map[string]bool{first.key(): true, second.key(): true}; !got[rev.key()] || !got[other.key()] {
 		t.Fatalf("started %s and %s, want %s and %s", first.key(), second.key(), rev.key(), other.key())
 	}
@@ -268,12 +266,9 @@ func TestProgressOutsideWorkerIgnored(t *testing.T) {
 func TestStoppingWorkerReleasesPR(t *testing.T) {
 	e := newWorkerEnv(t)
 	first, waiting := job{kind: jobReview, repo: "acme/web", number: 1}, replies("acme/web", 1)
-	for _, j := range []job{first, waiting} {
-		if !e.b.enqueue(j) {
-			t.Fatalf("%s not queued", j.key())
-		}
-	}
+	e.enqueue(first)
 	e.next()
+	e.enqueue(waiting)
 	deadline := time.Now().Add(5 * time.Second)
 	for e.waitingFor(first) != 1 { // the other worker has handed it over
 		if time.Now().After(deadline) {
@@ -572,10 +567,11 @@ func (b *Bot) orgSlots() int {
 	return b.orgLimit
 }
 
-// A job for a PR that already has one held runs after it, even if its
-// organization has room by then.
+// A job for a PR that already has one of the same priority held runs after it,
+// even if its organization has room by then.
 func TestJobWaitsBehindHeldJobForSamePR(t *testing.T) {
 	b := newProgressBot(t)
+	setPriority(t, b, 1, 500, "acme/web", 10) // a reply check's, so its reviews are equals
 	running := job{kind: jobReview, repo: "acme/web", number: 1, org: 500}
 	first := job{kind: jobReview, repo: "acme/web", number: 2, org: 500}
 	second := job{kind: jobReplies, repo: "acme/web", number: 2, org: 500}

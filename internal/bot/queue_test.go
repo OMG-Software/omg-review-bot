@@ -23,7 +23,8 @@ func queueNames(b *Bot) string {
 	return strings.Join(out, ", ")
 }
 
-// Waiting jobs are listed in the order they were queued, each once, and a
+// Waiting jobs are listed in the order they were queued, each once, with the
+// reply checks ahead of the reviews of a lower priority, and a
 // manual review asked for meanwhile takes the queued one's place.
 func TestQueueInOrder(t *testing.T) {
 	b := newProgressBot(t) // no workers run, so everything stays queued
@@ -39,14 +40,14 @@ func TestQueueInOrder(t *testing.T) {
 	} {
 		b.enqueue(j)
 	}
-	if got, want := queueNames(b), "#9 review 0, #3 replies 0, #5 review! 0, #9 replies 0"; got != want {
+	if got, want := queueNames(b), "#3 replies 0, #9 replies 0, #9 review 0, #5 review! 0"; got != want {
 		t.Errorf("queue = %s, want %s", got, want)
 	}
-	if q := b.Queue()[0]; q.Repo != "acme/web" || q.Account != 500 || q.Since.IsZero() {
-		t.Errorf("first = %+v", q)
+	if q := b.Queue()[2]; q.Repo != "acme/web" || q.Account != 500 || q.Since.IsZero() {
+		t.Errorf("#9's review = %+v", q)
 	}
 	b.dequeued(<-b.jobs)
-	if got, want := queueNames(b), "#3 replies 0, #5 review! 0, #9 replies 0"; got != want {
+	if got, want := queueNames(b), "#3 replies 0, #9 replies 0, #5 review! 0"; got != want {
 		t.Errorf("after the first started: %s, want %s", got, want)
 	}
 	if len(b.queuedAt) != 3 {
@@ -64,7 +65,7 @@ func TestQueueOrderIsRunOrder(t *testing.T) {
 	e.enqueue(running)
 	e.next()
 	e.enqueue(acme(1, jobReplies), acme(2, jobReview), acme(3, jobReplies), acme(4, jobReview))
-	want := "#1 replies 1, #2 review 2, #3 replies 2, #4 review 2"
+	want := "#1 replies 1, #3 replies 2, #2 review 2, #4 review 2"
 	for range 500 { // the free worker takes each in turn, to find it must wait
 		if queueNames(e.b) == want {
 			break

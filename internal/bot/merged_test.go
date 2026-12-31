@@ -154,7 +154,7 @@ func TestDropReviewHeld(t *testing.T) {
 	e.enqueue(running)
 	e.next()
 	e.enqueue(acme(1, jobReview), acme(2, jobReview), acme(2, jobReplies), acme(3, jobReview))
-	want := "#1 review 1, #2 review 2, #2 replies 2, #3 review 2"
+	want := "#2 replies 2, #1 review 1, #2 review 2, #3 review 2"
 	for range 500 {
 		if queueNames(e.b) == want {
 			break

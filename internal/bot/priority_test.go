@@ -48,9 +48,9 @@ func (e *workerEnv) runsInOrder(running job, want ...string) {
 	}
 }
 
-// Of the waiting jobs, reviews and reply checks alike, those of the repository
-// with the highest priority run first, and equals in the order queued. A
-// repository whose priority was never set has 3.
+// Of the waiting reviews, those of the repository with the highest priority
+// run first, and equals in the order queued. A repository whose priority was
+// never set has 3.
 func TestHighestPriorityRunsFirst(t *testing.T) {
 	e := newWorkerEnv(t)
 	e.setSlots(1, 100)
@@ -64,6 +64,52 @@ func TestHighestPriorityRunsFirst(t *testing.T) {
 	e.enqueue(of(jobReview, "acme/low", 2), of(jobReview, "acme/unset", 3), of(jobReview, "acme/mid", 4),
 		of(jobReplies, "acme/high", 5), of(jobReview, "acme/high", 6), of(jobReview, "acme/unset", 7))
 	e.runsInOrder(first, "acme/high#5", "acme/high#6", "acme/mid#4", "acme/unset#3", "acme/unset#7", "acme/low#2")
+}
+
+// A reply check has the highest priority whatever its repository's, or if its
+// account isn't known: it runs before the reviews queued ahead of it, its own
+// PR's too, and takes turns with those of a repository that has the highest.
+func TestReplyChecksHaveTheHighestPriority(t *testing.T) {
+	e := newWorkerEnv(t)
+	e.setSlots(1, 100)
+	setPriority(t, e.b, 1, 500, "acme/low", 1)
+	setPriority(t, e.b, 2, 500, "acme/nine", 9)
+	setPriority(t, e.b, 3, 500, "acme/top", 10)
+	of := func(kind jobKind, repo string, n int) job { return job{kind: kind, repo: repo, number: n, org: 500} }
+	running := of(jobReview, "acme/nine", 1)
+	e.enqueue(running)
+	e.next()
+	e.enqueue(of(jobReview, "acme/nine", 2), of(jobReview, "acme/low", 3), of(jobReplies, "acme/low", 3),
+		of(jobReview, "acme/top", 4), of(jobReplies, "acme/nine", 5))
+	want := []string{"replies:acme/low#3 10", "review:acme/top#4 10", "replies:acme/nine#5 10",
+		"review:acme/nine#2 9", "review:acme/low#3 1"}
+	var listed, ran []string
+	for _, q := range e.b.Queue() {
+		kind := jobReplies
+		if q.Review {
+			kind = jobReview
+		}
+		listed = append(listed, fmt.Sprintf("%s %d", job{kind: kind, repo: q.Repo, number: q.Number}.key(), q.Priority))
+	}
+	if !slices.Equal(listed, want) {
+		t.Errorf("Queue lists %v, want %v", listed, want)
+	}
+	for range want {
+		e.finish(running)
+		running = e.next()
+		e.b.mu.Lock()
+		ran = append(ran, fmt.Sprintf("%s %d", running.key(), e.b.jobPriority(running)))
+		e.b.mu.Unlock()
+	}
+	e.finish(running)
+	if !slices.Equal(ran, want) {
+		t.Errorf("ran %v, want %v", ran, want)
+	}
+	e.b.mu.Lock()
+	defer e.b.mu.Unlock()
+	if p := e.b.jobPriority(replies("else/where", 6)); p != 10 {
+		t.Errorf("a reply check of no known account has priority %d, want 10", p)
+	}
 }
 
 // Priority counts before sharing the slots between organizations: one with a
@@ -205,7 +251,7 @@ func TestPriorityAfterResume(t *testing.T) {
 	if err := e.b.StopReviews(); err != nil {
 		t.Fatal(err)
 	}
-	of := func(repo string, n int) job { return job{kind: jobReplies, repo: repo, number: n, org: 500} }
+	of := func(repo string, n int) job { return job{kind: jobReview, repo: repo, number: n, org: 500} }
 	for _, j := range []job{of("acme/a", 1), of("acme/a", 2), of("acme/a", 3), of("acme/high", 4), of("acme/high", 5)} {
 		e.enqueue(j)
 		time.Sleep(20 * time.Millisecond)
@@ -282,8 +328,8 @@ func TestPriorityOfAJobWhoseRepoMoved(t *testing.T) {
 	b := newProgressBot(t)
 	setPriority(t, b, 1, 500, "acme/web", 10) // the earlier account's
 	setPriority(t, b, 2, 500, "acme/mid", 5)
-	running := job{kind: jobReview, repo: "acme/web", number: 1, org: 500}
-	moved := job{kind: jobReplies, repo: "acme/web", number: 1, org: 600}
+	running := job{kind: jobReplies, repo: "acme/web", number: 1, org: 500}
+	moved := job{kind: jobReview, repo: "acme/web", number: 1, org: 600}
 	unknown := job{kind: jobReview, repo: "acme/web", number: 1}
 	mid := job{kind: jobReview, repo: "acme/mid", number: 2, org: 500}
 	if !b.claimPR(running, 1) {
@@ -314,8 +360,8 @@ func TestPriorityOfAJobWhoseRepoMoved(t *testing.T) {
 func TestPriorityOfAJobOfNoKnownAccount(t *testing.T) {
 	b := newProgressBot(t)
 	setPriority(t, b, 1, 500, "acme/web", 10)
-	running := job{kind: jobReview, repo: "acme/web", number: 1, org: 500}
-	unknown := job{kind: jobReplies, repo: "acme/web", number: 1}
+	running := job{kind: jobReplies, repo: "acme/web", number: 1, org: 500}
+	unknown := job{kind: jobReview, repo: "acme/web", number: 1}
 	if !b.claimPR(running, 1) || b.claimPR(unknown, 1) {
 		t.Fatal("want the first job claimed and the second waiting for its PR")
 	}
@@ -327,7 +373,7 @@ func TestPriorityOfAJobOfNoKnownAccount(t *testing.T) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.hold(b.queuedJobs())
-	if h := b.orgHeld[500]; len(h) != 1 || b.priority(h[0].owner, h[0].repo) != store.DefaultRepoPriority {
+	if h := b.orgHeld[500]; len(h) != 1 || b.jobPriority(h[0]) != store.DefaultRepoPriority {
 		t.Errorf("held %+v, want the job with the default priority", h)
 	}
 }

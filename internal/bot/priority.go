@@ -9,11 +9,13 @@ import (
 )
 
 // Each repository has a priority (store.Repo.Priority), which administrators
-// set. A free review slot goes to the waiting job, review or reply check, of
-// the repository with the highest one, whichever organization it's in; only
-// between equals do the organizations' running jobs and the queue's order
-// count (see takeHeld). An organization's share of the slots holds whatever
-// its priorities, and a running job is never stopped for another.
+// set, and its reviews have it. A reply check always has the highest there is,
+// whatever its repository's: it's short, and someone may be waiting for the
+// answer. A free review slot goes to the waiting job with the highest priority,
+// whichever organization it's in; only between equals do the organizations'
+// running jobs and the queue's order count (see takeHeld). An organization's
+// share of the slots holds whatever its jobs' priorities, and a running job is
+// never stopped for another.
 
 // SetRepoPriority saves a repository's priority. The jobs waiting now are
 // reordered by it at once.
@@ -56,12 +58,21 @@ func (b *Bot) priority(account int64, repo string) int {
 	return store.DefaultRepoPriority
 }
 
+// jobPriority is the priority of the job j: its repository's for a review, and
+// the highest for a reply check. The caller holds mu.
+func (b *Bot) jobPriority(j job) int {
+	if j.kind == jobReplies {
+		return store.MaxRepoPriority
+	}
+	return b.priority(j.owner, j.repo)
+}
+
 // firstJob is the index of the job in jobs (not empty) that runs first: the
 // earliest of those with the highest priority. The caller holds mu.
 func (b *Bot) firstJob(jobs []job) int {
-	first, top := 0, b.priority(jobs[0].owner, jobs[0].repo)
+	first, top := 0, b.jobPriority(jobs[0])
 	for i, j := range jobs[1:] {
-		if p := b.priority(j.owner, j.repo); p > top {
+		if p := b.jobPriority(j); p > top {
 			first, top = i+1, p
 		}
 	}
@@ -69,7 +80,7 @@ func (b *Bot) firstJob(jobs []job) int {
 }
 
 // sortByPriority puts the PRs of the repositories with the highest priority
-// first, and otherwise leaves them in the order they're in.
+// first, for their reviews to be queued in that order, and otherwise leaves them in the order they're in.
 func (b *Bot) sortByPriority(prs []store.PR) {
 	b.mu.Lock()
 	defer b.mu.Unlock()

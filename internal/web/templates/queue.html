@@ -1,7 +1,7 @@
 {{define "content"}}
 <h1>Review queue</h1>
 {{if .Status.Stopped}}<div class="flash warn">New reviews are stopped, so nothing here starts until you resume them on the <a href="/">dashboard</a>.</div>{{end}}
-<p class="hint">Reviews and reply checks waiting for a review slot, in the order they're expected to run: those of the <a href="/repos">repositories</a> with the highest priority first. A job that also waits for something else can be overtaken by those behind it.
+<p class="hint">Reviews and reply checks waiting for a review slot, in the order they're expected to run: those with the highest priority first. A review has its <a href="/repos">repository's</a> priority, and a reply check always has 10. A job that also waits for something else can be overtaken by those behind it.
   Pull requests still in their wait after a push aren't queued yet: see the <a href="/prs?status=pending">pending ones</a>.</p>
 <div class="card">
 {{if .D.Rows}}
