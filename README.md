@@ -1060,7 +1060,8 @@ key and the other keys and secrets in **Settings**.
 and replies under way finish, but no new ones start; due ones wait. Once every slot is idle, the
 dashboard says it's safe to restart. Then run
 `go install github.com/OMG-Software/omg-review-bot/cmd/prbot@latest` (or rebuild, or install the
-newer package) and restart the bot. Reviews stay stopped over the restart: click **Resume
+newer package) and restart the bot; for a container, see
+[Docker and Unraid](#docker-and-unraid) instead. Reviews stay stopped over the restart: click **Resume
 reviews** on the dashboard once the bot is back. Reviews interrupted anyway start again on startup. When
 updating from a version without organizations, the database is migrated on startup and each
 repository is linked to its org on the next repo sync (**Sync from GitHub** does it at once).
@@ -1171,6 +1172,20 @@ then, anyone who can open the page can set it. To open the bot by a name, such a
   ```bash
   docker run --rm -v /srv/prbot:/data ghcr.io/omg-software/omg-review-bot:latest -reset-password
   ```
+- **Linked skill.** The bot sees only the folders you map. To [link a clone](#4-choose-your-skill-optional)
+  of a skill, put it under `/data` or map its folder too, and enter its path inside the container.
+
+**Updating.** Restarting a container keeps its old image. Click **Stop reviews** on the dashboard and
+wait until every slot is idle. Then get the new image and remove the container:
+
+```bash
+docker pull ghcr.io/omg-software/omg-review-bot:latest
+docker stop prbot && docker rm prbot
+```
+
+Create it again with the same `docker run` command as before, and click **Resume reviews**. The data
+folder keeps everything. On Unraid, use the container's **Update** in the **Docker** tab in place of
+these commands.
 
 **Unraid.** Create the folder in Unraid's terminal:
 `install -d -o 99 -g 100 -m 0700 /mnt/user/appdata/prbot`. Then go to **Docker → Add Container**
@@ -1180,10 +1195,14 @@ and turn on **Advanced View**:
 |---|---|
 | Repository | `ghcr.io/omg-software/omg-review-bot:latest` |
 | WebUI | `http://[IP]:[PORT:8080]/` |
-| Extra Parameters | `--init --stop-timeout 30` |
+| Extra Parameters | `--init` |
 | Port (add) | container `8080`, host `8080` or any free port |
 | Path (add) | container `/data`, host `/mnt/user/appdata/prbot` |
 | Variable (add, optional) | `PRBOT_HOSTS`, the names you open the bot by |
+
+Also raise **Docker Stop Timeout** in **Settings → Docker** to 30 seconds. Unraid stops containers
+with that setting, 10 seconds by default, whatever the container's own `--stop-timeout` is. The bot
+can need about 15 seconds, and after an unclean stop it signs everyone out.
 
 If you have a cache pool, use its own path (such as `/mnt/cache/appdata/prbot`) for both, as SQLite
 is more reliable there than through `/mnt/user`.

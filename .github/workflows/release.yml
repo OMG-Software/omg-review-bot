@@ -277,7 +277,9 @@ jobs:
           docker push "$image:$TAG"
           # An old run that's run again mustn't take "latest" back, be it from
           # an older commit or an older build of the same one.
-          if [ "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" != "$GITHUB_SHA" ]; then
+          # Assigned first, so that a failed lookup fails the step.
+          main=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+          if [ "$main" != "$GITHUB_SHA" ]; then
             echo "main has moved on; not updating latest"
             exit 0
           fi
