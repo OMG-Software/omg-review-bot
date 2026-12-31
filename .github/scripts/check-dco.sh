@@ -19,7 +19,7 @@ for c in $commits; do
         sed -nE 's/^Signed-off-by: .*[^ ].* <([^<>]+)> *$/\1/Ip')
     author=$(git show -s --format=%ae "$c")
     committer=$(git show -s --format=%ce "$c")
-    if [ -n "$signed" ] && grep -qixF -e "$author" -e "$committer" <<<"$signed"; then
+    if [[ -n "$signed" ]] && grep -qixF -e "$author" -e "$committer" <<<"$signed"; then
         continue
     fi
     missing=$((missing + 1))
