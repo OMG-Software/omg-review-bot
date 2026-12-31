@@ -240,8 +240,11 @@ jobs:
       - name: Save
         id: save
         run: |
-          docker save prbot:ci | gzip >image.tar.gz
-          echo "id=$(docker image inspect -f '{{.Id}}' prbot:ci)" >>"$GITHUB_OUTPUT"
+          # Not in a pipe or an echo, which would hide a failure.
+          docker save -o image.tar prbot:ci
+          gzip image.tar
+          id=$(docker image inspect -f '{{.Id}}' prbot:ci)
+          echo "id=$id" >>"$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -289,8 +292,12 @@ jobs:
             exit 0
           fi
           run=
-          if docker pull -q "$image:latest"; then # there's none before the first publish
+          if out=$(docker pull -q "$image:latest" 2>&1); then
             run=$(docker image inspect -f '{{index .Config.Labels "prbot.run"}}' "$image:latest")
+          elif [[ $out != *"manifest unknown"* && $out != *"not found"* ]]; then
+            # Only a missing "latest", before the first publish, is fine.
+            echo "$out" >&2
+            exit 1
           fi
           if [[ $run =~ ^[0-9]+$ && $run -gt $GITHUB_RUN_NUMBER ]]; then
             echo "latest has run $run, newer than run $GITHUB_RUN_NUMBER; not updating it"

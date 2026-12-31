@@ -1,4 +1,5 @@
 # A small image of the bot: see "Docker and Unraid" in the README.
+# Keep the Go version in step with go.mod: an older one than it asks for fails the build.
 FROM golang:1.27-alpine AS build
 # Go runs git to record the commit that -version shows.
 RUN apk add --no-cache git
