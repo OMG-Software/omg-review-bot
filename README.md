@@ -173,8 +173,9 @@ share the pause. The pause lasts until the reset time the provider gives (`Retry
 then 1 hour, then 2 hours for each further limit in a row. A successful request starts it over.
 
 A pause of 2 minutes or less means the server is only busy. A review or reply already under way
-waits for it and then asks again, for up to 10 minutes per request, so it keeps the work it has
-done. With **Failover** it does so only once no other model can take over.
+waits for it and then asks again, so it keeps the work it has done. It spends up to 10 minutes on
+this in all, and doesn't wait if that would leave less than 5 minutes for the request. With
+**Failover** it waits only once no other model can take over.
 
 While an account is paused for longer, or before a review has started:
 - No review or reply request is sent on it. **Failover** skips its models and uses one on another

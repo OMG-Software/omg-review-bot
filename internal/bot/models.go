@@ -374,17 +374,22 @@ type failover struct {
 	uses     []tuned
 	onSwitch func(from, to string, err error)
 
-	mu     sync.Mutex
-	cur    int
-	used   []string // labels of the models that answered, in order
-	paused []int    // the models before cur that were left because of a pause
+	mu   sync.Mutex
+	cur  int
+	used []string // labels of the models that answered, in order
+	// paused are the models whose last request failed because of a pause, and
+	// failed the last error of those that failed otherwise. A model that has
+	// answered since is in neither.
+	paused []int
+	failed map[int]error
+	waited time.Duration // what the job has spent on waiting (see busyWait)
 }
 
 func (f *failover) Chat(ctx context.Context, req llm.Request) (*llm.Response, error) {
-	var giveUp time.Time // set by the first wait
+	var resumed time.Time // when this call's last wait ended
 	for {
 		resp, err := f.try(ctx, req)
-		if err == nil || ctx.Err() != nil || errors.Is(err, llm.ErrToolsUnsupported) || !f.waitForOne(ctx, &giveUp) {
+		if err == nil || ctx.Err() != nil || errors.Is(err, llm.ErrToolsUnsupported) || !f.waitForOne(ctx, &resumed) {
 			return resp, err
 		}
 	}
@@ -392,39 +397,33 @@ func (f *failover) Chat(ctx context.Context, req llm.Request) (*llm.Response, er
 
 // waitForOne waits for the first of the paused models to resume, if that is
 // soon, and makes it the one in use. It's called when every model from the one
-// in use on has failed. giveUp is when the call stops waiting: busyWait after
-// it first had to, the time servers take to refuse it again included.
-func (f *failover) waitForOne(ctx context.Context, giveUp *time.Time) bool {
+// in use on has failed.
+func (f *failover) waitForOne(ctx context.Context, resumed *time.Time) bool {
 	f.mu.Lock()
-	can := slices.Clone(f.paused)
-	for i := f.cur; i < len(f.uses); i++ {
-		can = append(can, i)
-	}
+	paused := slices.Clone(f.paused)
 	f.mu.Unlock()
-	next, bot := -1, (*Bot)(nil)
-	var until time.Time
-	for _, i := range can {
-		u := f.uses[i]
-		if u.bot == nil {
-			continue
-		}
-		// Not paused: it failed for another reason, or its pause has just
-		// ended. Only the first is final, and try tells them apart.
-		at, paused := u.bot.accountPausedUntil(u.cfg, u.set)
-		if !paused && !f.leftPaused(i) {
-			continue
-		}
-		if next < 0 || at.Before(until) {
-			next, until, bot = i, at, u.bot
-		}
-	}
-	if next < 0 {
+	if len(paused) == 0 {
 		return false
 	}
-	if giveUp.IsZero() {
-		*giveUp = bot.pauses.now().Add(busyWait)
+	next, until := -1, time.Time{}
+	for _, i := range paused {
+		// Zero if the pause has ended since.
+		at, _ := f.uses[i].bot.accountPausedUntil(f.uses[i].cfg, f.uses[i].set)
+		if next < 0 || at.Before(until) {
+			next, until = i, at
+		}
 	}
-	d, ok := bot.pauses.shortWait(ctx, until, *giveUp)
+	bot := f.uses[next].bot
+	f.mu.Lock()
+	if !resumed.IsZero() {
+		// Waited, then refused again: that took time too.
+		f.waited += bot.pauses.now().Sub(*resumed)
+	}
+	d, ok := bot.pauses.shortWait(ctx, until, busyWait-f.waited)
+	if ok {
+		f.waited += d
+	}
+	f.mu.Unlock()
 	if !ok {
 		return false
 	}
@@ -432,19 +431,41 @@ func (f *failover) waitForOne(ctx context.Context, giveUp *time.Time) bool {
 	if bot.pauses.sleep(ctx, d) != nil {
 		return false
 	}
+	*resumed = bot.pauses.now()
 	bot.noteDoing(ctx, "thinking")
 	f.mu.Lock()
 	f.cur = next
-	f.paused = slices.DeleteFunc(f.paused, func(i int) bool { return i >= next })
 	f.mu.Unlock()
 	return true
 }
 
-// leftPaused reports whether model i was left because of a pause.
-func (f *failover) leftPaused(i int) bool {
+// note keeps how model i's last request went: err is nil if it answered.
+func (f *failover) note(i int, err error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return slices.Contains(f.paused, i)
+	f.paused = slices.DeleteFunc(f.paused, func(j int) bool { return j == i })
+	delete(f.failed, i)
+	switch {
+	case err == nil:
+	case isPause(err):
+		f.paused = append(f.paused, i)
+	default:
+		if f.failed == nil {
+			f.failed = map[int]error{}
+		}
+		f.failed[i] = err
+	}
+}
+
+// failedBefore is the error of model i if it needn't be tried again: it failed
+// for good earlier in the job, and there is a paused model to wait for instead.
+func (f *failover) failedBefore(i int) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.paused) == 0 {
+		return nil
+	}
+	return f.failed[i]
 }
 
 // try asks each model in turn, from the one in use, until one answers.
@@ -454,8 +475,15 @@ func (f *failover) try(ctx context.Context, req llm.Request) (*llm.Response, err
 	f.mu.Unlock()
 	var errs []error
 	for i := start; i < len(f.uses); i++ {
+		if i > start {
+			if err := f.failedBefore(i); err != nil {
+				errs = append(errs, fmt.Errorf("%s: %w", f.uses[i].Label(), err))
+				continue
+			}
+		}
 		resp, err := f.uses[i].Chat(ctx, req)
 		if err == nil {
+			f.note(i, nil)
 			f.mu.Lock()
 			f.cur = i
 			if n := len(f.used); n == 0 || f.used[n-1] != f.uses[i].Label() {
@@ -470,25 +498,24 @@ func (f *failover) try(ctx context.Context, req llm.Request) (*llm.Response, err
 		if errors.Is(err, llm.ErrToolsUnsupported) {
 			// The model works, just not with tools: the caller asks again
 			// without, and that goes to this model, not the ones that failed.
+			f.note(i, nil)
 			f.mu.Lock()
 			f.cur = i
 			f.mu.Unlock()
 			return nil, err
 		}
+		f.note(i, err)
 		errs = append(errs, fmt.Errorf("%s: %w", f.uses[i].Label(), err))
-		if isPause(err) {
-			f.mu.Lock()
-			if !slices.Contains(f.paused, i) {
-				f.paused = append(f.paused, i)
-			}
-			f.mu.Unlock()
-		}
 		// A model skipped because its account is paused is no news: the
 		// pause was logged when it began.
 		var pe *pauseError
 		skipped := errors.As(err, &pe) && pe.blocked
-		if i+1 < len(f.uses) && f.onSwitch != nil && !skipped {
-			f.onSwitch(f.uses[i].Label(), f.uses[i+1].Label(), err)
+		next := i + 1
+		for next < len(f.uses) && f.failedBefore(next) != nil {
+			next++
+		}
+		if next < len(f.uses) && f.onSwitch != nil && !skipped {
+			f.onSwitch(f.uses[i].Label(), f.uses[next].Label(), err)
 		}
 	}
 	if len(errs) == 1 {
@@ -544,6 +571,7 @@ func (f *failover) skip(err error) bool {
 	}
 	f.cur = i + 1
 	f.mu.Unlock()
+	f.note(i, err)
 	if f.onSwitch != nil {
 		f.onSwitch(f.uses[i].Label(), f.uses[i+1].Label(), err)
 	}

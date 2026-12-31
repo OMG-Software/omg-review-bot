@@ -42,11 +42,15 @@ const (
 	// A provider also answers 429 when it is only busy, and says to try again
 	// in a moment. A job under way waits out a pause of up to busyPause and
 	// asks again, rather than ending: with several reviews running, one such
-	// answer would end them all, and what they had left to look at. One call
-	// keeps trying for busyWait in all, so a server that never has room doesn't hold the
-	// job's slot until its time is up.
+	// answer would end them all, and what they had left to look at. A job
+	// spends busyWait on this in all, the time a server takes to refuse it
+	// again included, so one that never has room doesn't hold the job's slot
+	// until its time is up. Nor does it wait if less than busySpare would be
+	// left for the request: running out of time counts as a failed attempt, and
+	// a pause doesn't.
 	busyPause = 2 * time.Minute
 	busyWait  = 10 * time.Minute
+	busySpare = 5 * time.Minute
 )
 
 // pauseTimeFormat shows when a pause ends, to the second: a pause can be
@@ -125,15 +129,14 @@ func sleepFor(ctx context.Context, d time.Duration) error {
 }
 
 // shortWait is how long a call has to wait for a pause that ends at until. ok
-// is false if it shouldn't: the pause is a long one, or ends after giveUp or
-// after ctx does.
-func (p *pauseSet) shortWait(ctx context.Context, until, giveUp time.Time) (d time.Duration, ok bool) {
-	now := p.now()
-	d = max(until.Sub(now), time.Second) // never nothing, so calls don't follow at once
-	if dl, has := ctx.Deadline(); has && time.Until(dl) <= d {
+// is false if it shouldn't: the pause is a long one, or longer than what is left
+// of the job's wait, or leaves less than busySpare of ctx's time.
+func (p *pauseSet) shortWait(ctx context.Context, until time.Time, left time.Duration) (d time.Duration, ok bool) {
+	d = max(until.Sub(p.now()), time.Second) // never nothing, so calls don't follow at once
+	if dl, has := ctx.Deadline(); has && time.Until(dl) < d+busySpare {
 		return 0, false
 	}
-	return d, d <= busyPause && !now.Add(d).After(giveUp)
+	return d, d <= busyPause && d <= left
 }
 
 // until reports whether key is paused, and until when. resumed is true once

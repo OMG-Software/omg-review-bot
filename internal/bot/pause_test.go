@@ -513,11 +513,14 @@ func TestReviewRequestActedOnDuringAPause(t *testing.T) {
 }
 
 // waits makes e's bot wait out pauses on clk, without the time passing, and
-// returns the waits it makes.
+// returns the waits it makes. Read them once the bot is idle.
 func (e *reviewEnv) waits(clk *fakeClock) *[]time.Duration {
+	var mu sync.Mutex
 	var out []time.Duration
 	e.b.pauses.now = clk.now
 	e.b.pauses.sleep = func(_ context.Context, d time.Duration) error {
+		mu.Lock()
+		defer mu.Unlock()
 		out = append(out, d)
 		clk.advance(d)
 		return nil
@@ -525,42 +528,69 @@ func (e *reviewEnv) waits(clk *fakeClock) *[]time.Duration {
 	return &out
 }
 
-// A server that is briefly busy doesn't end a review under way: it waits as
-// long as the server says, and asks again.
-func TestReviewWaitsOutABusyServer(t *testing.T) {
-	e := newReviewEnv(t, `{"summary":"Looks fine.","comments":[]}`, noApproval)
-	waited := e.waits(newFakeClock())
-	e.lm.toolCalls = []map[string]any{{"name": "read_file", "arguments": map[string]any{"path": "a.go"}}}
-	e.lm.quotaOffer, e.lm.retryAfter = 2, "45" // after the first look at a file
+// readCall is one call of read_file, as a server returns it.
+func readCall() []map[string]any {
+	return []map[string]any{{"id": "c1", "type": "function", "function": map[string]any{"name": "read_file", "arguments": `{"path":"main.go"}`}}}
+}
 
-	e.b.pollOnce(e.ctx)
-	drain(e.ctx, e.b)
-	pr, _ := e.st.GetPR("acme/web", 7)
-	if pr.Status != "reviewed" || pr.Attempts != 0 || len(e.gh.reviews) != 1 {
-		t.Fatalf("PR %+v, %d reviews; want it reviewed in one go", pr, len(e.gh.reviews))
-	}
-	if len(*waited) != 1 || (*waited)[0] < 40*time.Second || (*waited)[0] > 50*time.Second {
-		t.Errorf("waits = %v, want one of the 45s the server asked for", *waited)
-	}
-	if n := activity(t, e.st, "warn", "is busy or at a limit that lifts soon"); n != 1 {
-		t.Errorf("busy lines = %d, want 1", n)
+// A server that is briefly busy doesn't end a review under way: it waits as
+// long as the server says, and asks again. So does every strategy.
+func TestReviewWaitsOutABusyServer(t *testing.T) {
+	const clean = `{"summary":"Looks fine.","comments":[]}`
+	for strategy, want := range map[string]int{"": 1, settings.StrategyFailover: 1, settings.StrategyRoundRobin: 1, settings.StrategyCollate: 2} {
+		t.Run("strategy "+strategy, func(t *testing.T) {
+			// Every model is busy once, after its first look at a file.
+			second := &fakeLLM{review: clean, toolCalls: readCall(), quotaOffer: 2, retryAfter: "45"}
+			srv := httptest.NewServer(second.handler(t))
+			t.Cleanup(srv.Close)
+			e := newReviewEnv(t, clean, func(cfg *settings.Settings) {
+				noApproval(cfg)
+				if strategy != "" {
+					cfg.Models = settings.Models{Strategy: strategy, Configs: []settings.LLM{cfg.LLM}}
+				}
+				if strategy == settings.StrategyRoundRobin || strategy == settings.StrategyCollate {
+					cfg.Models.Configs = append(cfg.Models.Configs, modelAt("second", srv.URL))
+				}
+			})
+			waited := e.waits(newFakeClock())
+			e.lm.toolCalls, e.lm.quotaOffer, e.lm.retryAfter = readCall(), 2, "45"
+
+			e.b.pollOnce(e.ctx)
+			drain(e.ctx, e.b)
+			pr, _ := e.st.GetPR("acme/web", 7)
+			if pr.Status != "reviewed" || pr.Attempts != 0 || len(e.gh.reviews) != 1 {
+				t.Fatalf("PR %+v, %d reviews; want it reviewed in one go", pr, len(e.gh.reviews))
+			}
+			if len(*waited) != want {
+				t.Fatalf("waits = %v, want %d", *waited, want)
+			}
+			for _, d := range *waited {
+				if d > 50*time.Second {
+					t.Errorf("waits = %v, want none longer than the 45s the server asked for", *waited)
+				}
+			}
+			if n := activity(t, e.st, "warn", "is busy or at a limit that lifts soon"); n != want {
+				t.Errorf("busy lines = %d, want %d", n, want)
+			}
+		})
 	}
 }
 
 // A server that stays busy is given up on after busyWait: the review goes back
 // to wait, without counting an attempt.
 func TestReviewStopsWaitingForAServerThatStaysBusy(t *testing.T) {
-	e := newReviewEnv(t, `{"summary":"Looks fine.","comments":[]}`, noApproval)
 	clk := newFakeClock()
+	// The server takes most of a minute to say that it is busy.
+	busy, requests := refusing(t, http.StatusTooManyRequests, func(h http.Header) {
+		clk.advance(50 * time.Second)
+		h.Set("Retry-After", "60")
+	})
+	e := newReviewEnv(t, "{}", func(cfg *settings.Settings) {
+		noApproval(cfg)
+		cfg.Models = settings.Models{Configs: []settings.LLM{modelAt("busy", busy)}}
+	})
 	waited := e.waits(clk)
-	e.setQuota(true, "60")
 	start := clk.now()
-	// The server takes most of a minute to say again that it is busy.
-	wait := e.b.pauses.sleep
-	e.b.pauses.sleep = func(ctx context.Context, d time.Duration) error {
-		defer clk.advance(50 * time.Second)
-		return wait(ctx, d)
-	}
 
 	e.b.pollOnce(e.ctx)
 	drain(e.ctx, e.b)
@@ -568,9 +598,9 @@ func TestReviewStopsWaitingForAServerThatStaysBusy(t *testing.T) {
 	if pr.Status != "pending" || pr.Attempts != 0 || len(e.gh.reviews) != 0 {
 		t.Fatalf("PR %+v, %d reviews; want it pending, no attempt counted", pr, len(e.gh.reviews))
 	}
-	// The last refusal may add its 50s.
-	if total := clk.now().Sub(start); total > busyWait+2*time.Minute || total < busyWait-2*time.Minute || len(*waited) == 0 {
-		t.Errorf("tried for %v in all with waits %v, want about %v", total, *waited, busyWait)
+	// The first refusal and the last come on top.
+	if total := clk.now().Sub(start); total > busyWait+2*time.Minute || total < busyWait-2*time.Minute || requests() != len(*waited)+1 {
+		t.Errorf("tried for %v in all, %d requests, waits %v; want about %v", total, requests(), *waited, busyWait)
 	}
 }
 
@@ -657,10 +687,10 @@ func TestCallWaitsForAPauseItDidNotCause(t *testing.T) {
 	}
 
 	pause()
-	short, cancel := context.WithTimeout(e.ctx, 20*time.Second)
+	short, cancel := context.WithTimeout(e.ctx, busySpare+20*time.Second)
 	defer cancel()
 	if _, err := lc.Chat(short, req); !isPause(err) || len(*waited) != 1 {
-		t.Errorf("with 20s left for a 40s pause: %v, waits %v; want no wait", err, *waited)
+		t.Errorf("with a 40s pause that leaves too little time for the request: %v, waits %v; want no wait", err, *waited)
 	}
 
 	// Stopped while it waits: it returns at once, and sends nothing.
@@ -672,5 +702,137 @@ func TestCallWaitsForAPauseItDidNotCause(t *testing.T) {
 	before, start := e.lm.count(), time.Now()
 	if _, err := lc.Chat(stopped, req); err == nil || e.lm.count() != before || time.Since(start) > 10*time.Second {
 		t.Errorf("stopped while waiting: err %v, %d more requests, after %v", err, e.lm.count()-before, time.Since(start))
+	}
+}
+
+// chatWith is the client a job gets for these models with failover.
+func (e *reviewEnv) chatWith(t *testing.T, configs ...settings.LLM) *failover {
+	t.Helper()
+	st := e.cfg
+	st.Models = settings.Models{Strategy: settings.StrategyFailover, Configs: configs}
+	lc, err := e.b.chatClient(st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return lc.(*failover)
+}
+
+var hello = llm.Request{Messages: []llm.Message{{Role: "system", Content: "be brief"}, {Role: "user", Content: "hello"}}}
+
+// refusing is a server that answers every request with status, and counts them.
+func refusing(t *testing.T, status int, during func(h http.Header)) (url string, count func() int) {
+	t.Helper()
+	var mu sync.Mutex
+	n := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		n++
+		mu.Unlock()
+		if during != nil {
+			during(w.Header())
+		}
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, `{"error":"no"}`)
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL, func() int { mu.Lock(); defer mu.Unlock(); return n }
+}
+
+// Waiting for a busy model doesn't try the ones that failed for good again.
+func TestWaitingLeavesOutAModelThatFailed(t *testing.T) {
+	broken, requests := refusing(t, http.StatusUnauthorized, nil)
+	e := newReviewEnv(t, `{"summary":"Looks fine.","comments":[]}`, func(cfg *settings.Settings) {
+		noApproval(cfg)
+		cfg.Models = settings.Models{Strategy: settings.StrategyFailover, Configs: []settings.LLM{cfg.LLM, modelAt("broken", broken)}}
+	})
+	waited := e.waits(newFakeClock())
+	e.setQuota(true, "30")
+	wait := e.b.pauses.sleep
+	e.b.pauses.sleep = func(ctx context.Context, d time.Duration) error {
+		if len(*waited) == 3 {
+			e.setQuota(false, "") // room at last, after the fourth wait
+		}
+		return wait(ctx, d)
+	}
+	e.b.pollOnce(e.ctx)
+	drain(e.ctx, e.b)
+	if len(e.gh.reviews) != 1 || len(*waited) != 4 {
+		t.Fatalf("%d reviews after waits %v; want one after four", len(e.gh.reviews), *waited)
+	}
+	if n := requests(); n != 1 {
+		t.Errorf("the broken model was sent %d requests, want 1", n)
+	}
+	if n := activity(t, e.st, "warn", "failing over"); n != 1 {
+		t.Errorf("failover lines = %d, want 1", n)
+	}
+}
+
+// Nor one that was given up on because its answers couldn't be used.
+func TestWaitingLeavesOutAModelThatWasGivenUpOn(t *testing.T) {
+	e := newReviewEnv(t, "{}", noApproval)
+	clk := newFakeClock()
+	waited := e.waits(clk)
+	useless, last := &fakeLLM{}, &fakeLLM{quota: true, retryAfter: "60"}
+	uselessSrv, lastSrv := httptest.NewServer(useless.handler(t)), httptest.NewServer(last.handler(t))
+	t.Cleanup(uselessSrv.Close)
+	t.Cleanup(lastSrv.Close)
+	f := e.chatWith(t, e.cfg.LLM, modelAt("useless", uselessSrv.URL), modelAt("last", lastSrv.URL))
+
+	e.setQuota(true, "30")
+	if _, err := f.Chat(e.ctx, hello); err != nil || f.Label() != "useless" {
+		t.Fatalf("Chat = %v by %s, want the second model's answer", err, f.Label())
+	}
+	f.skip(errors.New("not JSON"))
+	wait := e.b.pauses.sleep
+	e.b.pauses.sleep = func(ctx context.Context, d time.Duration) error {
+		if len(*waited) == 1 {
+			e.setQuota(false, "") // still busy after the first wait, not after the second
+		}
+		return wait(ctx, d)
+	}
+	if _, err := f.Chat(e.ctx, hello); err != nil {
+		t.Fatal(err)
+	}
+	if useless.count() != 1 || len(*waited) != 2 {
+		t.Errorf("%d requests to the model given up on, waits %v; want 1, and two waits", useless.count(), *waited)
+	}
+}
+
+// A request that fails for its own reason isn't sent again because another
+// job's request has paused the account meanwhile.
+func TestOwnFailureIsNotTakenForAPause(t *testing.T) {
+	e := newReviewEnv(t, "{}", noApproval)
+	clk := newFakeClock()
+	waited := e.waits(clk)
+	var cfg settings.LLM
+	url, requests := refusing(t, http.StatusBadRequest, func(http.Header) {
+		e.b.pauses.limit(accountKey(cfg), clk.now().Add(30*time.Second), pausedModel{})
+	})
+	cfg = modelAt("m", url)
+	f := e.chatWith(t, cfg)
+	if _, err := f.Chat(e.ctx, hello); err == nil || isPause(err) {
+		t.Errorf("err = %v, want the request's own failure", err)
+	}
+	if requests() != 1 || len(*waited) != 0 {
+		t.Errorf("%d requests, waits %v; want one request and no wait", requests(), *waited)
+	}
+}
+
+// The time spent on waiting is the job's, not each request's.
+func TestAJobWaitsSoLongInAll(t *testing.T) {
+	e := newReviewEnv(t, "{}", noApproval)
+	clk := newFakeClock()
+	waited := e.waits(clk)
+	f := e.chatWith(t, e.cfg.LLM)
+	key := accountKey(e.cfg.LLM)
+	for i := range 8 {
+		e.b.pauses.limit(key, clk.now().Add(2*time.Minute), pausedModel{})
+		_, err := f.Chat(e.ctx, hello)
+		if i < 5 && err != nil || i >= 5 && !isPause(err) {
+			t.Fatalf("request %d: %v; want 5 answers after 2 minutes each, then the pause", i+1, err)
+		}
+	}
+	if len(*waited) != 5 {
+		t.Errorf("waits = %v, want 5 of 2 minutes", *waited)
 	}
 }
