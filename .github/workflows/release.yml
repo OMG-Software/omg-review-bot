@@ -224,7 +224,11 @@ jobs:
       - name: Test
         run: |
           docker run --rm prbot:ci -version | tee /dev/stderr | grep -F "(commit ${GITHUB_SHA:0:12})"
-          docker run --rm --entrypoint git prbot:ci version
+          # The oldest git the bot makes clones with: minGitVersion in internal/bot/clones.go.
+          git=$(docker run --rm --entrypoint git prbot:ci version | awk '{print $3}')
+          echo "git $git"
+          [ "$(printf '%s\n' 2.32 "$git" | sort -V | head -n 1)" = 2.32 ]
+          [ "$(docker run --rm --entrypoint sh prbot:ci -c 'echo "$(id -u):$(id -g)"')" = 99:100 ]
           docker run -d --name prbot --read-only --tmpfs /tmp -v prbot-data:/data -p 127.0.0.1:8080:8080 prbot:ci
           if ! curl -fsS -o /dev/null --retry 10 --retry-delay 1 --retry-all-errors http://127.0.0.1:8080/setup; then
             docker logs prbot
@@ -247,7 +251,8 @@ jobs:
 
   publish-image:
     name: Publish the Docker image
-    needs: [build, image]
+    # The same as the packages' below, so the two are published together.
+    needs: [build, image, install-test]
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
@@ -296,7 +301,7 @@ jobs:
 
   publish:
     name: Publish to the latest release
-    needs: [build, install-test]
+    needs: [build, image, install-test]
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:

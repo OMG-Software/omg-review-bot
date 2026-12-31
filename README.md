@@ -989,7 +989,7 @@ defaults; an org owner can override them for their org (see
 
 | Flag | Environment variable | Default | |
 |---|---|---|---|
-| `-listen` | `PRBOT_LISTEN` | `127.0.0.1:8080` | Web UI address. Use `0.0.0.0:8080` to allow other machines on your LAN. |
+| `-listen` | `PRBOT_LISTEN` | `127.0.0.1:8080` | Web UI address. Use `0.0.0.0:8080` to allow other machines on your LAN. The [Docker image](#docker-and-unraid) sets that itself. |
 | `-hosts` | `PRBOT_HOSTS` | | Further host names the web UI may be opened under, separated by commas, such as `nas.lan,prbot.example.com`. See [Host names](#host-names). |
 | `-data` | `PRBOT_DATA` | `data` | Folder for the database and skill. A relative path is resolved next to the binary when running as a Windows service. |
 | `-reset-password` | | | Clears the admin password so you can set a new one, then exits. |
@@ -1141,8 +1141,10 @@ The version is in [internal/version/version.go](internal/version/version.go). Pa
 
 Each push to `main` publishes a small x86_64 image (about 25 MB to download) to
 `ghcr.io/omg-software/omg-review-bot`, tagged `latest` and with its version and CI run number, such
-as `0.1.0-42`. A fork's image is under the fork's own name. To build it yourself, run
-`docker build -t prbot .` in a clone.
+as `0.1.0-42`. A fork's image is under the fork's own name. GitHub may make a new package private:
+if the pull says `unauthorized`, its owner has to make it public in the package's settings, or you
+have to run `docker login ghcr.io` first. To build the image yourself, run `docker build -t prbot .`
+in a clone.
 
 ```bash
 sudo install -d -o 99 -g 100 -m 0700 /srv/prbot
@@ -1410,8 +1412,10 @@ Notes:
 To report a vulnerability, see [SECURITY.md](SECURITY.md). Please report it privately, not in
 a public issue.
 
-- The UI listens on `127.0.0.1` only by default. Until an admin password is set, anyone who can
-  open the UI can set one, so set it right away if you change `-listen`. A website can't do it
+- The UI listens on `127.0.0.1` only by default, except in the [Docker image](#docker-and-unraid),
+  which listens on `0.0.0.0:8080`: who can reach it depends on the port you publish. Until an admin
+  password is set, anyone who can open the UI can set one, so set it right away if you change
+  `-listen` or use the image. A website can't do it
   through your browser: the bot answers only under [host names](#host-names) it's known by.
 - The GitHub App private key and the instance's model API keys are stored unencrypted in
   `data/prbot.db`. Keep the `data` folder private; it's gitignored. On Linux the bot closes it
