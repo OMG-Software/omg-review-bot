@@ -331,3 +331,116 @@ func TestPriorityOfAJobOfNoKnownAccount(t *testing.T) {
 		t.Errorf("held %+v, want the job with the default priority", h)
 	}
 }
+
+// A manual review that ran in another account's share, as its repository had
+// moved, is its own account's again once it's queued to be tried again.
+func TestRetriedReviewIsItsOwnAccounts(t *testing.T) {
+	b := newProgressBot(t)
+	b.policyRetry = time.Millisecond
+	setPriority(t, b, 1, 500, "acme/web", 10) // the earlier account's
+	setPriority(t, b, 2, 600, "acme/web", 4)
+	running := job{kind: jobReplies, repo: "acme/web", number: 1, org: 500}
+	manual := job{kind: jobReview, repo: "acme/web", number: 1, force: true, account: 600, org: 600}
+	if !b.claimPR(running, 1) || b.claimPR(manual, 1) {
+		t.Fatal("want the first job claimed and the review waiting for its PR")
+	}
+	got, ok := b.nextForPR(running)
+	if !ok || got.key() != manual.key() || got.org != 500 {
+		t.Fatalf("next is %+v (%v), want the review in 500's share", got, ok)
+	}
+	b.nextForPR(got) // it ends, before the wait to try again does
+	b.retryForced(got)
+	deadline := time.Now().Add(5 * time.Second)
+	for len(b.Queue()) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the review wasn't queued again")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if q := b.Queue()[0]; q.Priority != 4 || q.Account != 600 {
+		t.Errorf("listed with priority %d for account %d, want 4 for 600", q.Priority, q.Account)
+	}
+	if j, ok := b.take(t.Context(), 0); !ok || j.key() != manual.key() || j.org != 600 {
+		t.Errorf("took %+v (%v), want the review in 600's share", j, ok)
+	}
+}
+
+// The reply check queued once a review turns out to be posted already is for
+// the account the PR belongs to now, not the one the review was queued for, in
+// whose share it may have run, or none if that wasn't known.
+func TestReplyCheckOfAPostedReviewIsForThePRsAccount(t *testing.T) {
+	for _, j := range []job{
+		{org: 700, owner: 600, ownerSet: true},
+		{org: 700, ownerSet: true},
+	} {
+		e := newReviewEnv(t, cleanReview, noApproval) // the PR is 500's
+		e.run()
+		r := lastReview(t, e.st)
+		r.Status, r.GHReviewID = store.ReviewUnconfirmed, 0
+		if err := e.st.UpdateReview(&r); err != nil {
+			t.Fatal(err)
+		}
+		j.kind, j.repo, j.number = jobReview, "acme/web", 7
+		e.b.handleReview(e.ctx, j)
+		if q := e.b.Queue(); len(q) != 1 || q[0].Review || q[0].Account != 500 {
+			t.Errorf("after a review queued for %d: queue = %+v, want one reply check for 500", j.owner, q)
+		}
+	}
+}
+
+// A job is shown, as it starts, against the PR of the account it runs for, and
+// has the time limit of that account's models: whose the PR is now, whichever
+// account it was queued for or has the share it's in. If the PR isn't tracked,
+// it's the account it was queued for.
+func TestJobRunsForThePRsAccount(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		tracked int64 // the PR's account now; 0 if it isn't tracked
+		job     job
+	}{
+		{"in another's share", 600, job{org: 500, owner: 600, ownerSet: true}},
+		{"moved since it was queued", 600, job{org: 500, owner: 500, ownerSet: true}},
+		{"queued for no known account", 600, job{org: 500, ownerSet: true}},
+		{"not tracked", 0, job{org: 500, owner: 600, ownerSet: true}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			b := newProgressBot(t)
+			if err := b.store.UpsertOrg(600, "acme", "Organization", 10); err != nil {
+				t.Fatal(err)
+			}
+			if err := b.store.SetOrgModels(600, "sealed"); err != nil {
+				t.Fatal(err)
+			}
+			if c.tracked != 0 {
+				if err := b.store.SavePR(&store.PR{Repo: "acme/web", Number: 7, AccountID: c.tracked, Open: true}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			j := c.job
+			j.kind, j.repo, j.number = jobReview, "acme/web", 7
+			if got := b.jobTime(j); got != ownJobLimit {
+				t.Errorf("it may take %s, want the limit on 600's own models, %s", got, ownJobLimit)
+			}
+			if !b.admit(t.Context(), 0, j) {
+				t.Fatal("it didn't start")
+			}
+			if _, working, _ := b.PRWork("acme/web", 7, 600); !working {
+				t.Error("it isn't shown against 600's PR")
+			}
+			if _, working, _ := b.PRWork("acme/web", 7, 500); working {
+				t.Error("it's shown against a PR of 500, whose share it's in")
+			}
+		})
+	}
+}
+
+// A job queued again whose account isn't known doesn't become that of the
+// account whose share it ran in, nor get its repository's priority.
+func TestRequeuedJobOfNoKnownAccount(t *testing.T) {
+	b := newProgressBot(t)
+	setPriority(t, b, 1, 500, "acme/web", 10)
+	b.enqueue(job{kind: jobReview, repo: "acme/web", number: 1, org: 500, ownerSet: true})
+	if q := b.Queue(); len(q) != 1 || q[0].Account != 0 || q[0].Priority != store.DefaultRepoPriority {
+		t.Errorf("queue = %+v, want one job of no known account with the default priority", q)
+	}
+}
