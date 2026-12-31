@@ -2002,7 +2002,7 @@ func TestRepoPriority(t *testing.T) {
 	if err := s.st.SetUserAdmin(aliceID, true); err != nil {
 		t.Fatal(err)
 	}
-	for _, err := range []error{s.b.CheckReplies("other/secret", 3, otherID), s.b.ReviewNow("acme/web", 7, acmeID)} {
+	for _, err := range []error{s.b.ReviewNow("other/secret", 3, otherID), s.b.ReviewNow("acme/web", 7, acmeID)} {
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2027,7 +2027,7 @@ func TestRepoPriority(t *testing.T) {
 			t.Errorf("POST %s = %d, want 404", p, code)
 		}
 	}
-	// The reply check was queued first.
+	// The other organization's review was queued first.
 	code, body, _ := s.get("/queue")
 	first, second := strings.Index(body, "Acme change"), strings.Index(body, "Secret change")
 	if code != http.StatusOK || first < 0 || second < first {

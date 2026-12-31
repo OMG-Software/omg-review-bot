@@ -740,7 +740,6 @@ func (b *Bot) maybeSweep(st settings.Settings) {
 	if err != nil {
 		return
 	}
-	b.sortByPriority(prs)
 	cutoff := time.Now().Add(-14 * 24 * time.Hour)
 	for _, p := range prs {
 		if !conversationsOn(b.settingsFor(st, p.AccountID)) || !allowedRepo(st, p.Repo) || b.modelsUnset(st, p.AccountID) ||
