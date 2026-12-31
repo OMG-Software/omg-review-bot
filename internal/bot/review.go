@@ -131,11 +131,11 @@ func (b *Bot) handleReview(ctx context.Context, j job) {
 	defer b.releaseReplies(j)
 	// Before prMu: the queued comment may still be being posted.
 	qn := b.takeQueued(ctx, j)
-	covered, unsure := b.confirmLeft(ctx, j)
+	covered, account, unsure := b.confirmLeft(ctx, j)
 	if covered {
 		b.closeQueued(qn, "This commit has already been reviewed.")
 		// What that review found may mean an earlier approval doesn't stand.
-		b.enqueue(job{kind: jobReplies, repo: j.repo, number: j.number, org: j.ownOrg()})
+		b.enqueue(job{kind: jobReplies, repo: j.repo, number: j.number, org: account})
 		return
 	}
 	r, otherwise := b.startReview(ctx, j, qn, unsure)
@@ -187,22 +187,24 @@ type startedReview struct {
 // confirmLeft finds out, before j's review starts, whether an earlier review
 // of its PR that the bot didn't hear back about reached GitHub (see
 // confirmPosted): whether a limit is reached, or the PR is given up on, depends
-// on it. covered reports that it's the review j is for.
-func (b *Bot) confirmLeft(ctx context.Context, j job) (covered bool, err error) {
+// on it. covered reports that it's the review j is for, and account whose PR it
+// is now: its name may have passed to another since j was queued.
+func (b *Bot) confirmLeft(ctx context.Context, j job) (covered bool, account int64, err error) {
 	defer b.recovered(j.repo, j.number, "looking for a posted review", &err)
 	b.flushReviews()
 	pr, err := b.store.GetPR(j.repo, j.number)
 	if err != nil || pr == nil || !pr.Open || pr.Status == "reviewing" || j.force && pr.AccountID != j.account {
-		return false, nil // startReview says so
+		return false, 0, nil // startReview says so
 	}
 	if rec, err := b.store.UnconfirmedReview(pr.AccountID, pr.Repo, pr.Number); err != nil || rec == nil {
-		return false, err
+		return false, 0, err
 	}
 	st, err := b.policySettings(b.Settings(), pr.AccountID)
 	if err != nil || !allowedRepo(st, pr.Repo) {
-		return false, nil // so does it here
+		return false, 0, nil // so does it here
 	}
-	return b.confirmPosted(ctx, st, pr)
+	covered, err = b.confirmPosted(ctx, st, pr)
+	return covered, pr.AccountID, err
 }
 
 // startReview decides whether j's review goes ahead, and records it as under

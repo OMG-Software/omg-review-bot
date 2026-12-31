@@ -364,3 +364,51 @@ func TestRetriedReviewIsItsOwnAccounts(t *testing.T) {
 		t.Errorf("took %+v (%v), want the review in 600's share", j, ok)
 	}
 }
+
+// The reply check queued once a review turns out to be posted already is for
+// the account the PR belongs to now, not the one the review was queued for, in
+// whose share it may have run, or none if that wasn't known.
+func TestReplyCheckOfAPostedReviewIsForThePRsAccount(t *testing.T) {
+	for _, j := range []job{
+		{org: 700, owner: 600, ownerSet: true},
+		{org: 700, ownerSet: true},
+	} {
+		e := newReviewEnv(t, cleanReview, noApproval) // the PR is 500's
+		e.run()
+		r := lastReview(t, e.st)
+		r.Status, r.GHReviewID = store.ReviewUnconfirmed, 0
+		if err := e.st.UpdateReview(&r); err != nil {
+			t.Fatal(err)
+		}
+		j.kind, j.repo, j.number = jobReview, "acme/web", 7
+		e.b.handleReview(e.ctx, j)
+		if q := e.b.Queue(); len(q) != 1 || q[0].Review || q[0].Account != 500 {
+			t.Errorf("after a review queued for %d: queue = %+v, want one reply check for 500", j.owner, q)
+		}
+	}
+}
+
+// A job in another account's share is still its own account's: it's shown
+// against that account's PR as it starts, and has its models' time limit.
+func TestJobInAnothersShareIsItsOwnAccounts(t *testing.T) {
+	b := newProgressBot(t)
+	if err := b.store.UpsertOrg(600, "acme", "Organization", 10); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.store.SetOrgModels(600, "sealed"); err != nil {
+		t.Fatal(err)
+	}
+	j := job{kind: jobReview, repo: "acme/web", number: 7, org: 500, owner: 600, ownerSet: true}
+	if got := b.jobTime(j); got != ownJobLimit {
+		t.Errorf("it may take %s, want the limit on 600's own models, %s", got, ownJobLimit)
+	}
+	if !b.admit(t.Context(), 0, j) {
+		t.Fatal("it didn't start")
+	}
+	if _, working, _ := b.PRWork("acme/web", 7, 600); !working {
+		t.Error("it isn't shown against its own account's PR")
+	}
+	if _, working, _ := b.PRWork("acme/web", 7, 500); working {
+		t.Error("it's shown against the PR of the account whose share it's in")
+	}
+}

@@ -631,7 +631,7 @@ func (b *Bot) admit(ctx context.Context, slot int, j job) bool {
 		return false
 	}
 	now := time.Now()
-	b.working[slot] = Activity{What: "Starting", Repo: j.repo, Number: j.number, Account: j.org, Since: now, Started: now}
+	b.working[slot] = Activity{What: "Starting", Repo: j.repo, Number: j.number, Account: j.ownOrg(), Since: now, Started: now}
 	return true
 }
 
@@ -1262,7 +1262,7 @@ var (
 
 // jobTime is how long j may take.
 func (b *Bot) jobTime(j job) time.Duration {
-	if own, err := b.store.OrgHasOwnModels(j.org); err == nil && own {
+	if own, err := b.store.OrgHasOwnModels(j.ownOrg()); err == nil && own {
 		return ownJobLimit
 	}
 	return jobLimit
