@@ -171,7 +171,12 @@ bot pauses that account. Models that share the provider, address and API key (or
 share the pause. The pause lasts until the reset time the provider gives (`Retry-After` or
 `x-ratelimit-reset` headers, at most a day). If it gives none, the pause is 15 minutes, then 30,
 then 1 hour, then 2 hours for each further limit in a row. A successful request starts it over.
-While an account is paused:
+
+A pause of 2 minutes or less means the server is only busy. A review or reply already under way
+waits for it and then asks again, for up to 10 minutes per request, so it keeps the work it has
+done. With **Failover** it does so only once no other model can take over.
+
+While an account is paused for longer, or before a review has started:
 - No review or reply request is sent on it. **Failover** skips its models and uses one on another
   account. Replies wait and are answered after the pause.
 - A review with no other model to use waits, and runs when the pause ends. It stays `pending`,

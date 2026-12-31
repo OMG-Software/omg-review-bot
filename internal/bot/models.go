@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -365,17 +366,89 @@ func (t tuned) Models(ctx context.Context) ([]string, error) { return t.lc.Model
 func (t tuned) Label() string                                { return t.cfg.Label() }
 
 // failover tries its models in order. Once one fails, the next takes over
-// for the rest of the job: the failed one isn't tried again.
+// for the rest of the job: the failed one isn't tried again. One whose account
+// was only paused is, when no other model is left and the pause is short (see
+// busyPause): the call waits for it. A job's only model is a failover of one,
+// so that it waits too.
 type failover struct {
 	uses     []tuned
 	onSwitch func(from, to string, err error)
 
-	mu   sync.Mutex
-	cur  int
-	used []string // labels of the models that answered, in order
+	mu     sync.Mutex
+	cur    int
+	used   []string // labels of the models that answered, in order
+	paused []int    // the models before cur that were left because of a pause
 }
 
 func (f *failover) Chat(ctx context.Context, req llm.Request) (*llm.Response, error) {
+	var giveUp time.Time // set by the first wait
+	for {
+		resp, err := f.try(ctx, req)
+		if err == nil || ctx.Err() != nil || errors.Is(err, llm.ErrToolsUnsupported) || !f.waitForOne(ctx, &giveUp) {
+			return resp, err
+		}
+	}
+}
+
+// waitForOne waits for the first of the paused models to resume, if that is
+// soon, and makes it the one in use. It's called when every model from the one
+// in use on has failed. giveUp is when the call stops waiting: busyWait after
+// it first had to, the time servers take to refuse it again included.
+func (f *failover) waitForOne(ctx context.Context, giveUp *time.Time) bool {
+	f.mu.Lock()
+	can := slices.Clone(f.paused)
+	for i := f.cur; i < len(f.uses); i++ {
+		can = append(can, i)
+	}
+	f.mu.Unlock()
+	next, bot := -1, (*Bot)(nil)
+	var until time.Time
+	for _, i := range can {
+		u := f.uses[i]
+		if u.bot == nil {
+			continue
+		}
+		// Not paused: it failed for another reason, or its pause has just
+		// ended. Only the first is final, and try tells them apart.
+		at, paused := u.bot.accountPausedUntil(u.cfg, u.set)
+		if !paused && !f.leftPaused(i) {
+			continue
+		}
+		if next < 0 || at.Before(until) {
+			next, until, bot = i, at, u.bot
+		}
+	}
+	if next < 0 {
+		return false
+	}
+	if giveUp.IsZero() {
+		*giveUp = bot.pauses.now().Add(busyWait)
+	}
+	d, ok := bot.pauses.shortWait(ctx, until, *giveUp)
+	if !ok {
+		return false
+	}
+	bot.noteDoing(ctx, "waiting for the model's server, which is busy")
+	if bot.pauses.sleep(ctx, d) != nil {
+		return false
+	}
+	bot.noteDoing(ctx, "thinking")
+	f.mu.Lock()
+	f.cur = next
+	f.paused = slices.DeleteFunc(f.paused, func(i int) bool { return i >= next })
+	f.mu.Unlock()
+	return true
+}
+
+// leftPaused reports whether model i was left because of a pause.
+func (f *failover) leftPaused(i int) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Contains(f.paused, i)
+}
+
+// try asks each model in turn, from the one in use, until one answers.
+func (f *failover) try(ctx context.Context, req llm.Request) (*llm.Response, error) {
 	f.mu.Lock()
 	start := f.cur
 	f.mu.Unlock()
@@ -403,6 +476,13 @@ func (f *failover) Chat(ctx context.Context, req llm.Request) (*llm.Response, er
 			return nil, err
 		}
 		errs = append(errs, fmt.Errorf("%s: %w", f.uses[i].Label(), err))
+		if isPause(err) {
+			f.mu.Lock()
+			if !slices.Contains(f.paused, i) {
+				f.paused = append(f.paused, i)
+			}
+			f.mu.Unlock()
+		}
 		// A model skipped because its account is paused is no news: the
 		// pause was logged when it began.
 		var pe *pauseError
@@ -590,10 +670,10 @@ func (b *Bot) chatClient(st settings.Settings, pr *store.PR) (modelClient, error
 	}
 	switch st.Models.Strategy {
 	case settings.StrategyRoundRobin:
-		return uses[b.nextRoundRobin(st, len(uses))], nil
+		return &failover{uses: []tuned{uses[b.nextRoundRobin(st, len(uses))]}}, nil
 	case settings.StrategyFailover, settings.StrategyCollate:
 		if len(uses) == 1 {
-			return uses[0], nil
+			break
 		}
 		return &failover{uses: uses, onSwitch: func(from, to string, err error) {
 			if pr != nil {
@@ -603,7 +683,7 @@ func (b *Bot) chatClient(st settings.Settings, pr *store.PR) (modelClient, error
 			}
 		}}, nil
 	}
-	return uses[0], nil
+	return &failover{uses: uses[:1]}, nil
 }
 
 // jobClient is the model client of a job that makes many separate calls (a
@@ -635,7 +715,7 @@ func (b *Bot) reviewClients(st settings.Settings, pr *store.PR) ([]modelClient, 
 		}
 		out := make([]modelClient, len(uses))
 		for i, u := range uses {
-			out[i] = u
+			out[i] = &failover{uses: []tuned{u}}
 		}
 		return out, nil
 	}
