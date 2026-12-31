@@ -1498,9 +1498,10 @@ CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) checks formatting, vet
 the tests with the race detector on Linux amd64 and arm64 for every pull request and push to
 `main`. On pull requests it also checks that every commit is signed off; see
 [CONTRIBUTING.md](CONTRIBUTING.md).
-[.github/workflows/release.yml](.github/workflows/release.yml) builds the packages; it also runs
-on pull requests that change `packaging/` or `deploy/`, without publishing. To release a new
-version, change `Version` in `internal/version/version.go`.
+[.github/workflows/release.yml](.github/workflows/release.yml) builds the packages and the Docker
+image; it also runs on pull requests that change `packaging/`, `deploy/`, `Dockerfile` or
+`.dockerignore`, among others, without publishing. To release a new version, change `Version` in
+`internal/version/version.go`.
 
 | Package | Responsibility |
 |---|---|
