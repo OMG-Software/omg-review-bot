@@ -182,6 +182,9 @@ func TestDuePRsAreQueuedByPriority(t *testing.T) {
 	b := newProgressBot(t)
 	setPriority(t, b, 1, 500, "acme/high", 9)
 	prs := []store.PR{{Repo: "acme/a", Number: 1}, {Repo: "acme/b", Number: 2}, {Repo: "acme/high", Number: 3}, {Repo: "acme/high", Number: 4}}
+	for i := range prs {
+		prs[i].AccountID = 500
+	}
 	b.sortByPriority(prs)
 	var got []int
 	for _, p := range prs {
@@ -223,6 +226,51 @@ func TestPriorityAfterResume(t *testing.T) {
 		e.finish(running)
 		if running = e.next(); running.number != n {
 			t.Errorf("%s ran, want #%d", running.key(), n)
+		}
+	}
+}
+
+// A job that comes alone is still compared with those handed back while the
+// worker waited for one.
+func TestLoneJobIsComparedWithHeldOnes(t *testing.T) {
+	b := newProgressBot(t)
+	setPriority(t, b, 1, 500, "acme/high", 10)
+	high := job{kind: jobReview, repo: "acme/high", number: 1, org: 500}
+	low := job{kind: jobReview, repo: "acme/low", number: 2, org: 500}
+	b.enqueue(high)
+	high = <-b.jobs // another worker has it
+	got := make(chan job)
+	go func() {
+		j, _ := b.take(t.Context(), 0)
+		got <- j
+	}()
+	for b.takeMu.TryLock() { // until the worker is taking a job
+		b.takeMu.Unlock()
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond) // it waits for one now
+	b.mu.Lock()
+	b.hold([]job{high}) // handed back, with the worker not woken yet
+	b.mu.Unlock()
+	b.enqueue(low)
+	if j := <-got; j.key() != high.key() {
+		t.Errorf("took %s, want the held %s", j.key(), high.key())
+	}
+}
+
+// Two accounts' repositories can be stored under one name, if the first can't
+// be synced any more: each has its own priority, and a job whose account isn't
+// known has neither's.
+func TestPriorityIsTheAccountsOwn(t *testing.T) {
+	b := newProgressBot(t)
+	setPriority(t, b, 1, 500, "acme/web", 10)
+	setPriority(t, b, 2, 600, "acme/web", 5)
+	setPriority(t, b, 3, 700, "acme/web", 3)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for account, want := range map[int64]int{500: 10, 600: 5, 700: 3, 0: 3} {
+		if got := b.priority(account, "Acme/Web"); got != want {
+			t.Errorf("account %d's priority is %d, want %d", account, got, want)
 		}
 	}
 }

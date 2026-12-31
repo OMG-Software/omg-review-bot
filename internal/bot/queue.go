@@ -49,8 +49,9 @@ func (b *Bot) Queue() []QueuedJob {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	type waiting struct {
-		key  string
-		wait QueueWait
+		key      string
+		wait     QueueWait
+		priority int
 	}
 	// Each list is in the order its jobs run in. The lists are then merged,
 	// taking the one whose first job has the highest priority, then whose
@@ -61,15 +62,13 @@ func (b *Bot) Queue() []QueuedJob {
 	}
 	var lists []list
 	listed := map[string]bool{}
-	byPriority := func(a, c waiting) int {
-		return cmp.Compare(b.priority(b.queued[c.key].repo), b.priority(b.queued[a.key].repo))
-	}
+	byPriority := func(a, c waiting) int { return cmp.Compare(c.priority, a.priority) }
 	add := func(org int64, jobs []job, wait QueueWait) {
 		var l []waiting
 		for _, j := range jobs {
 			if _, ok := b.queued[j.key()]; ok && !listed[j.key()] {
 				listed[j.key()] = true
-				l = append(l, waiting{j.key(), wait})
+				l = append(l, waiting{j.key(), wait, b.priority(org, j.repo)})
 			}
 		}
 		if len(l) > 0 {
@@ -90,9 +89,10 @@ func (b *Bot) Queue() []QueuedJob {
 		add(org, jobs, wait)
 	}
 	rest := map[int64][]waiting{} // still in the channel, or taken by a worker about to start it
-	for k := range b.queued {
+	for k, j := range b.queued {
 		if !listed[k] {
-			rest[b.queuedFor[k]] = append(rest[b.queuedFor[k]], waiting{k, WaitSlot})
+			org := b.queuedFor[k]
+			rest[org] = append(rest[org], waiting{k, WaitSlot, b.priority(org, j.repo)})
 		}
 	}
 	turn := func(a, c waiting) int { return cmp.Compare(b.queuedAt[a.key].n, b.queuedAt[c.key].n) }
@@ -121,7 +121,7 @@ func (b *Bot) Queue() []QueuedJob {
 		j := b.queued[w.key]
 		out = append(out, QueuedJob{Review: j.kind == jobReview, Manual: j.force, Repo: j.repo, Number: j.number,
 			Account: b.queuedFor[w.key], Since: b.queuedAt[w.key].at, Waits: w.wait,
-			Priority: b.priority(j.repo)})
+			Priority: w.priority})
 	}
 	return out
 }

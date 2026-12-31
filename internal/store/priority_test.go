@@ -21,7 +21,7 @@ func TestRepoPriority(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	check := func(want int, others map[string]int) {
+	check := func(want int, others map[RepoTarget]int) {
 		t.Helper()
 		r, err := st.GetRepo(1)
 		if err != nil || r.Priority != want {
@@ -43,11 +43,11 @@ func TestRepoPriority(t *testing.T) {
 			t.Errorf("priority %d accepted", p)
 		}
 	}
-	check(10, map[string]int{"acme/web": 10})
+	check(10, map[RepoTarget]int{{"acme/web", 500}: 10})
 	upsert(500, "acme/web")
-	check(10, map[string]int{"acme/web": 10})
+	check(10, map[RepoTarget]int{{"acme/web", 500}: 10})
 	upsert(500, "acme/site")
-	check(10, map[string]int{"acme/site": 10})
+	check(10, map[RepoTarget]int{{"acme/site", 500}: 10})
 	upsert(600, "beta/site")
 	check(3, nil)
 }

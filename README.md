@@ -41,11 +41,11 @@ built in, and you can install your own instead.
   them, take turns, or have every model review each PR and merge their findings. An org can bring
   its own models and API keys: it then uses only those, and the daily limit no longer applies.
 - **Shares the review slots fairly.** One org's jobs hold at most half of the review slots at once
-  by default (administrators can change the share), and a free slot goes to the org with the
-  fewest jobs running, so a busy org can't hold up the others.
+  by default (administrators can change the share). Between repos of equal priority, a free slot
+  goes to the org with the fewest jobs running, so a busy org can't hold up the others.
 - **Puts important repos first.** Administrators can give each repo a
-  [priority](#repository-priority) from 1 to 10; the highest one waiting gets the next free slot,
-  ahead of the sharing between orgs.
+  [priority](#repository-priority) from 1 to 10. Of the orgs with room left in their share, the
+  waiting job of the repo with the highest priority gets the next free slot.
 - **Follows your project's rules.** It reads the repository's own docs (`CLAUDE.md`, `AGENTS.md`,
   `CONTRIBUTING.md`, style guides) from the base branch and reviews against them, citing the rule.
 - **Conversations.** It replies when someone answers one of its comments, and answers when
@@ -373,7 +373,8 @@ pick a number your model server, or your provider's rate limit, can take.
 **Sharing the review slots.** One org's jobs may hold at most 50% of the slots (two of four) at a
 time; its others wait for one of its own to finish, even when no other org has work. Change the
 share in the same section. If the bot only serves one org, set it to 100% so every slot is used.
-A slot that comes free goes to the repo with the highest [priority](#repository-priority), then to
+An org at its limit gets no other slot, whatever its repos' priorities. Of the others' waiting jobs, a slot
+that comes free goes to that of the repo with the highest [priority](#repository-priority), then to
 the org with the fewest jobs running, and between equals to the job queued first. A job may take 45
 minutes, or 30 on an org's own models.
 

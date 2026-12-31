@@ -767,22 +767,22 @@ func (s *Store) SetRepoPriority(id int64, priority int) error {
 	return err
 }
 
-// RepoPriorities returns the priority of each repository, by name, that has
-// another than the default.
-func (s *Store) RepoPriorities() (map[string]int, error) {
-	rows, err := s.db.Query(`SELECT full_name, priority FROM repos WHERE priority<>?`, DefaultRepoPriority)
+// RepoPriorities returns the priority of each repository that has another than
+// the default.
+func (s *Store) RepoPriorities() (map[RepoTarget]int, error) {
+	rows, err := s.db.Query(`SELECT full_name, account_id, priority FROM repos WHERE priority<>?`, DefaultRepoPriority)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	out := map[string]int{}
+	out := map[RepoTarget]int{}
 	for rows.Next() {
-		var name string
+		var r RepoTarget
 		var p int
-		if err := rows.Scan(&name, &p); err != nil {
+		if err := rows.Scan(&r.FullName, &r.AccountID, &p); err != nil {
 			return nil, err
 		}
-		out[name] = p
+		out[r] = p
 	}
 	return out, rows.Err()
 }

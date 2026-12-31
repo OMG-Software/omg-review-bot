@@ -2028,7 +2028,9 @@ func TestRepoPriority(t *testing.T) {
 		}
 	}
 	// The reply check was queued first.
-	if _, body, _ := s.get("/queue"); strings.Index(body, "Acme change") > strings.Index(body, "Secret change") {
-		t.Errorf("the queue doesn't follow the priorities:\n%s", body)
+	code, body, _ := s.get("/queue")
+	first, second := strings.Index(body, "Acme change"), strings.Index(body, "Secret change")
+	if code != http.StatusOK || first < 0 || second < first {
+		t.Errorf("the queue doesn't follow the priorities (%d):\n%s", code, body)
 	}
 }

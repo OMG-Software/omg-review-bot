@@ -555,8 +555,25 @@ func TestChangingSlotsLosesNothing(t *testing.T) {
 	}
 }
 
-// A job for a PR that already has one held is held behind it, even if its
-// organization has room now.
+// claimPR takes j off the queue for a worker, with an organization's share set
+// to limit, and reports whether j is what the worker runs now.
+func (b *Bot) claimPR(j job, limit int) bool {
+	b.mu.Lock()
+	b.orgLimit = limit
+	b.mu.Unlock()
+	got, ok := b.holdAndTake([]job{j})
+	return ok && got.key() == j.key()
+}
+
+// orgSlots is how many workers one organization's jobs may hold at once.
+func (b *Bot) orgSlots() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.orgLimit
+}
+
+// A job for a PR that already has one held runs after it, even if its
+// organization has room by then.
 func TestJobWaitsBehindHeldJobForSamePR(t *testing.T) {
 	b := newProgressBot(t)
 	running := job{kind: jobReview, repo: "acme/web", number: 1, org: 500}
@@ -565,12 +582,13 @@ func TestJobWaitsBehindHeldJobForSamePR(t *testing.T) {
 	if !b.claimPR(running, 1) || b.claimPR(first, 1) {
 		t.Fatal("want the first PR claimed and the second held")
 	}
-	if b.claimPR(second, 2) {
-		t.Fatal("the PR's second job overtook its held one")
-	}
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	if h := b.orgHeld[500]; len(h) != 2 || h[0].key() != first.key() || h[1].key() != second.key() {
-		t.Errorf("held = %+v, want both jobs in order", h)
+	b.orgLimit = 2
+	b.mu.Unlock()
+	if got, ok := b.holdAndTake([]job{second}); !ok || got.key() != first.key() {
+		t.Fatalf("%s ran (%v), want the PR's held job", got.key(), ok)
+	}
+	if got, ok := b.nextForPR(first); !ok || got.key() != second.key() {
+		t.Errorf("then %s (%v), want the PR's second job", got.key(), ok)
 	}
 }
