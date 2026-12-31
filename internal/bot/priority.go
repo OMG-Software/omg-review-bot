@@ -59,9 +59,9 @@ func (b *Bot) priority(account int64, repo string) int {
 // firstJob is the index of the job in jobs (not empty) that runs first: the
 // earliest of those with the highest priority. The caller holds mu.
 func (b *Bot) firstJob(jobs []job) int {
-	first, top := 0, b.priority(jobs[0].org, jobs[0].repo)
+	first, top := 0, b.priority(jobs[0].owner, jobs[0].repo)
 	for i, j := range jobs[1:] {
-		if p := b.priority(j.org, j.repo); p > top {
+		if p := b.priority(j.owner, j.repo); p > top {
 			first, top = i+1, p
 		}
 	}

@@ -113,6 +113,10 @@ type job struct {
 	// org is the account whose share of the workers the job counts against
 	// (0 = none: its PR isn't tracked). Set as a worker takes the job.
 	org int64
+	// owner is the account whose repository's priority the job has (0 = not
+	// known). It's org as the job was taken off the queue, and stays so if org
+	// becomes that of the job its PR runs for (see holdWaiting).
+	owner int64
 	// turn is the job's queueTurn, set as it's queued, which tells it from
 	// another queued later under the same key (see gone).
 	turn int64
@@ -979,6 +983,9 @@ func (b *Bot) hold(jobs []job) {
 		if b.gone(j) {
 			continue
 		}
+		if j.owner == 0 {
+			j.owner = j.org
+		}
 		if waiting, busy := b.active[prKey(j)]; busy {
 			b.active[prKey(j)] = append(waiting, j)
 		} else {
@@ -1078,7 +1085,7 @@ func (b *Bot) holdWaiting(j job, first ...job) {
 	left := append(first, b.active[k]...)
 	delete(b.active, k)
 	for i := range left {
-		left[i].org = j.org // see nextForPR
+		left[i].org = j.org // see nextForPR; owner stays
 	}
 	if len(left) > 0 {
 		b.orgHeld[j.org] = append(left, b.orgHeld[j.org]...)
@@ -1103,7 +1110,7 @@ func (b *Bot) takeHeld() (job, bool) {
 				continue
 			}
 			j, first := jobs[i], b.orgHeld[best][at]
-			if cmp.Or(cmp.Compare(b.priority(best, first.repo), b.priority(org, j.repo)), cmp.Compare(b.orgBusy[org], b.orgBusy[best]),
+			if cmp.Or(cmp.Compare(b.priority(first.owner, first.repo), b.priority(j.owner, j.repo)), cmp.Compare(b.orgBusy[org], b.orgBusy[best]),
 				cmp.Compare(b.queuedAt[j.key()].n, b.queuedAt[first.key()].n)) < 0 {
 				best, at = org, i
 			}

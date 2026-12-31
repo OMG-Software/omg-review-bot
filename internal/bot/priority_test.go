@@ -274,3 +274,37 @@ func TestPriorityIsTheAccountsOwn(t *testing.T) {
 		}
 	}
 }
+
+// A job that waits for its PR while the repository moves to another account
+// counts in the share of the account the PR runs for, but has its own
+// account's priority.
+func TestPriorityOfAJobWhoseRepoMoved(t *testing.T) {
+	b := newProgressBot(t)
+	setPriority(t, b, 1, 500, "acme/web", 10) // the earlier account's
+	setPriority(t, b, 2, 500, "acme/mid", 5)
+	running := job{kind: jobReview, repo: "acme/web", number: 1, org: 500}
+	moved := job{kind: jobReplies, repo: "acme/web", number: 1, org: 600}
+	unknown := job{kind: jobReview, repo: "acme/web", number: 1}
+	mid := job{kind: jobReview, repo: "acme/mid", number: 2, org: 500}
+	if !b.claimPR(running, 1) {
+		t.Fatal("the first job was held")
+	}
+	b.enqueue(moved)
+	b.enqueue(mid)
+	b.mu.Lock()
+	b.hold(b.queuedJobs())
+	b.mu.Unlock()
+	if got, want := queueKeys(b), []string{"acme/mid#2", "acme/web#1"}; !slices.Equal(got, want) {
+		t.Errorf("Queue lists %v, want %v", got, want)
+	}
+	if b.claimPR(unknown, 1) { // its account isn't known at all
+		t.Fatal("a second job runs for the PR")
+	}
+	next, _ := b.nextForPR(running)
+	if next.key() != mid.key() {
+		t.Fatalf("%s ran, want %s", next.key(), mid.key())
+	}
+	if next, _ = b.nextForPR(next); next.key() != moved.key() || next.org != 500 {
+		t.Errorf("then %s for %d, want %s in 500's share", next.key(), next.org, moved.key())
+	}
+}

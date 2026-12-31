@@ -68,7 +68,7 @@ func (b *Bot) Queue() []QueuedJob {
 		for _, j := range jobs {
 			if _, ok := b.queued[j.key()]; ok && !listed[j.key()] {
 				listed[j.key()] = true
-				l = append(l, waiting{j.key(), wait, b.priority(org, j.repo)})
+				l = append(l, waiting{j.key(), wait, b.priority(j.owner, j.repo)})
 			}
 		}
 		if len(l) > 0 {
