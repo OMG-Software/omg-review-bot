@@ -65,6 +65,7 @@ built in, and you can install your own instead.
 - [Settings](#settings)
 - [Running as a service](#running-as-a-service)
 - [Linux packages](#linux-packages)
+- [Docker and Unraid](#docker-and-unraid)
 - [Behind a reverse proxy (nginx, Apache)](#behind-a-reverse-proxy)
 - [Troubleshooting](#troubleshooting)
 - [Security](#security)
@@ -1134,6 +1135,49 @@ The version is in [internal/version/version.go](internal/version/version.go). Pa
 `latest` release take that version, with the CI run number as the package release (for example
 `0.1.0-42`), so each build upgrades the one before. To build the packages yourself, see
 [packaging/build-packages.sh](packaging/build-packages.sh).
+
+## Docker and Unraid
+
+Each push to `main` publishes a small x86_64 image (about 25 MB to download) to
+`ghcr.io/omg-software/omg-review-bot`, tagged `latest` and with its version and CI run number, such
+as `0.1.0-42`. A fork's image is under the fork's own name. To build it yourself, run
+`docker build -t prbot .` in a clone.
+
+```bash
+sudo install -d -o 99 -g 100 -m 0700 /srv/prbot
+docker run -d --name prbot --init --restart unless-stopped --stop-timeout 30 \
+  -p 8080:8080 -v /srv/prbot:/data ghcr.io/omg-software/omg-review-bot:latest
+```
+
+Open `http://<the machine's IP address>:8080` and set the administrator password straight away: until
+then, anyone who can open the page can set it. To open the bot by a name, such as `tower.local`, add
+`-e PRBOT_HOSTS=tower.local` (see [Host names](#host-names)).
+
+- **Data.** Everything is in `/data`: the database with the GitHub App key, `secret.key` and the
+  clones, which can take 10 GiB. Map it to a folder on a local disk, not a network share, or it's
+  lost with the container.
+- **User.** The bot runs as `99:100`, Unraid's `nobody:users`, and the folder must belong to that
+  account. For another account, add `--user` and give it the folder.
+- **Models on the same machine.** In a container, `localhost` is the container itself. Use the
+  machine's IP address for LM Studio or Ollama.
+- **Admin password.** To clear it, stop the container, then run
+  `docker run --rm -v /srv/prbot:/data ghcr.io/omg-software/omg-review-bot:latest -reset-password`.
+
+**Unraid.** Create the folder in Unraid's terminal:
+`install -d -o 99 -g 100 -m 0700 /mnt/user/appdata/prbot`. Then go to **Docker → Add Container**
+and turn on **Advanced View**:
+
+| Field | Value |
+|---|---|
+| Repository | `ghcr.io/omg-software/omg-review-bot:latest` |
+| WebUI | `http://[IP]:[PORT:8080]/` |
+| Extra Parameters | `--init --stop-timeout 30` |
+| Port (add) | container `8080`, host `8080` or any free port |
+| Path (add) | container `/data`, host `/mnt/user/appdata/prbot` |
+| Variable (add, optional) | `PRBOT_HOSTS`, the names you open the bot by |
+
+If you have a cache pool, use its own path (such as `/mnt/cache/appdata/prbot`) for both, as SQLite
+is more reliable there than through `/mnt/user`.
 
 ## Behind a reverse proxy
 
