@@ -135,7 +135,7 @@ func (b *Bot) handleReview(ctx context.Context, j job) {
 	if covered {
 		b.closeQueued(qn, "This commit has already been reviewed.")
 		// What that review found may mean an earlier approval doesn't stand.
-		b.enqueue(job{kind: jobReplies, repo: j.repo, number: j.number, org: j.org})
+		b.enqueue(job{kind: jobReplies, repo: j.repo, number: j.number, org: j.ownOrg()})
 		return
 	}
 	r, otherwise := b.startReview(ctx, j, qn, unsure)

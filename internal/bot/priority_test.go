@@ -331,3 +331,36 @@ func TestPriorityOfAJobOfNoKnownAccount(t *testing.T) {
 		t.Errorf("held %+v, want the job with the default priority", h)
 	}
 }
+
+// A manual review that ran in another account's share, as its repository had
+// moved, is its own account's again once it's queued to be tried again.
+func TestRetriedReviewIsItsOwnAccounts(t *testing.T) {
+	b := newProgressBot(t)
+	b.policyRetry = time.Millisecond
+	setPriority(t, b, 1, 500, "acme/web", 10) // the earlier account's
+	setPriority(t, b, 2, 600, "acme/web", 4)
+	running := job{kind: jobReplies, repo: "acme/web", number: 1, org: 500}
+	manual := job{kind: jobReview, repo: "acme/web", number: 1, force: true, account: 600, org: 600}
+	if !b.claimPR(running, 1) || b.claimPR(manual, 1) {
+		t.Fatal("want the first job claimed and the review waiting for its PR")
+	}
+	got, ok := b.nextForPR(running)
+	if !ok || got.key() != manual.key() || got.org != 500 {
+		t.Fatalf("next is %+v (%v), want the review in 500's share", got, ok)
+	}
+	b.nextForPR(got) // it ends, before the wait to try again does
+	b.retryForced(got)
+	deadline := time.Now().Add(5 * time.Second)
+	for len(b.Queue()) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the review wasn't queued again")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if q := b.Queue()[0]; q.Priority != 4 || q.Account != 600 {
+		t.Errorf("listed with priority %d for account %d, want 4 for 600", q.Priority, q.Account)
+	}
+	if j, ok := b.take(t.Context(), 0); !ok || j.key() != manual.key() || j.org != 600 {
+		t.Errorf("took %+v (%v), want the review in 600's share", j, ok)
+	}
+}

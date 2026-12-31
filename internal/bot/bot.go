@@ -124,6 +124,14 @@ type job struct {
 	turn int64
 }
 
+// ownOrg is the account j is for, even while j counts in another's share.
+func (j job) ownOrg() int64 {
+	if j.ownerSet {
+		return j.owner
+	}
+	return j.org
+}
+
 func (j job) key() string { return fmt.Sprintf("%s:%s#%d", j.kind, j.repo, j.number) }
 
 const (
@@ -666,6 +674,8 @@ const (
 )
 
 func (b *Bot) push(j job) pushResult {
+	// One queued again starts over: it may have run in another account's share.
+	j.org, j.owner, j.ownerSet = j.ownOrg(), 0, false
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if j.kind == jobReview && b.running[j.key()] {
