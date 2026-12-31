@@ -59,6 +59,7 @@ Covers `.js`, `.jsx`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.vue`, `.svelte`. Use with
 - ESM/CJS mixing (`require` in an ESM package, `__dirname` in ESM).
 - `dependencies` versus `devDependencies` placement; the lockfile updated alongside `package.json`.
 - Removing exports or changing a function's signature in a published package is breaking.
+- Upgraded packages (`axes/dependencies.md`, "Upgrades"): a union member renamed or added in the package's types reaches a `default:` branch silently, and plain JavaScript or an `as` cast still produces the old string literal with no type error. Search for every producer of the old value, including scripts, CLI entry points and test fixtures. Code behind `process.platform` checks, and platform packages in `optionalDependencies`, run only on that platform.
 
 ## Tests (Jest/Vitest/Playwright)
 - Missing `await` on async assertions (`expect(promise).rejects` without `await` always passes).

@@ -17,6 +17,7 @@ Write the finding as a chain: *this input or state* reaches *this code*, which *
 - **External rules:** what the language, library version, protocol or spec says.
 - **Intent:** whether the project decided this on purpose (ADR, design doc, comment, linked issue).
 - **Gates:** for a finding that the change fails a gate, two facts carry it. The analyser's rule fires on this code: an open alert at the reviewed revision, or code that matches what the rule flags. And the project enforces that gate (`references/reporting.md` says which gates count). Whether an attacker can reach the input is not one of these facts. It only rates the real risk in the body.
+- **CI legs that did not run:** a check that was skipped, cancelled or never started at the reviewed revision settles nothing, either way. It is not a pass, and it does not turn a finding about the code it would have built into a process note. A finding that such code cannot compile rests on two facts, both settled by reading: the build condition that compiles it (`cfg`, `#ifdef`, a build tag, a platform file name or target framework), and the definition at the pinned dependency version that it no longer matches (the trait, interface, signature or enum). Settled, the finding is Confirmed, not Plausible: you don't need to run the build. Whether the leg that would build it is required decides the severity (`axes/cross-platform.md`, "Platform-gated code and skipped CI legs"), not whether the defect is real.
 
 ### 2. Settle each fact by reading something
 
@@ -29,6 +30,9 @@ A fact is settled only when you can point at the line, doc or output that establ
 - **Search before claiming absence.** Search the whole repository, not only the diff, for callers, tests, handlers and checks, including registration tables, reflection, routes, build targets, other languages and the rest of the same change. Say what you searched for.
 - **Check external rules at the source.** For language semantics, recall the exact rule, not the gist (see the patterns below). For a library, check the version the lockfile pins, in vendored source where the repository has it. For a spec or RFC, recall the section. If you can't pin the rule down, it is not settled.
 - **Read the project's decision records** when the finding goes against something that looks deliberate: ADRs, `docs/`, architecture notes, comments next to the code, the PR description. A documented trade-off is not a defect in itself. You may still disagree with it, but say so as a question about the decision, citing it, not as a bug. The exception: if the decision conflicts with an applicable spec, stated requirement or security invariant (an authorization check removed for speed, say), report the conflict as a defect at its own severity and cite both the decision and the rule it breaks.
+  - **A decision refutes a finding only when it names this case and accepts what it costs:** an ADR's consequences, a threat model's residual risk, a comment that allows exactly this. "By design", "left to another component" or "that is core's policy" refutes nothing unless a document gives that component the job and the component does it, or an open issue owns it. Otherwise the gap stands, and the finding names who should own it.
+  - **One document that seems to allow the behaviour doesn't outweigh another that requires otherwise.** Read the other rule documents on the same subject (`project-rules.md`) before relying on one. Where two disagree, report the conflict as a question at the finding's rank, citing both.
+  - **Precedent refutes nothing.** Existing code that already does the same thing makes those instances pre-existing. It doesn't make a new instance acceptable where a written rule forbids it, and it isn't a reason to list the rule under "no findings".
 - **You can't run anything.** Where only running the code would settle a fact, it is unsettled: say so, or drop the finding.
 
 ### 3. Argue against it
@@ -44,6 +48,10 @@ Before writing the comment, make the strongest case that the finding is wrong, t
 - **Confirmed:** every load-bearing fact is settled and you can cite where. Report it.
 - **Plausible:** only for a fact that cannot be reached with the code and tools you have: production config or data, another service's behaviour, a runtime condition you can't reproduce. Name that fact in the comment ("Plausible: confirmed if the queue is shared across tenants in production"). **If you could check the deciding fact with the tools you have (read a file, search the repository), you must check it now. It is not Plausible.** Writing "confirmed if X" and posting without looking at X is the most common cause of a false positive.
 - **Unsettled:** a load-bearing fact is still an assumption you could have checked but couldn't settle (for example, the code is too indirect to follow). Drop the finding, or, if being wrong would be costly, ask it as a question that names the specific fact: `[P2] MAJOR Can `user_id` be null when this is called from the webhook path?`, not a bug claim with a hedge.
+
+### 5. Check the fix you suggest
+
+A suggested fix is a claim too, and the author will apply it as written. Run the finding's failure scenario against the code as it would be after your fix, with the same actor and the same input. A fix that moves a check onto a value the same actor still writes, or covers the example but not the rest of the class, comes back as the next review's finding. If the fix you can see is not enough, say what it must achieve and leave the mechanism to the author.
 
 ## How deep to go
 
