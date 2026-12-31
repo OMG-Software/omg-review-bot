@@ -193,7 +193,12 @@ func TestInjectedModelOutputIsInert(t *testing.T) {
 	if !strings.Contains(rv.Body, "missing") {
 		t.Errorf("the note with the injected path wasn't posted:\n%s", rv.Body)
 	}
-	posted := rv.Body + "\n" + rv.Comments[0].Body
+	// The bot's own header has the one image a review may show; any other is the model's.
+	own := strings.TrimPrefix(rv.Body, commentHeader)
+	if own == rv.Body {
+		t.Errorf("the review doesn't start with the header:\n%s", rv.Body)
+	}
+	posted := own + "\n" + rv.Comments[0].Body
 	for _, bad := range []string{"![", "<img", "<!-- prbot:finding sev=P5", "evil.example/p.png?d=SECRET) <!--", " @acme", "\n/approve"} {
 		if strings.Contains(posted, bad) {
 			t.Errorf("posted text contains %q:\n%s", bad, posted)
