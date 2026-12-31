@@ -60,6 +60,7 @@ Covers `.c`, `.h`, `.cc`, `.cpp`, `.cxx`, `.hpp`, `.hh`, `.m`, `.mm` (plus `CMak
 ## API and ABI
 - Changing struct layout, class members, virtual function order or inline functions in a shared library breaks ABI.
 - Macros: unparenthesized arguments, multiple evaluation of arguments, missing `do { } while (0)`.
+- Upgraded libraries (`axes/dependencies.md`, "Upgrades"): a pure virtual added to a base class makes every subclass abstract, and an `override` of a virtual the library removed no longer compiles. Check every subclass, including those inside `#ifdef _WIN32`, `__APPLE__` or `__linux__` blocks and platform-only source files, which a host build never compiles. A `switch` on the library's enum with a `default` arm takes new values silently.
 
 ## Tests and tooling
 - Is new code covered by tests built with ASan/UBSan/TSan in CI, if the project uses them?
