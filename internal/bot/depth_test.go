@@ -407,6 +407,7 @@ func TestBuildPlanCapsAPart(t *testing.T) {
 func TestMinPasses(t *testing.T) {
 	small, big := batch{text: strings.Repeat("x", secondLookChars-1)}, batch{text: strings.Repeat("x", secondLookChars)}
 	rescope := &reviewScope{since: "aaa111"}
+	left := batch{text: big.text, paths: []string{"a.go"}}
 	for _, c := range []struct {
 		name  string
 		bt    batch
@@ -416,6 +417,8 @@ func TestMinPasses(t *testing.T) {
 		{"a small part", small, nil, 1},
 		{"a large part", big, nil, 2},
 		{"a large part of a re-review", big, rescope, 1},
+		{"a large part a partial review did not reach", left, &reviewScope{missed: map[string]bool{"a.go": true}}, 2},
+		{"a small part a partial review did not reach", batch{text: "x", paths: left.paths}, &reviewScope{missed: map[string]bool{"a.go": true}}, 1},
 	} {
 		if got := minPasses(c.bt, c.scope); got != c.want {
 			t.Errorf("%s: %d passes, want %d", c.name, got, c.want)
@@ -574,8 +577,8 @@ func TestIntegrationPassAcrossParts(t *testing.T) {
 	e.gh.extraFiles = []any{addedFile("big1.go", 400), addedFile("big2.go", 400), addedFile("big3.go", 400)}
 	crossPart := `{"path":"big1.go","line":5,"severity":"P2","title":"Replay accepts what big3.go refuses","body":"x"}`
 	e.lm.reviews = []string{
-		reviewOf(), reviewOf(), // part 1, and its second look
-		reviewOf(), reviewOf(), // part 2, and its second look
+		reviewOf(), reviewOf(), // part 1, part 2
+		reviewOf(), reviewOf(), // their second looks
 		reviewOf(crossPart), // across the parts
 		reviewOf(),          // the code relying on the change
 	}
@@ -589,7 +592,7 @@ func TestIntegrationPassAcrossParts(t *testing.T) {
 	if !strings.Contains(prompts[5], blastMarker) {
 		t.Errorf("the last request isn't the pass over the code relying on the change:\n%.600s", prompts[5])
 	}
-	for i, want := range []string{"This is part 1 of 2", "This is pass 2", "This is part 2 of 2", "This is pass 2"} {
+	for i, want := range []string{"This is part 1 of 2", "This is part 2 of 2", "This is pass 2", "This is pass 2"} {
 		if !strings.Contains(prompts[i], want) {
 			t.Errorf("request %d lacks %q", i+1, want)
 		}

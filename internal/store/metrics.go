@@ -326,7 +326,7 @@ type Latency struct {
 // includes the wait after a push and any queueing: what an author waits.
 //
 // Only the period's reviews are read (by start, with a day's margin, as a
-// job runs at most 45 minutes), and a PR with a posted review before the
+// job runs for a few hours at most), and a PR with a posted review before the
 // period is dropped by an indexed lookup, so the cost follows the period
 // rather than the whole history.
 func (s *Store) FirstReviewLatency(accountID, since int64) (Latency, error) {

@@ -740,7 +740,7 @@ var unlistedFiles = store.SkippedFile{Holds: true}
 // missedFiles is why rv, a posted review, can't leave its commit approved, or ""
 // if it saw every file that matters.
 func missedFiles(rv *store.Review) string {
-	if len(rv.Unreviewed) == 0 && holding(rv.Skipped) == 0 {
+	if !rv.Unfinished() && holding(rv.Skipped) == 0 {
 		return ""
 	}
 	return fmt.Sprintf("Not approved any more: the review of %s couldn't cover every file.", short(rv.HeadSHA))
