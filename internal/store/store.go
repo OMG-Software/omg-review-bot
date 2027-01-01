@@ -1256,16 +1256,14 @@ func (s *Store) QueryReviews(f ReviewFilter) ([]Review, int, error) {
 		order = strings.ReplaceAll(by, "%s", dir) + ", id DESC"
 	}
 	var total int
-	if err := s.db.QueryRow(countReviews, args...).Scan(&total); err != nil {
+	if err := s.db.QueryRow(countReviews, args...).Scan(&total); err != nil { // NOSONAR: a constant, with the filter as arguments
 		return nil, 0, err
 	}
 	if f.Limit <= 0 {
 		f.Limit = 50
 	}
-	// order comes from ReviewSorts, never from the request.
 	page := `SELECT * FROM reviews_v WHERE ` + reviewWhere + ` ORDER BY ` + order + ` LIMIT ? OFFSET ?`
-	out, err := s.queryReviews(page,
-		append(args, f.Limit, max(0, f.Offset))...)
+	out, err := s.queryReviews(page, append(args, f.Limit, max(0, f.Offset))...) // NOSONAR: order comes from ReviewSorts, never from the request
 	return out, total, err
 }
 
