@@ -124,7 +124,7 @@ func TestReopenedPRNoticeOrder(t *testing.T) {
 	e.b.notices[j.key()] = &posting
 	e.b.mu.Unlock()
 
-	if !e.b.dropReview("acme/web", 7) || !e.b.enqueue(j) {
+	if !e.b.dropReview("acme/web", 7, closedBeforeStart) || !e.b.enqueue(j) {
 		t.Fatal("the review wasn't dropped and queued again")
 	}
 	time.Sleep(100 * time.Millisecond)
@@ -164,10 +164,10 @@ func TestDropReviewHeld(t *testing.T) {
 	if got := queueNames(e.b); got != want {
 		t.Fatalf("queue = %s, want %s", got, want)
 	}
-	if !e.b.dropReview("acme/web", 1) || !e.b.dropReview("Acme/Web", 2) {
+	if !e.b.dropReview("acme/web", 1, closedBeforeStart) || !e.b.dropReview("Acme/Web", 2, closedBeforeStart) {
 		t.Fatal("a queued review wasn't found")
 	}
-	if e.b.dropReview("acme/web", 2) {
+	if e.b.dropReview("acme/web", 2, closedBeforeStart) {
 		t.Error("a review was dropped twice")
 	}
 	if got, want := queueNames(e.b), "#2 replies 2, #3 review 2"; got != want {
@@ -197,7 +197,7 @@ func TestDroppedReviewQueuedAgain(t *testing.T) {
 	manual := auto
 	manual.force, manual.account = true, 500
 	e.enqueue(auto)
-	if !e.b.dropReview("acme/web", 7) {
+	if !e.b.dropReview("acme/web", 7, closedBeforeStart) {
 		t.Fatal("the queued review wasn't found")
 	}
 	e.enqueue(manual)
@@ -225,7 +225,7 @@ func TestDropReviewWaitingForRunning(t *testing.T) {
 	taken := b.dequeued(<-b.jobs)
 	j.force, j.account = true, 500
 	b.enqueue(j)
-	if b.dropReview("acme/web", 7) {
+	if b.dropReview("acme/web", 7, closedBeforeStart) {
 		t.Error("the running review was reported as dropped from the queue")
 	}
 	b.reviewDone(taken)

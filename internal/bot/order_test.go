@@ -61,15 +61,15 @@ func wantOrder(t *testing.T, e *reviewEnv, want string) {
 func TestRepeatsAfterLesserFindingsComeLast(t *testing.T) {
 	e := threeFileEnvP4(t)
 	e.lm.reviews = []string{
-		reviewOf(nameNit), reviewOf(commentNit), // part 1, and its second look
-		reviewOf(), reviewOf(), // part 2, and its second look
+		reviewOf(nameNit), reviewOf(), // part 1, part 2
+		reviewOf(commentNit), reviewOf(), // their second looks
 		reviewOf(), reviewOf(), // across the parts, past the diff
 		reviewOf(lateP2), // part 1's third pass
 		reviewOf(),       // its fourth, for the P2
 	}
 	e.b.pollOnce(e.ctx)
 	drain(e.ctx, e.b)
-	wantOrder(t, e, "1.1, 1.2, 2.1, 2.2, across, past the diff, 1.3, 1.4")
+	wantOrder(t, e, "1.1, 2.1, 1.2, 2.2, across, past the diff, 1.3, 1.4")
 	if len(e.gh.reviews) != 1 || e.gh.reviews[0].Event != "REQUEST_CHANGES" || !hasComment(e, "Retry loses the queued item") {
 		t.Errorf("reviews = %+v, want the late P2 posted with changes requested", e.gh.reviews)
 	}
@@ -78,10 +78,19 @@ func TestRepeatsAfterLesserFindingsComeLast(t *testing.T) {
 // A P3 or worse still sends its part through another pass at once.
 func TestRepeatsAfterSeriousFindingsStayWhereTheyWere(t *testing.T) {
 	e := threeFileEnvP4(t)
-	e.lm.reviews = []string{reviewOf(nameNit), reviewOf(midP3, commentNit), reviewOf(lateP2)}
+	e.lm.reviews = []string{reviewOf(midP3, commentNit), reviewOf(lateP2)}
 	e.b.pollOnce(e.ctx)
 	drain(e.ctx, e.b)
-	wantOrder(t, e, "1.1, 1.2, 1.3, 1.4, 2.1, 2.2, across, past the diff")
+	wantOrder(t, e, "1.1, 1.2, 1.3, 2.1, 2.2, across, past the diff")
+}
+
+// So does one that a second look finds.
+func TestRepeatsAfterASecondLookFindsSomethingSerious(t *testing.T) {
+	e := threeFileEnvP4(t)
+	e.lm.reviews = []string{reviewOf(nameNit), reviewOf(), reviewOf(midP3, commentNit), reviewOf(lateP2)}
+	e.b.pollOnce(e.ctx)
+	drain(e.ctx, e.b)
+	wantOrder(t, e, "1.1, 2.1, 1.2, 1.3, 1.4, 2.2, across, past the diff")
 }
 
 // A part has at most maxFindPasses, however they are spread.
@@ -90,18 +99,18 @@ func TestRepeatsLeftForLastKeepTheLimit(t *testing.T) {
 	nit := func(line int) string {
 		return reviewOf(fmt.Sprintf(`{"path":"big1.go","line":%d,"severity":"P4","title":"Nit number %d here","body":"x"}`, line, line))
 	}
-	e.lm.reviews = []string{nit(10), nit(60), reviewOf(), reviewOf(), reviewOf(), reviewOf(), nit(110), nit(160), nit(210), nit(260)}
+	e.lm.reviews = []string{nit(10), reviewOf(), nit(60), reviewOf(), reviewOf(), reviewOf(), nit(110), nit(160), nit(210), nit(260)}
 	e.b.pollOnce(e.ctx)
 	drain(e.ctx, e.b)
-	wantOrder(t, e, "1.1, 1.2, 2.1, 2.2, across, past the diff, 1.3, 1.4, 1.5")
+	wantOrder(t, e, "1.1, 2.1, 1.2, 2.2, across, past the diff, 1.3, 1.4, 1.5")
 }
 
-// When a later part fails, the parts before it still get the pass left for
-// last, and the partial review has what it found.
+// When a later part fails, the parts before it still get their second look and
+// the pass left for last, and the partial review has what it found.
 func TestRepeatsLeftForLastRunAfterAPartFails(t *testing.T) {
 	e := threeFileEnvP4(t)
 	e.lm.reviews = []string{reviewOf(nameNit), reviewOf(commentNit), reviewOf(lateP2), reviewOf()}
-	e.lm.failOffer = 3 // part 2's first request
+	e.lm.failOffer = 2 // part 2's first request
 	e.b.pollOnce(e.ctx)
 	drain(e.ctx, e.b)
 	wantOrder(t, e, "1.1, 1.2, 1.3, 1.4")
@@ -117,7 +126,7 @@ func TestOutOfTimeInARepeatLeftForLast(t *testing.T) {
 	postReserve = 2 * time.Second
 	t.Cleanup(func() { postReserve = old })
 	e := threeFileEnvP4(t)
-	e.lm.reviews = []string{reviewOf(nameNit), reviewOf(commentNit), reviewOf(part2Finding), reviewOf()}
+	e.lm.reviews = []string{reviewOf(nameNit), reviewOf(part2Finding), reviewOf(), reviewOf(commentNit)}
 	e.lm.hangAfter = 6
 	ctx, cancel := context.WithTimeout(e.ctx, 5*time.Second)
 	defer cancel()
@@ -229,7 +238,7 @@ func TestRefusedFinalAnswerDoesNotSwitchModels(t *testing.T) {
 // With several models side by side, one that fails doesn't go on to the looks
 // it left for last: its findings are dropped if another model finishes.
 func TestFailedModelAmongSeveralStopsAtOnce(t *testing.T) {
-	failing := &fakeLLM{review: reviewOf(), reviews: []string{reviewOf(nameNit), reviewOf(commentNit)}, failOffer: 3}
+	failing := &fakeLLM{review: reviewOf(), reviews: []string{reviewOf(nameNit)}, failOffer: 2}
 	srv := httptest.NewServer(failing.handler(t))
 	t.Cleanup(srv.Close)
 	e := newReviewEnv(t, reviewOf(), func(cfg *settings.Settings) {
@@ -242,7 +251,7 @@ func TestFailedModelAmongSeveralStopsAtOnce(t *testing.T) {
 	e.gh.extraFiles = []any{addedFile("big1.go", 400), addedFile("big2.go", 400), addedFile("big3.go", 400)}
 	e.b.pollOnce(e.ctx)
 	drain(e.ctx, e.b)
-	wantOrder(t, &reviewEnv{lm: failing}, "1.1, 1.2")
+	wantOrder(t, &reviewEnv{lm: failing}, "1.1")
 	if len(e.gh.reviews) != 1 {
 		t.Errorf("reviews = %+v, want the other model's", e.gh.reviews)
 	}

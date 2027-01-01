@@ -598,21 +598,19 @@ func (s *Server) reviewsResume(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) reposAll(w http.ResponseWriter, r *http.Request) {
 	on := r.FormValue("enabled") == "1"
-	if err := s.store.SetAllReposEnabled(store.AllAccounts, on); err != nil {
+	if err := s.bot.SetAllReposEnabled(store.AllAccounts, on); err != nil {
 		s.redirectErr(w, r, "/repos", err)
 		return
 	}
-	s.bot.Wake()
 	s.redirectMsg(w, r, "/repos", "Updated all repositories.")
 }
 
 func (s *Server) repoToggle(w http.ResponseWriter, r *http.Request) {
 	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	if err := s.store.SetRepoEnabled(id, r.FormValue("enabled") == "1"); err != nil {
+	if _, err := s.bot.SetRepoEnabled(id, store.AllAccounts, r.FormValue("enabled") == "1"); err != nil {
 		s.redirectErr(w, r, "/repos", err)
 		return
 	}
-	s.bot.Wake()
 	http.Redirect(w, r, "/repos", http.StatusSeeOther)
 }
 

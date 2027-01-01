@@ -14,7 +14,9 @@ import (
 // is not JSON) used to cost the review everything the earlier parts found. A
 // review that has something from a finished part is posted as a partial one
 // instead: the findings of the finished parts, never an approval, and a list
-// of the files it did not reach. The next review covers those files.
+// of the files it did not reach. The next review covers those files. So it does
+// when every part had its first pass, but there was no time for a second one
+// that was due: a pass that may find a serious problem is put off, not dropped.
 
 // partialRetryWait is how long the follow-up review of a partial review's
 // unreviewed files waits. It is not a failed attempt, so the PR's attempt count
@@ -29,6 +31,7 @@ type partialReview struct {
 	reason     string   // why it stopped, in a short phrase
 	cause      error    // what the model's request failed with
 	unreviewed []string // the files that were not reviewed
+	secondLook []string // the files looked at, but still due another look
 	followUp   string   // what happens to them, for the review and its notice (see followUpLine)
 }
 
@@ -55,7 +58,20 @@ func (p *partialReview) followUpText() string {
 }
 
 func (e *partialReview) Error() string {
-	return fmt.Sprintf("partial review: %s (%d file(s) not reviewed): %v", e.reason, len(e.unreviewed), e.cause)
+	return fmt.Sprintf("partial review: %s (%s): %v", e.reason, e.leftText("not reviewed"), e.cause)
+}
+
+// leftText says how many files the review left, and how: not, in the caller's
+// markup, for those it did not reach.
+func (e *partialReview) leftText(not string) string {
+	var parts []string
+	if n := len(e.unreviewed); n > 0 {
+		parts = append(parts, fmt.Sprintf("%d file(s) were %s", n, not))
+	}
+	if n := len(e.secondLook); n > 0 {
+		parts = append(parts, fmt.Sprintf("%d file(s) were looked at but are still due a second look", n))
+	}
+	return strings.Join(parts, " and ")
 }
 
 func (e *partialReview) Unwrap() error { return e.cause }
@@ -76,32 +92,76 @@ func failureReason(err error) string {
 	return "the model returned an error"
 }
 
-// unreviewedFrom lists the files of part i and every later part that a review
-// under scope would have looked at: what a review that failed in part i did not
-// reach. A file split over several parts is listed whole.
-func unreviewedFrom(p plan, i int, scope *reviewScope) []string {
-	var out []string
-	for _, bt := range p.batches[i:] {
-		if !scope.touches(bt) {
-			continue
+// noTimeLeft reports whether a pass failed with err because the review can't go
+// on now: its time is up, or the model's usage limit is reached. The pass is
+// then left for the follow-up review. After any other failure, asking again
+// may well fail the same way, so the part makes do with the passes it had.
+func noTimeLeft(ctx context.Context, err error) bool { return ctx.Err() != nil || isPause(err) }
+
+// leave records the files of parts as still to do: unreviewed, or if first is
+// false or all the part needed was its second look, due that look. Of a
+// re-review's parts, only the files it set out to review count: the others
+// that share a part with them were reviewed before, and the follow-up would
+// take them for new. A file split over several parts is listed whole, and once.
+func (ps *reviewPass) leave(p plan, scope *reviewScope, first bool, parts ...int) {
+	for _, i := range parts {
+		bt := p.batches[i]
+		list := &ps.secondLook
+		if first && !scope.secondLook(bt) {
+			list = &ps.unreviewed
 		}
 		for _, path := range bt.paths {
-			if !slices.Contains(out, path) {
-				out = append(out, path)
+			if scope.has(path) && !slices.Contains(*list, path) {
+				*list = append(*list, path)
 			}
 		}
 	}
-	return out
 }
 
 // commonUnreviewed is what no model reviewed: the files every one of the failed
 // passes left out. A file any of them reviewed is reviewed.
 func commonUnreviewed(passes []reviewPass) []string {
+	return leftByAll(passes, func(ps reviewPass) []string { return ps.unreviewed })
+}
+
+// commonSecondLook is what no model is done with, though at least one looked at
+// it: the files due a second look from every one of the passes that reached them.
+func commonSecondLook(passes []reviewPass) []string {
+	unreviewed := commonUnreviewed(passes)
+	left := leftByAll(passes, func(ps reviewPass) []string { return slices.Concat(ps.secondLook, ps.unreviewed) })
+	return slices.DeleteFunc(left, func(path string) bool { return slices.Contains(unreviewed, path) })
+}
+
+// leftByAll is the files that are in every pass's list, each once.
+func leftByAll(passes []reviewPass, list func(reviewPass) []string) []string {
+	if len(passes) == 0 {
+		return nil
+	}
 	var out []string
-	for _, path := range passes[0].unreviewed {
-		if !slices.ContainsFunc(passes[1:], func(ps reviewPass) bool { return !slices.Contains(ps.unreviewed, path) }) {
+	for _, path := range list(passes[0]) {
+		if !slices.Contains(out, path) &&
+			!slices.ContainsFunc(passes[1:], func(ps reviewPass) bool { return !slices.Contains(list(ps), path) }) {
 			out = append(out, path)
 		}
 	}
 	return out
+}
+
+// reviewedFiles counts the files a review under scope reviewed: those it set
+// out to, in the parts it looked at, less the ones it did not reach.
+func reviewedFiles(p plan, scope *reviewScope, unreviewed []string) int {
+	seen := map[string]bool{}
+	for _, bt := range p.batches {
+		if scope.touches(bt) {
+			for _, path := range bt.paths {
+				if scope.has(path) {
+					seen[path] = true
+				}
+			}
+		}
+	}
+	for _, path := range unreviewed {
+		delete(seen, path)
+	}
+	return len(seen)
 }

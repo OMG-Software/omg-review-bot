@@ -109,7 +109,10 @@ type job struct {
 	// account a manual review was requested for: if the PR's name and
 	// number pass to another account first, it isn't reviewed there.
 	account int64
-	tries   int // policy reads failed so far (manual reviews; see retryForced)
+	// was is the PR as it was when a manual review was requested, to put back
+	// if the request is forgotten (see dropRepoReviews).
+	was   *store.PR
+	tries int // policy reads failed so far (manual reviews; see retryForced)
 	// org is the account whose share of the workers the job counts against
 	// (0 = none: its PR isn't tracked). Set as a worker takes the job.
 	org int64
@@ -193,6 +196,9 @@ type Bot struct {
 	// notices holds the "Queued for review" comment of each queued review
 	// job, until the worker takes it (see queued.go).
 	notices map[string]*queuedNotice
+	// retrying holds the manual reviews (by key) to be queued again after a
+	// wait (see requeueForced).
+	retrying map[string]*forcedRetry
 	// closing holds, for each PR (prKey) whose queued review was dropped, a
 	// channel closed once that review's comment says so (see dropReview).
 	closing map[string]chan struct{}
@@ -332,6 +338,7 @@ func New(st *store.Store, dataDir string, log *slog.Logger) *Bot {
 		upgrades:        map[string]job{},
 		notices:         map[string]*queuedNotice{},
 		closing:         map[string]chan struct{}{},
+		retrying:        map[string]*forcedRetry{},
 		running:         map[string]bool{},
 		after:           map[string]job{},
 		runs:            map[string]*reviewRun{},
@@ -675,10 +682,15 @@ const (
 )
 
 func (b *Bot) push(j job) pushResult {
-	// One queued again starts over: it may have run in another account's share.
-	j.org, j.owner, j.ownerSet = j.ownOrg(), 0, false
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	return b.pushLocked(j)
+}
+
+// pushLocked is push for a caller that holds mu.
+func (b *Bot) pushLocked(j job) pushResult {
+	// One queued again starts over: it may have run in another account's share.
+	j.org, j.owner, j.ownerSet = j.ownOrg(), 0, false
 	if j.kind == jobReview && b.running[j.key()] {
 		// Until the PR's review has finished, its status may still say it's
 		// due, so an automatic review is asked for again. Queued now, it would
@@ -708,6 +720,9 @@ func (b *Bot) push(j job) pushResult {
 			b.queuedFor[j.key()] = j.org
 		}
 		if j.kind == jobReview {
+			if r := b.retrying[j.key()]; r != nil {
+				r.qn = nil // the PR's comment is this review's now
+			}
 			b.queueNotice(j)
 		}
 		return pushed
@@ -749,15 +764,15 @@ func (b *Bot) dequeue(j job) job {
 // ahead if the PR is still due once its status is up to date.
 func (b *Bot) reviewDone(j job) {
 	b.mu.Lock()
+	defer b.mu.Unlock() // in one step, so dropReview finds next somewhere
 	delete(b.running, j.key())
 	next, ok := b.after[j.key()]
 	delete(b.after, j.key())
-	b.mu.Unlock()
 	switch {
 	case !ok:
 	case next.force:
-		if b.push(next) == queueFull {
-			b.requeueForced(next, b.policyRetry)
+		if b.pushLocked(next) == queueFull {
+			b.requeueForced(next, b.policyRetry, nil)
 		}
 	default:
 		b.kickDue()
@@ -1251,7 +1266,13 @@ func (b *Bot) runJob(ctx context.Context, j job) {
 	// shutdown or the time limit.
 	jctx, cancelCause := context.WithCancelCause(ctx)
 	defer cancelCause(nil)
-	jctx, cancel := context.WithTimeout(jctx, b.jobTime(j))
+	limit := reviewLimit{start: time.Now(), each: b.jobTime(j)}
+	most := limit.each
+	if j.kind == jobReview {
+		most = limit.forParts(maxTimedParts)
+		jctx = context.WithValue(jctx, reviewLimitKey{}, limit)
+	}
+	jctx, cancel := context.WithDeadline(jctx, limit.start.Add(most))
 	defer cancel()
 	jctx = context.WithValue(jctx, waitBudgetKey{}, &waitBudget{})
 	switch j.kind {
@@ -1264,7 +1285,8 @@ func (b *Bot) runJob(ctx context.Context, j job) {
 	}
 }
 
-// jobLimit is the most time one job may take, and ownJobLimit one that runs on
+// jobLimit is the most time one job may take (a review: for each part of its
+// diff, see reviewLimit), and ownJobLimit one that runs on
 // an organization's own models: those may be as slow as their owner likes,
 // while the slot they hold is everyone's. (Variables so a test can shorten them.)
 var (
@@ -1272,7 +1294,41 @@ var (
 	ownJobLimit = 30 * time.Minute
 )
 
-// jobTime is how long j may take.
+// maxTimedParts is the most parts of a diff a review gets time for. One with
+// more leaves the rest to a follow-up review.
+const maxTimedParts = 5
+
+// reviewLimit is the time a review's job has: each, the limit of any job, for
+// every part of its diff. That's room for a part's first pass and its second
+// one. With one limit whatever the size, a review of five parts spent it on
+// the first and left the other four unread. It's only a limit: a review ends
+// when its passes are done.
+type reviewLimit struct {
+	start time.Time
+	each  time.Duration
+}
+
+type reviewLimitKey struct{}
+
+// forParts is how long a review of that many parts may take.
+func (l reviewLimit) forParts(parts int) time.Duration {
+	return l.each * time.Duration(min(max(parts, 1), maxTimedParts))
+}
+
+// reviewTime returns ctx, a review job's, for the model work of a review of
+// that many parts: it ends with the time the review has for them, less the
+// reserve for posting (see leaveReserve).
+func reviewTime(ctx context.Context, parts int) (context.Context, context.CancelFunc) {
+	stop := func() {}
+	if l, ok := ctx.Value(reviewLimitKey{}).(reviewLimit); ok {
+		ctx, stop = context.WithDeadline(ctx, l.start.Add(l.forParts(parts)))
+	}
+	ctx, cancel := leaveReserve(ctx, postReserve)
+	return ctx, func() { cancel(); stop() }
+}
+
+// jobTime is how long j may take. A review may take that long for each part of
+// its diff (see reviewLimit).
 func (b *Bot) jobTime(j job) time.Duration {
 	if own, err := b.store.OrgHasOwnModels(b.accountNow(j)); err == nil && own {
 		return ownJobLimit
@@ -1413,15 +1469,19 @@ func (b *Bot) ReviewNow(repo string, number int, accountID int64) error {
 		b.prMu.Unlock()
 		return refusal{dailyLimitError(q).Error()}
 	}
+	was := *pr
 	pr.Status = "pending"
 	pr.NotBefore = 0
 	pr.Attempts = 0
-	err = b.store.SavePR(pr)
-	b.prMu.Unlock()
-	if err != nil {
+	if err = b.store.SavePR(pr); err != nil {
+		b.prMu.Unlock()
 		return err
 	}
-	switch b.push(job{kind: jobReview, repo: repo, number: number, force: true, account: accountID, org: accountID}) {
+	// Still under prMu: a request is made either before its repository is
+	// switched off, and dropped, or after, and kept (see SetRepoEnabled).
+	res := b.push(job{kind: jobReview, repo: repo, number: number, force: true, account: accountID, org: accountID, was: &was})
+	b.prMu.Unlock()
+	switch res {
 	case alreadyQueued:
 		return refusef("a review of %s#%d is already queued", repo, number)
 	case queueFull:

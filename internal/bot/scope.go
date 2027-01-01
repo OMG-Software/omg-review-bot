@@ -3,6 +3,7 @@ package bot
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -23,6 +24,67 @@ type reviewScope struct {
 	// same commit, so there is no change since to speak of.
 	carried int
 	resumes bool
+	// Of the files carried, missed are those a partial review did not reach, and
+	// looked those it did, but had no time to look at again. A file it looked
+	// at that may have changed since is in missed: it starts over.
+	missed, looked map[string]bool
+}
+
+// carry adds to the scope the files of p that a partial review left
+// unreviewed or due a second look, and those an earlier review left out.
+func (s *reviewScope) carry(p plan, unreviewed, secondLook, left []string) {
+	s.missed, s.looked = map[string]bool{}, map[string]bool{}
+	add := func(paths []string, in map[string]bool) {
+		for _, path := range paths {
+			if _, ok := p.files[path]; !ok {
+				continue
+			}
+			if in != nil {
+				in[path] = true
+			}
+			if c, ok := s.files[path]; ok && c.whole {
+				continue
+			}
+			s.files[path] = &changedLines{whole: true}
+			s.carried++
+		}
+	}
+	add(unreviewed, s.missed)
+	if s.resumes {
+		add(secondLook, s.looked)
+	} else {
+		add(secondLook, s.missed)
+	}
+	add(left, nil)
+}
+
+// has reports whether the review set out to review anything in the file at
+// path: a re-review's parts also show files that didn't change since.
+func (s *reviewScope) has(path string) bool { return s == nil || s.files[path] != nil }
+
+// secondLook reports whether all a part needs is the second look that a partial
+// review of this commit had no time for.
+func (s *reviewScope) secondLook(bt batch) bool {
+	if s == nil {
+		return false
+	}
+	looked := false
+	for _, path := range bt.paths {
+		if _, ok := s.files[path]; !ok {
+			continue
+		}
+		if !s.looked[path] || s.missed[path] {
+			return false
+		}
+		looked = true
+	}
+	return looked
+}
+
+// unfinished reports whether a part has files that a partial review left
+// unreviewed or due a second look.
+func (s *reviewScope) unfinished(bt batch) bool {
+	return slices.ContainsFunc(bt.paths, func(path string) bool { return s.missed[path] || s.looked[path] })
 }
 
 // changedLines is what changed in one file since the last review: the

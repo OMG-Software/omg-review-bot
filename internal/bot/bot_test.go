@@ -1516,7 +1516,7 @@ func TestAllowListDoesntUninstall(t *testing.T) {
 		t.Fatal(err)
 	}
 	// An owner turned watching off for acme/web, which has an open PR.
-	if err := st.SetRepoEnabled(100, false); err != nil {
+	if _, err := st.SetRepoEnabled(100, store.AllAccounts, false); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.SavePR(&store.PR{Repo: "acme/web", Number: 7, Open: true, Status: "pending", AccountID: 500}); err != nil {
@@ -1543,7 +1543,7 @@ func TestAllowListDoesntUninstall(t *testing.T) {
 		t.Errorf("PR of an organization the allow-list skips = %+v; want it kept open", p)
 	}
 	// Nor is it touched by webhooks while it's paused.
-	if err := st.SetRepoEnabled(100, true); err != nil {
+	if _, err := st.SetRepoEnabled(100, store.AllAccounts, true); err != nil {
 		t.Fatal(err)
 	}
 	ev := &github.WebhookEvent{Action: "synchronize", Repository: &github.Repo{ID: 100, FullName: "acme/web"},
@@ -1648,7 +1648,7 @@ func TestReusedRepoName(t *testing.T) {
 	if got := b.webhookConversation(cfg, "pull_request_review_comment", ev); got != "ignored: pull request isn't tracked" {
 		t.Errorf("reply on another account's PR: %q", got)
 	}
-	if err := st.SetRepoEnabled(100, false); err != nil {
+	if _, err := st.SetRepoEnabled(100, store.AllAccounts, false); err != nil {
 		t.Fatal(err)
 	}
 	if got := b.webhookConversation(cfg, "pull_request_review_comment", ev); got != "ignored: repository isn't watched" {

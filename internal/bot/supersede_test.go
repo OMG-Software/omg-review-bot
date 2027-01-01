@@ -259,11 +259,11 @@ func TestRunsFollowAChainOfRenames(t *testing.T) {
 	b.renameRuns(store.ParkedName(1), "Org/B")
 	b.renameRuns(store.ParkedName(2), "org/c")
 
-	b.planParts(&store.PR{Repo: "org/b", Number: 1}, 4)
+	b.planLooks(&store.PR{Repo: "org/b", Number: 1}, 4)
 	if err := b.commitReview(ctxB, &store.PR{Repo: "org/b", Number: 1}); err != nil {
 		t.Fatal(err)
 	}
-	if a.committed || a.parts != 0 || !bb.committed || bb.parts != 4 {
+	if a.committed || a.looks != 0 || !bb.committed || bb.looks != 4 {
 		t.Errorf("the review of org/b reported on another: %+v, %+v", a, bb)
 	}
 	if !b.supersede(&store.PR{Repo: "org/b", Number: 1, HeadSHA: "new"}) || !superseded(ctxA) || superseded(ctxB) {

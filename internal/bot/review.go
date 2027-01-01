@@ -24,6 +24,9 @@ import (
 // closedBeforeStart is what a queued comment says once its PR has closed.
 const closedBeforeStart = "The pull request was closed before the review started."
 
+// repoOffBeforeStart is what it says once its repository is switched off.
+const repoOffBeforeStart = "The repository was turned off in the bot before the review started."
+
 var errSkip = errors.New("review skipped")
 var errAlreadyReviewed = errors.New("commit already reviewed")
 
@@ -229,11 +232,13 @@ func (b *Bot) startReview(ctx context.Context, j job, qn *queuedNotice, unsure e
 			policyErr = true
 			b.logf("warn", pr.Repo, pr.Number, "review postponed: couldn't read the organization's policy: %v", err)
 			if j.force && pr.AccountID == j.account {
-				b.retryForced(j)
+				b.retryForced(j, qn)
 			}
 		}
 	}
-	if err != nil || pr == nil || !pr.Open || pr.Status == "reviewing" || waiting || !allowedRepo(st, pr.Repo) ||
+	// Queued just as its repository was switched off (see dropRepoReviews).
+	off := err == nil && pr != nil && !force && b.reviewsOff(pr)
+	if err != nil || pr == nil || !pr.Open || pr.Status == "reviewing" || waiting || off || !allowedRepo(st, pr.Repo) ||
 		(j.force && pr.AccountID != j.account) || // the name passed to another account since it was asked for
 		(!force && (pr.Status != "pending" || !st.Review.Enabled)) {
 		// A review postponed by a policy error is queued again and edits the
@@ -251,7 +256,7 @@ func (b *Bot) startReview(ctx context.Context, j job, qn *queuedNotice, unsure e
 			((j.force && pr.AccountID == j.account) || // retryForced queues it again
 				(!j.force && pr.Status == "pending")): // enqueueDue does, once the policy reads
 		default:
-			return nil, func() { b.closeQueued(qn, notReviewedReason(st, pr, j)) }
+			return nil, func() { b.closeQueued(qn, notReviewedReason(st, pr, j, off)) }
 		}
 		return nil, func() {}
 	}
@@ -361,6 +366,9 @@ func (b *Bot) settleReview(ctx context.Context, j job, r *startedReview, fetched
 		return
 	}
 	defer b.clearInterrupted(cur)
+	// Its repository was switched off meanwhile: no further review is made on
+	// the strength of this request (see store.SetRepoEnabled).
+	force = force && cur.ForceRetry
 	closed := false
 	cur.Status = "" // leave "reviewing" so recompute can decide
 	cur.ForceRetry = false
@@ -478,13 +486,16 @@ func (b *Bot) syncHead(cur, pr *store.PR, fetched *github.PullRequest) {
 	}
 }
 
-// notReviewedReason says why a queued review didn't run, for its comment.
-func notReviewedReason(st settings.Settings, pr *store.PR, j job) string {
+// notReviewedReason says why a queued review didn't run, for its comment. off:
+// its repository is switched off.
+func notReviewedReason(st settings.Settings, pr *store.PR, j job, off bool) string {
 	switch {
 	case !pr.Open:
 		return closedBeforeStart
 	case !allowedRepo(st, pr.Repo):
 		return "The repository is paused, so it isn't reviewed."
+	case off:
+		return repoOffBeforeStart
 	case j.force && pr.AccountID != j.account:
 		return "The pull request now belongs to another organization."
 	case !st.Review.Enabled && !j.force:
@@ -494,24 +505,42 @@ func notReviewedReason(st settings.Settings, pr *store.PR, j job) string {
 }
 
 // retryForced queues a manual review again once its organization's policy
-// couldn't be read, waiting twice as long each time, up to half an hour.
-func (b *Bot) retryForced(j job) {
+// couldn't be read, waiting twice as long each time, up to half an hour. qn is
+// its queued comment.
+func (b *Bot) retryForced(j job, qn *queuedNotice) {
 	j.tries++
 	wait := b.policyRetry
 	for i := 1; i < j.tries && wait < 30*time.Minute; i++ {
 		wait *= 2
 	}
-	b.requeueForced(j, min(wait, 30*time.Minute))
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.requeueForced(j, min(wait, 30*time.Minute), qn)
 }
 
 // requeueForced queues manual review j after wait, and keeps trying while
-// the queue is full, so the request isn't dropped.
-func (b *Bot) requeueForced(j job, wait time.Duration) {
+// the queue is full, so the request isn't dropped, unless dropReview cancels
+// it. qn is the comment that still says it's queued, if any. The caller holds mu.
+func (b *Bot) requeueForced(j job, wait time.Duration, qn *queuedNotice) {
+	r := &forcedRetry{j: j, qn: qn}
+	b.retrying[j.key()] = r // in place of an earlier one: one review is enough
 	time.AfterFunc(wait, func() {
-		if b.push(j) == queueFull {
-			b.requeueForced(j, wait)
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if b.retrying[j.key()] != r {
+			return
+		}
+		delete(b.retrying, j.key())
+		if b.pushLocked(j) == queueFull {
+			b.requeueForced(j, wait, r.qn)
 		}
 	})
+}
+
+// forcedRetry is a manual review to be queued again after a wait.
+type forcedRetry struct {
+	j  job
+	qn *queuedNotice // its queued comment; nil if it has none, or a later review has it
 }
 
 // announceReview posts the review-started notice (see announceNotice).
@@ -839,10 +868,10 @@ func listOrNone(ss []string) string {
 // qn is the review's queued comment (nil if none): reviewPR claims it once it
 // can see the review through, and turns it into the review notice.
 func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, qn *queuedNotice, force bool) (reviewed *github.PullRequest, err error) {
-	// The work below gives up postReserve before the job's time ends (see
-	// leaveReserve); posting what it found uses postCtx, the job's own context.
+	// The work below gives up postReserve before the review's time ends (see
+	// reviewTime); posting what it found uses postCtx, the job's own context.
 	postCtx := ctx
-	ctx, stop := leaveReserve(ctx, postReserve)
+	ctx, stop := reviewTime(postCtx, 1) // more once it's known how many parts there are
 	defer stop()
 	app, err := b.getApp(ctx, st)
 	if err != nil {
@@ -895,7 +924,8 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 		b.storeFailed("review record", err)
 		return nil, fmt.Errorf("%w: %v", errNotRecorded, err)
 	}
-	ctx = withCallTag(ctx, callTag{kind: store.CallReview, accountID: pr.AccountID, reviewID: rec.ID})
+	tag := callTag{kind: store.CallReview, accountID: pr.AccountID, reviewID: rec.ID}
+	ctx = withCallTag(ctx, tag)
 	notice := reviewNotice{head: head, model: rec.Model, skill: sk.Name, started: time.Unix(rec.StartedAt, 0)}
 	// A re-review is any review once the bot has posted one: a stopped or failed
 	// review posted nothing, so the next is still called a review, not a re-review.
@@ -907,18 +937,18 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 	// reviewable and a push C, C is compared with A, not B.
 	//
 	// lastUnreviewed is what that review did not reach, if it was a partial
-	// one (see partialReview), and lastLeft what it left out besides: this
-	// review covers those files too.
+	// one (see partialReview), lastSecond what it had no time to look at again,
+	// and lastLeft what it left out besides: this review covers those files too.
 	//
 	// A review made against another base branch looked at another change, and
 	// one of a list of files that GitHub cut short doesn't know which it
 	// missed. So does one from before these were recorded (its BaseRef is
 	// empty). After one of those, this one covers everything: startOver.
 	var lastPosted string
-	var lastUnreviewed, lastLeft []string
+	var lastUnreviewed, lastSecond, lastLeft []string
 	startOver := false
 	if rv, err := b.store.LatestPostedReview(pr.AccountID, pr.Repo, pr.Number); err == nil && rv != nil {
-		notice.rereview, lastPosted, lastUnreviewed = true, rv.HeadSHA, rv.Unreviewed
+		notice.rereview, lastPosted, lastUnreviewed, lastSecond = true, rv.HeadSHA, rv.Unreviewed, rv.SecondLook
 		startOver = rv.BaseRef != gp.Base.Ref || slices.Contains(rv.Skipped, unlistedFiles)
 		for _, f := range rv.Skipped {
 			lastLeft = append(lastLeft, f.Path)
@@ -1111,7 +1141,7 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 	// A review of the commit a partial review left unfinished covers what it
 	// left out, though it was asked for by hand: the partial review's
 	// findings stand.
-	resuming := lastPosted == head && len(lastUnreviewed) > 0
+	resuming := lastPosted == head && len(lastUnreviewed)+len(lastSecond) > 0
 	var scope *reviewScope
 	if len(p.batches) > 0 && (!force || resuming) && lastPosted != "" && !startOver {
 		switch {
@@ -1119,7 +1149,7 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 			if scope = b.changedSince(ctx, cl, pr, lastPosted, head); scope != nil {
 				notice.since = lastPosted
 			}
-		case len(lastUnreviewed) > 0:
+		case resuming:
 			// The same commit, after a partial review: only what it left out.
 			scope = &reviewScope{since: head, files: map[string]*changedLines{}, resumes: true}
 		}
@@ -1127,16 +1157,16 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 		// what a partial one did not reach, and what was past a limit or had no
 		// diff then, or matched a pattern that is gone.
 		if scope != nil {
-			for _, path := range append(append([]string{}, lastUnreviewed...), lastLeft...) {
-				if c, ok := scope.files[path]; ok && c.whole {
-					continue
-				}
-				if _, ok := p.files[path]; ok {
-					scope.files[path] = &changedLines{whole: true}
-					scope.carried++
-				}
-			}
+			scope.carry(p, lastUnreviewed, lastSecond, lastLeft)
 		}
+	}
+	// The time a review has goes by the parts it looks at.
+	parts := touchedParts(p, scope)
+	ctx, stopWork := reviewTime(postCtx, parts)
+	defer stopWork()
+	ctx = withCallTag(ctx, tag)
+	if dl, ok := ctx.Deadline(); ok && len(p.batches) > 0 {
+		fmt.Fprintf(&raw, "time limit: %s more for %d part(s)\n\n", time.Until(dl).Round(time.Second), parts)
 	}
 	if len(p.batches) > 0 {
 		// Only when there's code to review, so a PR with nothing reviewable
@@ -1219,7 +1249,7 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 	// Each model reviews the whole diff; with several (collate), side by side.
 	passes := make([]reviewPass, len(lcs))
 	var wg sync.WaitGroup
-	b.planParts(pr, touchedParts(p, scope)*len(lcs))
+	b.planLooks(pr, dueLooks(p, scope)*len(lcs))
 	for k, lc := range lcs {
 		wg.Add(1)
 		go func() {
@@ -1265,8 +1295,17 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 	// are posted as a partial review: it has what they found, and says which
 	// files none of them reached. If between them they reached every file, it
 	// is a whole review.
+	//
+	// So is one that had no time for a second look that a part was due, unless
+	// another model is done with that part.
 	var partial *partialReview
-	if len(answered) == 0 {
+	if len(answered) > 0 {
+		whole := slices.DeleteFunc(slices.Clone(passes), func(ps reviewPass) bool { return ps.err != nil })
+		if left := commonSecondLook(whole); len(left) > 0 {
+			cause := whole[0].cut
+			partial = &partialReview{reason: failureReason(cause), cause: cause, secondLook: left}
+		}
+	} else {
 		if len(usable) == 0 {
 			return nil, failed // every model failed
 		}
@@ -1275,7 +1314,8 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 			lists = append(lists, ps.findings)
 			summaries = append(summaries, ps.summaries...)
 		}
-		if left := commonUnreviewed(usable); len(left) > 0 {
+		left, second := commonUnreviewed(usable), commonSecondLook(usable)
+		if len(left)+len(second) > 0 {
 			// What stopped the passes that are posted, not a model that
 			// finished nothing: it decides when the follow-up can run.
 			causes := make([]error, len(usable))
@@ -1286,7 +1326,7 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 			if len(causes) > 1 {
 				cause = errors.Join(causes...)
 			}
-			partial = &partialReview{reason: failureReason(cause), cause: cause, unreviewed: left}
+			partial = &partialReview{reason: failureReason(cause), cause: cause, unreviewed: left, secondLook: second}
 		}
 	}
 	rec.Model = strings.Join(answered, " + ")
@@ -1341,6 +1381,8 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 	withheld := ""
 	if event == "APPROVE" {
 		switch n := holding(p.left); {
+		case partial != nil && len(partial.unreviewed) == 0:
+			withheld = "files are still due a second look."
 		case partial != nil:
 			withheld = "files were not reviewed."
 		case github.FilesCut(files):
@@ -1364,6 +1406,11 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 	ri := reviewInfo{summary: summary, head: head, inline: inline, notes: notes, held: held, still: still, plan: p, dropped: dropped,
 		model: rec.Model, skill: sk.Name, rereview: notice.rereview, fixed: fixed,
 		round: round, maxRounds: st.Review.MaxRounds, maxComments: limit, partial: partial}
+	var notReached []string
+	if partial != nil {
+		notReached = partial.unreviewed
+	}
+	ri.files = reviewedFiles(p, scope, notReached)
 	if scope != nil {
 		if !scope.resumes {
 			ri.since = scope.since
@@ -1517,14 +1564,14 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 	if partial != nil {
 		// Still "posted": it is a review on the PR, counted as a round, and the
 		// next review counts from it. Error says why it stopped, and Unreviewed
-		// is what the next review covers.
+		// and SecondLook are what the next review covers.
 		rec.Error = "Partial review: " + partial.reason + ": " + partial.cause.Error()
-		rec.Unreviewed = partial.unreviewed
+		rec.Unreviewed, rec.SecondLook = partial.unreviewed, partial.secondLook
 	}
 	b.logf("info", pr.Repo, pr.Number, "posted review of %s (%s): %d inline comments, %d notes, %d held for the next review, %d earlier findings resolved as fixed (%d parts, %d+%d tokens)",
 		short(head), strings.ToLower(event), rec.Comments, rec.Notes, len(held)+len(ri.notes)-rec.Notes, fixed, len(p.batches), rec.PromptTokens, rec.CompletionTokens)
 	if partial != nil {
-		b.logf("warn", pr.Repo, pr.Number, "the review of %s is partial, %d file(s) not reviewed (%s): %v", short(head), len(partial.unreviewed), partial.reason, partial.cause)
+		b.logf("warn", pr.Repo, pr.Number, "the review of %s is partial, %s (%s): %v", short(head), partial.leftText("not reviewed"), partial.reason, partial.cause)
 		return gp, partial
 	}
 	return gp, nil
@@ -1689,6 +1736,10 @@ type reviewPass struct {
 	finished   int
 	said       bool
 	unreviewed []string
+	// The files of the parts that were reviewed but whose next pass there was no
+	// time for, and what that failed with. They may be set without err.
+	secondLook []string
+	cut        error
 }
 
 // usable reports whether a failed pass still has a review worth posting: a
@@ -1699,7 +1750,10 @@ func (ps reviewPass) usable() bool { return ps.err != nil && ps.finished > 0 && 
 // and again, told what's been found so far, until a pass finds nothing new
 // that would hold back approval (see passRank): one review should find
 // everything that matters, not leave it for the next push. The passes that
-// follow only lesser findings come last (see promptRank). A re-review
+// follow only lesser findings come last (see promptRank). A large part is due a
+// second pass whatever the first found (see minPasses); if the first found
+// nothing serious, that one waits until every part has had its first. One there
+// is no time for is left to the follow-up review (see partialReview). A re-review
 // (in.scope set) only looks at the parts with code changed since the last
 // review, and keeps only findings on those changes. many: other models
 // review the same diff alongside, so
@@ -1782,25 +1836,39 @@ func (b *Bot) reviewPass(ctx context.Context, st settings.Settings, pr *store.PR
 		return fresh, serious
 	}
 	summarized := map[int]bool{} // a part's summary is the first a pass gives
-	// look runs part i's passes, from pass on, until one finds nothing new. A
-	// pass whose only news is lesser findings also ends it, with the pass to go
-	// on with in later: that one is left for when everything else is done (see
-	// promptRank). last: this is then, so the part goes on while there is any
-	// news. err is what a pass failed with.
-	look := func(i, pass int, last bool) (later int, err error) {
+	several := touchedParts(p, in.scope) > 1
+	// A push lets the review finish once half the looks its parts are due are
+	// done (see pastHalf). toCome is how many of each part's are not counted yet.
+	toCome := make([]int, len(p.batches))
+	for i, bt := range p.batches {
+		toCome[i] = partLooks(bt, in.scope)
+	}
+	counted := func(i, n int) {
+		n = min(n, toCome[i])
+		toCome[i] -= n
+		b.looksDone(pr, n)
+	}
+	// look runs part i's passes, from pass on, until one finds nothing new. Two
+	// things end it sooner, with the pass to go on with in next. A first pass
+	// that finds nothing serious, when a second is due anyway (due is true):
+	// that one waits until every part has had its first. And a pass whose only
+	// news is lesser findings: the one after it is left for when everything else
+	// is done (see promptRank). last: this is then, so the part goes on while
+	// there is any news. err is what a pass failed with, and next that pass.
+	look := func(i, pass int, last bool) (next int, due bool, err error) {
 		bt := p.batches[i]
 		inPart := map[string]bool{}
 		for _, path := range bt.paths {
 			inPart[path] = true
 		}
-		whole := touchedParts(p, in.scope) == 1
+		start := pass
 		for ; pass <= maxFindPasses; pass++ {
 			label := fmt.Sprintf("part %d/%d, pass %d", i+1, len(p.batches), pass)
 			switch {
 			case many:
 				label = lc.Label() + ", " + label
-			case last && len(p.batches) > 1:
-				// Every part is done: this one isn't shown as the one the
+			case start > 1 && len(p.batches) > 1:
+				// Every part had its first pass: this one isn't shown as the one the
 				// review has got to, with those after it still waiting.
 				b.setStep(ctx, pr, doneParts(p, len(all), fmt.Sprintf("Looking again at part %d of %d", i+1, len(p.batches))),
 					"Reviewing %s#%d (%s)", pr.Repo, pr.Number, label)
@@ -1824,9 +1892,9 @@ func (b *Bot) reviewPass(ctx context.Context, st settings.Settings, pr *store.PR
 			if err != nil {
 				if pass > 1 {
 					// What earlier passes found still stands.
-					b.logf("warn", pr.Repo, pr.Number, "review pass %d of part %d/%d by %s failed, so the part ends there: %v", pass, i+1, len(p.batches), lc.Label(), err)
+					b.logf("warn", pr.Repo, pr.Number, "review pass %d of part %d/%d by %s failed, so the part's passes end there: %v", pass, i+1, len(p.batches), lc.Label(), err)
 				}
-				return 0, err
+				return pass, false, err
 			}
 			if s := strings.TrimSpace(out.Summary); s != "" {
 				said = true
@@ -1834,27 +1902,60 @@ func (b *Bot) reviewPass(ctx context.Context, st settings.Settings, pr *store.PR
 					ps.summaries, summarized[i] = append(ps.summaries, s), true
 				}
 			}
-			if pass == 1 {
+			if pass == firstPass(bt, in.scope) {
 				ps.finished++
-				if whole {
-					// The only part has no later one to count: its first pass
-					// is the review, and the rest look again.
-					b.partDone(pr)
-				}
 			}
+			counted(i, 1)
 			fresh, serious := take(out, false)
 			switch {
+			case serious > 0:
 			case pass < minPasses(bt, in.scope):
+				if several {
+					return pass + 1, true, nil
+				}
 			case fresh == 0:
-				return 0, nil
-			case serious == 0 && !last && pass < maxFindPasses:
-				return pass + 1, nil
+				return 0, false, nil
+			case !last && pass < maxFindPasses:
+				return pass + 1, false, nil
 			}
 		}
-		return 0, nil
+		return 0, false, nil
 	}
 	type repeat struct{ part, pass int }
+	var owed []repeat  // the second passes due, left until every part had its first
 	var later []repeat // the passes left for the end, by part
+	// putOff leaves the next pass of parts to the follow-up review.
+	putOff := func(err error, parts ...repeat) {
+		for _, r := range parts {
+			ps.leave(p, in.scope, false, r.part)
+			fmt.Fprintf(&raw, "part %d/%d: pass %d is left for the follow-up review: %v\n\n", r.part+1, len(p.batches), r.pass, err)
+		}
+		if len(parts) > 0 && ps.cut == nil {
+			ps.cut = err
+		}
+	}
+	// lookAgain makes the second passes that are due. With stop set, the first
+	// that fails is the last tried, and the rest are put off.
+	lookAgain := func(stop bool) {
+		for k, r := range owed {
+			if err := ctx.Err(); err != nil {
+				putOff(err, owed[k:]...)
+				return
+			}
+			next, _, err := look(r.part, r.pass, false)
+			switch {
+			case err != nil && (stop || isPause(err)):
+				putOff(err, append([]repeat{{r.part, next}}, owed[k+1:]...)...)
+				return
+			case err != nil && noTimeLeft(ctx, err):
+				putOff(err, repeat{r.part, next})
+				continue
+			case err == nil && next > 0:
+				later = append(later, repeat{r.part, next})
+			}
+			counted(r.part, toCome[r.part]) // one that failed isn't made again
+		}
+	}
 	// lookLater runs them. Nothing waits for them, so if the time is up they
 	// are left out; and with stop set, the first that fails is the last tried.
 	lookLater := func(stop bool) {
@@ -1863,38 +1964,56 @@ func (b *Bot) reviewPass(ctx context.Context, st settings.Settings, pr *store.PR
 				fmt.Fprintf(&raw, "no time left for another look at %d part(s) whose last pass found only lesser issues\n\n", len(later)-k)
 				return
 			}
-			if _, err := look(r.part, r.pass, true); err != nil && stop {
+			if _, _, err := look(r.part, r.pass, true); err != nil && stop {
 				return
 			}
 		}
 	}
+	// Parts nobody has looked at go before those that only need another look.
+	var queue, again []int
 	for i, bt := range p.batches {
-		if !in.scope.touches(bt) {
+		switch {
+		case !in.scope.touches(bt):
 			fmt.Fprintf(&raw, "===== part %d/%d: unchanged since %s, so not reviewed again =====\n\n", i+1, len(p.batches), short(in.scope.since))
-			continue
+		case in.scope.secondLook(bt):
+			again = append(again, i)
+		default:
+			queue = append(queue, i)
 		}
+	}
+	queue = append(queue, again...)
+	for k, i := range queue {
 		reviewed = true
 		finished := ps.finished
-		pass, err := look(i, 1, false)
+		next, due, err := look(i, firstPass(p.batches[i], in.scope), false)
 		if ps.finished == finished { // its first pass failed
 			ps.err = fmt.Errorf("model (part %d/%d): %w", i+1, len(p.batches), err)
-			ps.unreviewed = unreviewedFrom(p, i, in.scope)
+			ps.leave(p, in.scope, true, queue[k:]...)
 			// The parts before it still get the looks they were promised,
 			// while the model answers. Not with several models: the others
 			// are waited for, and one that failed is dropped if any finished.
-			if !many && !isPause(err) {
+			if many || isPause(err) {
+				putOff(err, owed...)
+			} else {
+				lookAgain(true)
 				lookLater(true)
 			}
 			ps.said = said
 			return ps
 		}
-		if pass > 0 {
-			later = append(later, repeat{i, pass})
+		switch {
+		case err != nil && noTimeLeft(ctx, err):
+			putOff(err, repeat{i, next})
+		case err != nil: // the part makes do with the passes it had
+		case due:
+			owed = append(owed, repeat{i, next})
+			continue // it isn't done yet
+		case next > 0:
+			later = append(later, repeat{i, next})
 		}
-		if touchedParts(p, in.scope) > 1 {
-			b.partDone(pr) // an only part was counted after its first pass
-		}
+		counted(i, toCome[i])
 	}
+	lookAgain(false)
 	// Each part had its own review, by a model that saw only that part. What
 	// no part shows, the problems between them, is looked for here.
 	if ps.err == nil && reviewed && in.scope == nil && len(p.batches) > 1 && in.rt.on() {
@@ -2107,9 +2226,19 @@ const secondLookChars = 40_000
 
 // deepLook says whether a part gets the deep look (see secondLookChars). A
 // re-review only keeps findings on what changed since the last one, so it
-// never does: the code it didn't change had its look in the first review.
+// doesn't: the code it didn't change had its look in the first review. Unless
+// that one was partial, and did not get to it.
 func deepLook(bt batch, scope *reviewScope) bool {
-	return scope == nil && len(bt.text) >= secondLookChars
+	return len(bt.text) >= secondLookChars && (scope == nil || scope.unfinished(bt))
+}
+
+// firstPass is the number of the first pass a review makes over a part: 2 if a
+// partial review made the first, and had no time for the second.
+func firstPass(bt batch, scope *reviewScope) int {
+	if scope.secondLook(bt) {
+		return 2
+	}
+	return 1
 }
 
 // minPasses is how many passes a part gets even when the first finds nothing.
@@ -2118,6 +2247,24 @@ func minPasses(bt batch, scope *reviewScope) int {
 		return 2
 	}
 	return 1
+}
+
+// partLooks is how many of those passes this review has to make over a part:
+// one less if a partial review made the first. It makes at least one, also over
+// a small part, whose next pass is due only for what the first one found.
+func partLooks(bt batch, scope *reviewScope) int {
+	return max(minPasses(bt, scope)-firstPass(bt, scope)+1, 1)
+}
+
+// dueLooks is how many looks the parts a review covers are due between them.
+func dueLooks(p plan, scope *reviewScope) int {
+	n := 0
+	for _, bt := range p.batches {
+		if scope.touches(bt) {
+			n += partLooks(bt, scope)
+		}
+	}
+	return n
 }
 
 // passHeader opens a pass's output in the review's raw log. It says how long

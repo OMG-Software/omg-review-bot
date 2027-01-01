@@ -385,8 +385,10 @@ time; its others wait for one of its own to finish, even when no other org has w
 share in the same section. If the bot only serves one org, set it to 100% so every slot is used.
 An org at its limit gets no other slot, whatever its jobs' priorities. Of the others' waiting jobs, a slot
 that comes free goes to the one with the highest [priority](#repository-priority), then to
-the org with the fewest jobs running, and between equals to the job queued first. A job may take 45
-minutes, or 30 on an org's own models.
+the org with the fewest jobs running, and between equals to the job queued first. A reply check
+may hold its slot for 45 minutes, or 30 on an org's own models. A review may take that long for each
+part of its diff (up to about 120,000 characters), for up to five parts: a very large PR can hold a
+slot for up to 3 hours 45 minutes, or 2 hours 30 minutes. Most reviews end long before their limit.
 
 <a id="repository-priority"></a>
 **Repository priority.** Each repo has a priority from 1 to 10, where 10 is the highest; it's 3
@@ -679,7 +681,10 @@ event checks it for replies, so polling only catches anything missed.
    in their *wait after push* aren't in the queue yet. When a PR is merged or closed, its queued
    review is dropped as soon as the bot hears of it (from a webhook, or the next poll), and its
    "Queued for review" comment says so. A review already running finishes, and a queued reply check
-   still runs. A PR's own
+   still runs. Turning a repo off under **Repositories** does the same for all its PRs at once,
+   including reviews asked for by hand, and a running review that fails isn't tried again while the
+   repo is off. Turn it on again and the PRs still due a review are queued
+   again, but a request made by hand isn't remembered. A PR's own
    page shows a progress card while the bot has work for it: `Queued` while it waits for a slot, then
    what the bot is doing, how long that step and the whole job have taken, and, in a review, a cell
    for each part of the diff (done, being reviewed, waiting; up to 24 parts, past which the part is
@@ -750,7 +755,10 @@ event checks it for replies, so polling only catches anything missed.
    waits until every part has been reviewed and the two passes described below are done: such a pass seldom finds a serious problem, so in a review
    that runs out of time it's the one to go without, not a part nobody has looked at. A part with about 40,000
    characters of diff or more (roughly 800 changed lines) gets a deeper look: it always gets a
-   second pass, even when the first found nothing, and its repeat passes say so and point the model
+   second pass, even when the first found nothing. If the first found nothing serious, the second
+   comes once every part has had its first, so a slow model doesn't spend the review's time on one
+   part while nobody has looked at the others. If there's no time left for it, the follow-up
+   review makes it (see *partial review* below). The part's repeat passes say so and point the model
    at the defects a first read skips (what a failed or interrupted step leaves behind, saved
    results used after the access behind them was withdrawn, sibling entry points that skip a
    check, empty and boundary cases, docs that overstate), with its tools, function by function.
@@ -846,18 +854,23 @@ event checks it for replies, so polling only catches anything missed.
    isn't a failure: the account is paused, the PR stays `pending` with no attempt counted, and the
    review runs when the pause ends. Replies and answers to mentions wait for it too, but a
    request for a review in the PR is acted on at once (the review it queues waits). A review that fails after at
-   least one part finished is not thrown away. The job's time can run out, the model can
+   least one part finished is not thrown away. Its time can run out (45 minutes for each part of
+   the diff it looks at, or 30 on an org's own models, up to five parts' worth; it ends sooner if it's done
+   sooner), the model can
    refuse a request (a rate limit, say), or its reply can be invalid. The bot then posts a
    **partial review**: the findings of the parts that finished, never an approval (it is a
    comment, or a change request if the findings call for one). Its body says it is partial,
    why it stopped, and lists the files it did not review, and the notice comment says the
    same. A part that finished its first pass counts as finished, as it does when a later pass
-   of that part fails. A failure in the cross-part pass doesn't make a review partial, because
+   of that part fails. But if the time or a usage limit ran out before a pass that a part was still due
+   (a large part's second, or the one after a P1, P2 or P3), the review is partial too: it says how
+   many files are due a second look, doesn't approve, and the follow-up makes that pass. A failure in the cross-part pass doesn't make a review partial, because
    no file is left out. A push that stops a review still posts nothing. A partial review is
    not a failed attempt and doesn't put the PR in `error`: the PR stays `pending`, and
    a follow-up review starts after 5 minutes, or when the account's pause ends if a usage
    limit stopped it. The follow-up covers the files the partial
-   review did not reach, whole, on the same commit or on a later one (on a later one it also
+   review did not reach, whole (a large part gets both its passes), and then those still due a second
+   look, on the same commit or on a later one (on a later one it also
    covers the code changed since the partial review). Its findings are checked against the
    comments the bot already posted, so the partial review's findings aren't posted again. If
    the follow-up is partial too, the next one covers what is still left. A partial review
@@ -869,12 +882,13 @@ event checks it for replies, so polling only catches anything missed.
    PR is already queued turns that queued review into the manual one, so the request isn't lost,
    and a manual review that has to wait (for example, when its org's settings can't be read) keeps
    its place even if the queue is full when it's retried. A PR never has two reviews running: a
-   push while one is under way stops it only if it has done less than half of its parts, and
+   push while one is under way stops it only if it has done less than half of its looks, and
    nothing is posted for the old commit (the review notice says so and names the new commit, and
-   it isn't counted as a failure). A review of one part counts as half done once its first pass
-   ends. The replacement review waits the full *Wait after push* delay from the push that
+   it isn't counted as a failure). The looks are the passes its parts are sure to
+   get: one each, or two for a large part. So a review that has looked at every part once is
+   never stopped. The replacement review waits the full *Wait after push* delay from the push that
    stopped the old one, and a later push restarts the wait. A review someone
-   asked for by hand stays asked for. A review that has done half of its parts or more is
+   asked for by hand stays asked for. A review that has done half of its looks or more is
    not stopped: it finishes and posts, naming the commit it reviewed, and its notice says what
    was pushed meanwhile and that it covers the old commit only. The new commit is then
    reviewed as a re-review from that commit, after the *Wait after push* delay. A review that has
@@ -907,7 +921,8 @@ event checks it for replies, so polling only catches anything missed.
    PRs are let through automatically, those of the repos with the highest priority first and then the
    longest held, only as many as there's room for. A
    place freed for a held PR is kept for it until its review starts, so **Review now** on another
-   PR can't take it, and a PR held again keeps its place in line.
+   PR can't take it, and a PR held again keeps its place in line. While a repo is turned off, its
+   held PRs stay held, except where someone asked for the review after that.
    Replies in the bot's review threads go on as usual. Only an administrator can change an org's
    limit, under **Organizations → *org* → Settings → Daily review limit** (1 to 100,000, or back
    to the default). Raising it lets held PRs through as soon as it's saved.
@@ -929,7 +944,7 @@ filters their rows as you type.
 | `skipped` | Has a skip label, or automatic reviews were stopped on its page |
 | `error` | Review failed 3 times; see the PR page for the error |
 | `limit` | The bot has posted as many reviews as *Most reviews per PR* allows; new pushes aren't reviewed until the limit is raised or someone clicks **Review now** |
-| `daily` | The org has had its daily review limit; the PR is reviewed automatically once there's room |
+| `daily` | The org has had its daily review limit; the PR is reviewed automatically once there's room (not while its repo is turned off, unless someone asked for the review after that) |
 | `closed` | Closed or merged |
 
 **Conversations.** When someone replies in a thread the bot started, the bot answers in that
