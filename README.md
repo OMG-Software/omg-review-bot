@@ -678,7 +678,10 @@ event checks it for replies, so polling only catches anything missed.
    in their *wait after push* aren't in the queue yet. When a PR is merged or closed, its queued
    review is dropped as soon as the bot hears of it (from a webhook, or the next poll), and its
    "Queued for review" comment says so. A review already running finishes, and a queued reply check
-   still runs. A PR's own
+   still runs. Turning a repo off under **Repositories** does the same for all its PRs at once,
+   including reviews asked for by hand, and a running review that fails isn't tried again while the
+   repo is off. Turn it on again and the PRs still due a review are queued
+   again, but a request made by hand isn't remembered. A PR's own
    page shows a progress card while the bot has work for it: `Queued` while it waits for a slot, then
    what the bot is doing, how long that step and the whole job have taken, and, in a review, a cell
    for each part of the diff (done, being reviewed, waiting; up to 24 parts, past which the part is
@@ -915,7 +918,8 @@ event checks it for replies, so polling only catches anything missed.
    PRs are let through automatically, those of the repos with the highest priority first and then the
    longest held, only as many as there's room for. A
    place freed for a held PR is kept for it until its review starts, so **Review now** on another
-   PR can't take it, and a PR held again keeps its place in line.
+   PR can't take it, and a PR held again keeps its place in line. While a repo is turned off, its
+   held PRs stay held, except where someone asked for the review after that.
    Replies in the bot's review threads go on as usual. Only an administrator can change an org's
    limit, under **Organizations → *org* → Settings → Daily review limit** (1 to 100,000, or back
    to the default). Raising it lets held PRs through as soon as it's saved.
@@ -932,7 +936,7 @@ event checks it for replies, so polling only catches anything missed.
 | `skipped` | Has a skip label, or automatic reviews were stopped on its page |
 | `error` | Review failed 3 times; see the PR page for the error |
 | `limit` | The bot has posted as many reviews as *Most reviews per PR* allows; new pushes aren't reviewed until the limit is raised or someone clicks **Review now** |
-| `daily` | The org has had its daily review limit; the PR is reviewed automatically once there's room |
+| `daily` | The org has had its daily review limit; the PR is reviewed automatically once there's room (not while its repo is turned off, unless someone asked for the review after that) |
 | `closed` | Closed or merged |
 
 **Conversations.** When someone replies in a thread the bot started, the bot answers in that

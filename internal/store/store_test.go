@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1113,5 +1114,137 @@ func TestSetAll(t *testing.T) {
 	n, _, _ := s.Get("n")
 	if a != "4" || n != "2" {
 		t.Errorf("after two increments: a = %q, n = %q", a, n)
+	}
+}
+
+// TestRepoOffNotDue: PRs of a repository that's switched off aren't due a
+// review, and take no place of the daily limit, unless someone asked for it.
+// Another account's repository of that name doesn't count.
+func TestRepoOffNotDue(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	for id, r := range map[int64]RepoTarget{1: {FullName: "a/off", AccountID: 1}, 2: {FullName: "a/on", AccountID: 1}, 3: {FullName: "a/moved", AccountID: 2}} {
+		if err := st.UpsertRepo(id, 10, r.AccountID, r.FullName, r.FullName == "a/on"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now := time.Now().Unix()
+	for i, p := range []PR{
+		{Repo: "a/off", Status: "pending"},
+		{Repo: "a/off", Status: "pending", HeldAt: now},
+		{Repo: "a/off", Status: "pending", ForceRetry: true},
+		{Repo: "a/off", Status: "pending", NotBefore: now + 600},
+		{Repo: "a/off", Status: "daily"},
+		{Repo: "a/off", Status: "daily", ForceRetry: true},
+		{Repo: "a/on", Status: "pending"},
+		{Repo: "a/on", Status: "daily"},
+		{Repo: "a/moved", Status: "pending"},
+	} {
+		p.Number, p.AccountID, p.Open = i+1, 1, true
+		if err := st.SavePR(&p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	numbers := func(prs []PR, err error) string {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []int
+		for _, p := range prs {
+			out = append(out, p.Number)
+		}
+		slices.Sort(out)
+		return fmt.Sprint(out)
+	}
+	if got := numbers(st.DuePRs(now)); got != "[3 7 9]" {
+		t.Errorf("due = %s", got)
+	}
+	if got := numbers(st.DailyCappedPRs()); got != "[6 8]" {
+		t.Errorf("held = %s", got)
+	}
+	if got := st.NextDue(now); got != 0 {
+		t.Errorf("next due at %d, want none", got)
+	}
+	if u, err := st.DailyReviewUsage(1, now-3600, now); err != nil || u != (DailyUsage{Due: 3}) {
+		t.Errorf("usage = %+v, %v", u, err)
+	}
+	for name, want := range map[string]bool{"a/off": true, "a/on": false, "a/moved": false, "a/unknown": false} {
+		if off, err := st.RepoOff(name, 1); err != nil || off != want {
+			t.Errorf("RepoOff(%s) = %v, %v", name, off, err)
+		}
+	}
+}
+
+// TestSetReposEnabled: an account switches only its own repositories, and
+// switching one off forgets, in the same step, the reviews asked for by hand.
+func TestSetReposEnabled(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	for id, r := range map[int64]RepoTarget{1: {FullName: "a/one", AccountID: 1}, 2: {FullName: "a/two", AccountID: 1}, 3: {FullName: "b/one", AccountID: 2}} {
+		if err := st.UpsertRepo(id, 10, r.AccountID, r.FullName, true); err != nil {
+			t.Fatal(err)
+		}
+		for n, status := range []string{"pending", "daily", "reviewing"} {
+			if err := st.SavePR(&PR{Repo: r.FullName, Number: n, AccountID: r.AccountID, Open: true, Status: status, ForceRetry: true, HeldAt: 5}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	// state is which repositories are on, and how many requests each has left.
+	state := func() string {
+		t.Helper()
+		out := ""
+		for id := int64(1); id <= 3; id++ {
+			r, err := st.GetRepo(id)
+			if err != nil || r == nil {
+				t.Fatal(r, err)
+			}
+			prs, err := st.OpenPRs(r.FullName)
+			if err != nil {
+				t.Fatal(err)
+			}
+			forced := 0
+			for _, p := range prs {
+				forced += b2i(p.ForceRetry)
+				if kept := p.ForceRetry || p.Status != "pending"; (p.HeldAt == 5) != kept {
+					t.Errorf("%s %s held at %d", p.Repo, p.Status, p.HeldAt)
+				}
+			}
+			out += fmt.Sprintf("%v/%d ", r.Enabled, forced)
+		}
+		return out
+	}
+	for _, bad := range [][2]int64{{3, 1}, {0, AllAccounts}, {99, 1}} { // another account's; none
+		if r, err := st.SetRepoEnabled(bad[0], bad[1], false); err != nil || r != nil {
+			t.Errorf("switched repository %d of account %d: %+v, %v", bad[0], bad[1], r, err)
+		}
+	}
+	if got := state(); got != "true/3 true/3 true/3 " {
+		t.Fatalf("state = %s", got)
+	}
+	if r, err := st.SetRepoEnabled(1, 1, false); err != nil || r == nil || r.FullName != "a/one" || r.Enabled {
+		t.Errorf("switched %+v, %v", r, err)
+	}
+	if got := state(); got != "false/0 true/3 true/3 " {
+		t.Errorf("state = %s", got)
+	}
+	if rs, err := st.SetAllReposEnabled(1, false); err != nil || len(rs) != 2 {
+		t.Errorf("switched %+v, %v", rs, err)
+	}
+	if got := state(); got != "false/0 false/0 true/3 " {
+		t.Errorf("state = %s", got)
+	}
+	if rs, err := st.SetAllReposEnabled(AllAccounts, true); err != nil || len(rs) != 3 {
+		t.Errorf("switched %+v, %v", rs, err)
+	}
+	if got := state(); got != "true/0 true/0 true/3 " {
+		t.Errorf("state = %s", got)
 	}
 }

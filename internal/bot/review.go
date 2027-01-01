@@ -24,6 +24,9 @@ import (
 // closedBeforeStart is what a queued comment says once its PR has closed.
 const closedBeforeStart = "The pull request was closed before the review started."
 
+// repoOffBeforeStart is what it says once its repository is switched off.
+const repoOffBeforeStart = "The repository was turned off in the bot before the review started."
+
 var errSkip = errors.New("review skipped")
 var errAlreadyReviewed = errors.New("commit already reviewed")
 
@@ -229,11 +232,13 @@ func (b *Bot) startReview(ctx context.Context, j job, qn *queuedNotice, unsure e
 			policyErr = true
 			b.logf("warn", pr.Repo, pr.Number, "review postponed: couldn't read the organization's policy: %v", err)
 			if j.force && pr.AccountID == j.account {
-				b.retryForced(j)
+				b.retryForced(j, qn)
 			}
 		}
 	}
-	if err != nil || pr == nil || !pr.Open || pr.Status == "reviewing" || waiting || !allowedRepo(st, pr.Repo) ||
+	// Queued just as its repository was switched off (see dropRepoReviews).
+	off := err == nil && pr != nil && !force && b.reviewsOff(pr)
+	if err != nil || pr == nil || !pr.Open || pr.Status == "reviewing" || waiting || off || !allowedRepo(st, pr.Repo) ||
 		(j.force && pr.AccountID != j.account) || // the name passed to another account since it was asked for
 		(!force && (pr.Status != "pending" || !st.Review.Enabled)) {
 		// A review postponed by a policy error is queued again and edits the
@@ -251,7 +256,7 @@ func (b *Bot) startReview(ctx context.Context, j job, qn *queuedNotice, unsure e
 			((j.force && pr.AccountID == j.account) || // retryForced queues it again
 				(!j.force && pr.Status == "pending")): // enqueueDue does, once the policy reads
 		default:
-			return nil, func() { b.closeQueued(qn, notReviewedReason(st, pr, j)) }
+			return nil, func() { b.closeQueued(qn, notReviewedReason(st, pr, j, off)) }
 		}
 		return nil, func() {}
 	}
@@ -361,6 +366,9 @@ func (b *Bot) settleReview(ctx context.Context, j job, r *startedReview, fetched
 		return
 	}
 	defer b.clearInterrupted(cur)
+	// Its repository was switched off meanwhile: no further review is made on
+	// the strength of this request (see store.SetRepoEnabled).
+	force = force && cur.ForceRetry
 	closed := false
 	cur.Status = "" // leave "reviewing" so recompute can decide
 	cur.ForceRetry = false
@@ -478,13 +486,16 @@ func (b *Bot) syncHead(cur, pr *store.PR, fetched *github.PullRequest) {
 	}
 }
 
-// notReviewedReason says why a queued review didn't run, for its comment.
-func notReviewedReason(st settings.Settings, pr *store.PR, j job) string {
+// notReviewedReason says why a queued review didn't run, for its comment. off:
+// its repository is switched off.
+func notReviewedReason(st settings.Settings, pr *store.PR, j job, off bool) string {
 	switch {
 	case !pr.Open:
 		return closedBeforeStart
 	case !allowedRepo(st, pr.Repo):
 		return "The repository is paused, so it isn't reviewed."
+	case off:
+		return repoOffBeforeStart
 	case j.force && pr.AccountID != j.account:
 		return "The pull request now belongs to another organization."
 	case !st.Review.Enabled && !j.force:
@@ -494,24 +505,42 @@ func notReviewedReason(st settings.Settings, pr *store.PR, j job) string {
 }
 
 // retryForced queues a manual review again once its organization's policy
-// couldn't be read, waiting twice as long each time, up to half an hour.
-func (b *Bot) retryForced(j job) {
+// couldn't be read, waiting twice as long each time, up to half an hour. qn is
+// its queued comment.
+func (b *Bot) retryForced(j job, qn *queuedNotice) {
 	j.tries++
 	wait := b.policyRetry
 	for i := 1; i < j.tries && wait < 30*time.Minute; i++ {
 		wait *= 2
 	}
-	b.requeueForced(j, min(wait, 30*time.Minute))
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.requeueForced(j, min(wait, 30*time.Minute), qn)
 }
 
 // requeueForced queues manual review j after wait, and keeps trying while
-// the queue is full, so the request isn't dropped.
-func (b *Bot) requeueForced(j job, wait time.Duration) {
+// the queue is full, so the request isn't dropped, unless dropReview cancels
+// it. qn is the comment that still says it's queued, if any. The caller holds mu.
+func (b *Bot) requeueForced(j job, wait time.Duration, qn *queuedNotice) {
+	r := &forcedRetry{j: j, qn: qn}
+	b.retrying[j.key()] = r // in place of an earlier one: one review is enough
 	time.AfterFunc(wait, func() {
-		if b.push(j) == queueFull {
-			b.requeueForced(j, wait)
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if b.retrying[j.key()] != r {
+			return
+		}
+		delete(b.retrying, j.key())
+		if b.pushLocked(j) == queueFull {
+			b.requeueForced(j, wait, r.qn)
 		}
 	})
+}
+
+// forcedRetry is a manual review to be queued again after a wait.
+type forcedRetry struct {
+	j  job
+	qn *queuedNotice // its queued comment; nil if it has none, or a later review has it
 }
 
 // announceReview posts the review-started notice (see announceNotice).

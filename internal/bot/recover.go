@@ -402,7 +402,7 @@ func (b *Bot) settleEnded(pr *store.PR) bool {
 			pr.Open, pr.GHUpdatedAt = false, end.GHUpdatedAt
 		}
 		moved := rebased || end.HeadSHA != pr.HeadSHA
-		pr.Status, pr.LastError, pr.NotBefore, pr.ForceRetry = end.Status, end.LastError, max(end.NotBefore, pr.NotBefore), end.ForceRetry
+		pr.Status, pr.LastError, pr.NotBefore, pr.ForceRetry = end.Status, end.LastError, max(end.NotBefore, pr.NotBefore), end.ForceRetry && pr.ForceRetry
 		if moved || !pr.Open {
 			pr.Status = ""
 		}

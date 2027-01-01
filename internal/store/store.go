@@ -299,6 +299,12 @@ DROP VIEW IF EXISTS pulls_v;
 CREATE VIEW pulls_v AS SELECT repo, number, installation_id, title, author, url, base_ref, head_ref, draft, open, labels,
   head_sha, reviewed_sha, attempt_sha, attempts, gh_updated_at, comments_seen, status, last_error, skip,
   not_before, tracked_at, updated_at, account_id, force_retry, held_at, review_after FROM pulls;
+-- The PRs that may be reviewed once they're pending: automatically, unless
+-- that's stopped for the PR or its repository is switched off, or because
+-- someone asked.
+DROP VIEW IF EXISTS wanted_v;
+CREATE VIEW wanted_v AS SELECT * FROM pulls_v WHERE force_retry=1
+  OR (skip=0 AND (repo, account_id) NOT IN (SELECT full_name, account_id FROM repos WHERE enabled=0));
 DROP VIEW IF EXISTS reviews_v;
 CREATE VIEW reviews_v AS SELECT id, repo, number, head_sha, gh_review_id, url, summary, comments, notes, model, skill,
   status, error, raw, batches, prompt_tokens, completion_tokens, started_at, finished_at,
@@ -748,16 +754,75 @@ func (s *Store) GetRepoByName(fullName string) (*Repo, error) {
 	return r, err
 }
 
-func (s *Store) SetRepoEnabled(id int64, enabled bool) error {
-	// Clearing the ETag forces a full fetch next poll so changes made while disabled are seen.
-	_, err := s.db.Exec(`UPDATE repos SET enabled=?, etag='' WHERE id=?`, b2i(enabled), id)
-	return err
+// SetRepoEnabled switches a repository of accountID's (of any, with
+// AllAccounts) on or off, and returns it as it is now: nil if there's none.
+// Switched off, the reviews of its PRs asked for by hand are forgotten too (see
+// setReposEnabled).
+func (s *Store) SetRepoEnabled(id, accountID int64, enabled bool) (*Repo, error) {
+	repos, err := s.setReposEnabled(false, id, accountID, enabled)
+	if err != nil || len(repos) == 0 {
+		return nil, err
+	}
+	return &repos[0], nil
 }
 
-// SetAllReposEnabled switches every repository of one organization (or of all, with AllAccounts).
-func (s *Store) SetAllReposEnabled(accountID int64, enabled bool) error {
-	_, err := s.db.Exec(`UPDATE repos SET enabled=?, etag='' WHERE (?=-1 OR account_id=?)`, b2i(enabled), accountID, accountID)
-	return err
+// SetAllReposEnabled is SetRepoEnabled for every repository of one
+// organization (or of all, with AllAccounts). It returns them.
+func (s *Store) SetAllReposEnabled(accountID int64, enabled bool) ([]Repo, error) {
+	return s.setReposEnabled(true, 0, accountID, enabled)
+}
+
+// setReposEnabled switches accountID's repositories, all of them or the one
+// with that ID. Switched off, in the same step, the reviews of their PRs that
+// were asked for by hand are automatic ones again, so none is made while the
+// repository is off. That includes those under way, which finish but aren't
+// tried again. The places the daily limit kept for the PRs are given up.
+func (s *Store) setReposEnabled(all bool, id, accountID int64, enabled bool) (repos []Repo, err error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err != nil {
+			_ = tx.Rollback()
+		}
+	}()
+	// Clearing the ETag forces a full fetch next poll so changes made while disabled are seen.
+	if _, err = tx.Exec(`UPDATE repos SET enabled=?, etag='' WHERE (? OR id=?) AND (?=-1 OR account_id=?)`,
+		b2i(enabled), all, id, accountID, accountID); err != nil {
+		return nil, err
+	}
+	if !enabled {
+		if _, err = tx.Exec(`UPDATE pulls SET force_retry=0, held_at=CASE WHEN status='pending' THEN 0 ELSE held_at END
+WHERE open=1 AND (force_retry=1 OR held_at>0)
+  AND (repo, account_id) IN (SELECT full_name, account_id FROM repos WHERE (? OR id=?) AND (?=-1 OR account_id=?))`,
+			all, id, accountID, accountID); err != nil {
+			return nil, err
+		}
+	}
+	rows, err := tx.Query(`SELECT * FROM repos_v WHERE (? OR id=?) AND (?=-1 OR account_id=?)`, all, id, accountID, accountID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var r *Repo
+		if r, err = scanRepo(rows); err != nil {
+			return nil, err
+		}
+		repos = append(repos, *r)
+	}
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return repos, tx.Commit()
+}
+
+// RepoOff reports whether accountID's repository of that name is switched off.
+// One that isn't known isn't.
+func (s *Store) RepoOff(fullName string, accountID int64) (off bool, err error) {
+	err = s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM repos WHERE full_name=? AND account_id=? AND enabled=0)`, fullName, accountID).Scan(&off)
+	return off, err
 }
 
 // SetRepoPriority sets a repository's priority.
@@ -977,7 +1042,7 @@ func (s *Store) OpenPRs(repo string) ([]PR, error) {
 
 // DuePRs returns PRs waiting for review whose debounce/backoff window has passed.
 func (s *Store) DuePRs(now int64) ([]PR, error) {
-	return s.queryPRs(`SELECT * FROM pulls_v WHERE status='pending' AND open=1 AND (skip=0 OR force_retry=1) AND not_before<=? ORDER BY not_before`, now)
+	return s.queryPRs(`SELECT * FROM wanted_v WHERE status='pending' AND open=1 AND not_before<=? ORDER BY not_before`, now)
 }
 
 // NextDue returns when the next pending review becomes due after the given
@@ -987,7 +1052,7 @@ func (s *Store) DuePRs(now int64) ([]PR, error) {
 // would keep the run loop waking every second.
 func (s *Store) NextDue(after int64) int64 {
 	var n sql.NullInt64
-	_ = s.db.QueryRow(`SELECT MIN(not_before) FROM pulls WHERE status='pending' AND open=1 AND (skip=0 OR force_retry=1) AND not_before>?`, after).Scan(&n)
+	_ = s.db.QueryRow(`SELECT MIN(not_before) FROM wanted_v WHERE status='pending' AND open=1 AND not_before>?`, after).Scan(&n)
 	return n.Int64
 }
 
@@ -997,9 +1062,11 @@ func (s *Store) LimitedPRs() ([]PR, error) {
 }
 
 // DailyCappedPRs returns the open PRs held by their organization's daily
-// review limit, longest held first.
+// review limit, longest held first. Those of a repository that's switched off
+// stay held until it's on again, except where someone asked for the review.
 func (s *Store) DailyCappedPRs() ([]PR, error) {
-	return s.queryPRs(`SELECT * FROM pulls_v WHERE status='daily' AND open=1 ORDER BY held_at, repo, number`)
+	return s.queryPRs(`SELECT * FROM pulls_v WHERE status='daily' AND open=1
+  AND (force_retry=1 OR (repo, account_id) NOT IN (SELECT full_name, account_id FROM repos WHERE enabled=0)) ORDER BY held_at, repo, number`)
 }
 
 // ReviewedOpenPRs returns open PRs the bot has reviewed (candidates for the
@@ -1202,10 +1269,11 @@ func (s *Store) DailyReviewUsage(accountID, since, now int64) (DailyUsage, error
 		return u, err
 	}
 	u.Oldest = oldest.Int64
-	err = s.db.QueryRow(`SELECT COALESCE(SUM(status='reviewing'), 0),
-  COALESCE(SUM(status='pending' AND (skip=0 OR force_retry=1) AND (held_at>0 OR not_before<=?)), 0),
-  COALESCE(SUM(status='pending' AND (skip=0 OR force_retry=1) AND held_at>0), 0) FROM pulls WHERE account_id=? AND open=1`,
-		now, accountID).Scan(&u.Reviewing, &u.Due, &u.Reserved)
+	err = s.db.QueryRow(`SELECT
+  (SELECT COUNT(*) FROM pulls WHERE account_id=? AND open=1 AND status='reviewing'),
+  (SELECT COUNT(*) FROM wanted_v WHERE account_id=? AND open=1 AND status='pending' AND (held_at>0 OR not_before<=?)),
+  (SELECT COUNT(*) FROM wanted_v WHERE account_id=? AND open=1 AND status='pending' AND held_at>0)`,
+		accountID, accountID, now, accountID).Scan(&u.Reviewing, &u.Due, &u.Reserved)
 	return u, err
 }
 

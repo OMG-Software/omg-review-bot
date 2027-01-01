@@ -233,7 +233,7 @@ func TestOneBadInstallationDoesntStopTheOthers(t *testing.T) {
 // GitHub says there's no such installation.
 func TestMissingInstallationIsLookedUp(t *testing.T) {
 	e := newSyncEnv(t, map[int][]string{1: {"org1/web"}, 2: {"org2/web"}, 3: {"org3/web"}})
-	if err := e.st.SetRepoEnabled(int64(repoID("org1/web")), false); err != nil {
+	if _, err := e.st.SetRepoEnabled(int64(repoID("org1/web")), store.AllAccounts, false); err != nil {
 		t.Fatal(err)
 	}
 	e.gh.unlisted[1] = true // there all the same

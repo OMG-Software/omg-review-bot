@@ -395,7 +395,7 @@ func TestRetriedReviewIsItsOwnAccounts(t *testing.T) {
 		t.Fatalf("next is %+v (%v), want the review in 500's share", got, ok)
 	}
 	b.nextForPR(got) // it ends, before the wait to try again does
-	b.retryForced(got)
+	b.retryForced(got, nil)
 	deadline := time.Now().Add(5 * time.Second)
 	for len(b.Queue()) == 0 {
 		if time.Now().After(deadline) {
