@@ -299,13 +299,35 @@ func (s *Server) prList(w http.ResponseWriter, r *http.Request, p page, accountI
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	baselines := 0
+	if accountID == store.AllAccounts || me(r).CanManage(accountID) { // the first is for administrators only
+		if baselines, err = s.bot.BaselineCount(accountID); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+	}
 	p.D = map[string]any{"PRs": prs, "All": f.IncludeClosed, "Status": f.Status, "Author": f.Author,
-		"Statuses": prStatuses, "Authors": authors, "Base": base}
+		"Statuses": prStatuses, "Authors": authors, "Base": base, "Limit": f.Limit, "Baselines": baselines}
 	s.render(w, r, "prs.html", p)
 }
 
 func (s *Server) prsPage(w http.ResponseWriter, r *http.Request) {
 	s.prList(w, r, page{Title: "Pull requests", Nav: "prs"}, store.AllAccounts, "/prs")
+}
+
+func (s *Server) allReviewBaselines(w http.ResponseWriter, r *http.Request) {
+	s.reviewBaselines(w, r, store.AllAccounts, "/prs")
+}
+
+// reviewBaselines queues the PRs of one organization (or all of them) that
+// were open before their repository was watched, and goes back to the list.
+func (s *Server) reviewBaselines(w http.ResponseWriter, r *http.Request, accountID int64, base string) {
+	n, err := s.bot.ReviewBaselines(accountID)
+	if err != nil {
+		s.redirectErr(w, r, base, err)
+		return
+	}
+	s.redirectMsg(w, r, base, fmt.Sprintf("Reviews queued: %d. Draft and skip label settings still apply.", n))
 }
 
 func prKey(r *http.Request) (string, int, error) {
@@ -406,6 +428,21 @@ func (s *Server) reviewPage(w http.ResponseWriter, r *http.Request) {
 	s.render(w, r, "review.html", page{Title: fmt.Sprintf("Review %d", id), Nav: "reviews", Org: org, Tab: "reviews", D: rv})
 }
 
+// reviewCol is a column of the review history. Its heading sorts by it,
+// unless it has no Key.
+type reviewCol struct {
+	Key, Label string
+	Asc        bool   // the first click sorts it lowest first
+	URL        string // sorts by it, or reverses the order
+	Sorted     string // "ascending" or "descending" when it's what the list is sorted by
+}
+
+// reviewCols are in the order reviews.html shows them.
+var reviewCols = []reviewCol{{Key: "id", Label: "#"}, {Key: "org", Label: "Organization", Asc: true}, {Key: "pr", Label: "PR", Asc: true},
+	{Label: "Commit"}, {Key: "result", Label: "Result", Asc: true}, {Key: "findings", Label: "Findings"},
+	{Key: "p1", Label: "P1"}, {Key: "p2", Label: "P2"}, {Key: "p3", Label: "P3"}, {Key: "p4", Label: "P4"}, {Key: "p5", Label: "P5"},
+	{Key: "fixed", Label: "Fixed"}, {Key: "model", Label: "Model", Asc: true}, {Key: "tokens", Label: "Tokens"}, {Key: "when", Label: "When"}}
+
 // reviewList renders the review history for one organization or all.
 func (s *Server) reviewList(w http.ResponseWriter, r *http.Request, p page, accountID int64, base string) {
 	q := r.URL.Query()
@@ -413,6 +450,51 @@ func (s *Server) reviewList(w http.ResponseWriter, r *http.Request, p page, acco
 	pageNo = max(1, pageNo)
 	const perPage = 50
 	f := store.ReviewFilter{AccountID: accountID, Repo: q.Get("repo"), Status: q.Get("status"), Limit: perPage, Offset: (pageNo - 1) * perPage}
+	if n, _ := strconv.Atoi(q.Get("level")); n >= 1 && n <= 5 {
+		f.Level = n
+	}
+	// link is this list with its filters, in an order.
+	link := func(sort, dir string, page int) string {
+		v := url.Values{}
+		for k, s := range map[string]string{"repo": f.Repo, "status": f.Status, "sort": sort, "dir": dir} {
+			if s != "" {
+				v.Set(k, s)
+			}
+		}
+		if f.Level > 0 {
+			v.Set("level", strconv.Itoa(f.Level))
+		}
+		if page > 1 {
+			v.Set("page", strconv.Itoa(page))
+		}
+		if len(v) == 0 {
+			return base
+		}
+		return base + "?" + v.Encode()
+	}
+	var cols []reviewCol
+	dir := ""
+	for _, c := range reviewCols {
+		if c.Key == "org" && p.Org != nil {
+			continue
+		}
+		next := "desc"
+		if c.Asc {
+			next = "asc"
+		}
+		if c.Key != "" && c.Key == q.Get("sort") {
+			if dir = q.Get("dir"); dir != "asc" && dir != "desc" {
+				dir = next
+			}
+			f.Sort, f.Desc = c.Key, dir == "desc"
+			c.Sorted, next = "ascending", "desc"
+			if f.Desc {
+				c.Sorted, next = "descending", "asc"
+			}
+		}
+		c.URL = link(c.Key, next, 1)
+		cols = append(cols, c)
+	}
 	reviews, total, err := s.store.QueryReviews(f)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -445,6 +527,7 @@ func (s *Server) reviewList(w http.ResponseWriter, r *http.Request, p page, acco
 	}
 	p.D = map[string]any{
 		"Reviews": reviews, "Total": total, "Page": pageNo, "Pages": (total + perPage - 1) / perPage,
+		"Cols": cols, "Sort": f.Sort, "Dir": dir, "Level": f.Level, "Levels": []int{1, 2, 3, 4, 5}, "Prev": link(f.Sort, dir, pageNo-1), "Next": link(f.Sort, dir, pageNo+1),
 		"Repo": f.Repo, "Status": f.Status, "Repos": repos, "Base": base, "OrgNames": orgs,
 		"Statuses": []string{"posted", "error", "running", "skipped", "nothing to review", store.ReviewUnconfirmed},
 	}

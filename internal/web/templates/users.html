@@ -3,14 +3,14 @@
 <p class="lead">Everyone who has signed in with GitHub or been added to an organization.</p>
 <div class="card">
 {{if .D.Users}}
-<table>
+<table data-sort="users" data-filter="Filter people">
   <thead><tr><th>Person</th><th>Organizations</th><th>Last sign-in</th><th>Status</th><th></th></tr></thead>
   <tbody>
   {{range .D.Users}}
   <tr>
     <td>{{if .AvatarURL}}<img class="avatar" src="{{.AvatarURL}}" alt="" width="20" height="20"> {{end}}@{{.Login}}{{if .Name}} <span class="muted">{{.Name}}</span>{{end}}</td>
     <td>{{range $i, $m := index $.D.Orgs .ID}}{{if $i}}, {{end}}<a href="{{orgPath $m.OrgLogin}}">{{$m.OrgLogin}}</a> <span class="muted">({{$m.Role}})</span>{{else}}<span class="muted">none</span>{{end}}</td>
-    <td>{{if .LastLogin}}<span title="{{when .LastLogin}}">{{ago .LastLogin}}</span>{{else}}<span class="muted">never</span>{{end}}</td>
+    <td data-v="{{with .LastLogin}}{{.}}{{end}}">{{if .LastLogin}}<span title="{{when .LastLogin}}">{{ago .LastLogin}}</span>{{else}}<span class="muted">never</span>{{end}}</td>
     <td>{{if .Admin}}<span class="pill s-reviewed">administrator</span>{{end}}{{if .Disabled}} <span class="pill s-error">blocked</span>{{end}}</td>
     <td class="nowrap">
       {{if ne .ID $.D.Me}}

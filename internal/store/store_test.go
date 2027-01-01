@@ -1248,3 +1248,38 @@ func TestSetReposEnabled(t *testing.T) {
 		t.Errorf("state = %s", got)
 	}
 }
+
+func TestSavePRsAllOrNone(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	prs := []PR{{Repo: "acme/web", Number: 1, Status: "baseline"}, {Repo: "acme/web", Number: 2, Status: "baseline"}}
+	check := func(want string) {
+		t.Helper()
+		for _, pr := range prs {
+			got, err := s.GetPR(pr.Repo, pr.Number)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got == nil || got.Status != want {
+				t.Fatalf("PR %d = %+v, want status %q", pr.Number, got, want)
+			}
+		}
+	}
+	if err := s.SavePRs(prs); err != nil {
+		t.Fatal(err)
+	}
+	check("baseline")
+
+	// The second one fails, after the first has been written.
+	if _, err := s.db.Exec(`CREATE TRIGGER no_save BEFORE INSERT ON pulls WHEN NEW.number = 2 BEGIN SELECT RAISE(ABORT, 'disk full'); END`); err != nil {
+		t.Fatal(err)
+	}
+	prs[0].Status, prs[1].Status = "pending", "pending"
+	if err := s.SavePRs(prs); err == nil || !strings.Contains(err.Error(), "disk full") {
+		t.Fatalf("SavePRs = %v, want the trigger's error", err)
+	}
+	check("baseline")
+}

@@ -988,8 +988,24 @@ func (s *Store) GetPR(repo string, number int) (*PR, error) {
 }
 
 func (s *Store) SavePR(p *PR) error {
+	return s.inTx(func(tx *sql.Tx) error { return savePR(tx, p) })
+}
+
+// SavePRs saves all of them, or none if one fails.
+func (s *Store) SavePRs(prs []PR) error {
+	return s.inTx(func(tx *sql.Tx) error {
+		for i := range prs {
+			if err := savePR(tx, &prs[i]); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func savePR(tx *sql.Tx, p *PR) error {
 	p.UpdatedAt = time.Now().Unix()
-	_, err := s.db.Exec(`INSERT OR REPLACE INTO pulls(repo, number, installation_id, title, author, url, base_ref, head_ref, draft, open, labels,
+	_, err := tx.Exec(`INSERT OR REPLACE INTO pulls(repo, number, installation_id, title, author, url, base_ref, head_ref, draft, open, labels,
   head_sha, reviewed_sha, attempt_sha, attempts, gh_updated_at, comments_seen, status, last_error, skip,
   not_before, tracked_at, updated_at, account_id, force_retry, held_at, review_after) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		p.Repo, p.Number, p.InstallationID, p.Title, p.Author, p.URL, p.BaseRef, p.HeadRef,
@@ -1054,6 +1070,14 @@ func (s *Store) NextDue(after int64) int64 {
 	var n sql.NullInt64
 	_ = s.db.QueryRow(`SELECT MIN(not_before) FROM wanted_v WHERE status='pending' AND open=1 AND not_before>?`, after).Scan(&n)
 	return n.Int64
+}
+
+// BaselinePRs returns the open PRs of one organization (or all, with
+// AllAccounts) that were open before their repository was watched, and so
+// weren't reviewed. Those of repositories switched off are left out.
+func (s *Store) BaselinePRs(accountID int64) ([]PR, error) {
+	return s.queryPRs(`SELECT * FROM pulls_v WHERE status='baseline' AND open=1 AND (?=-1 OR account_id=?)
+  AND EXISTS (SELECT 1 FROM repos WHERE full_name=pulls_v.repo AND account_id=pulls_v.account_id AND enabled=1) ORDER BY repo, number`, acct(accountID)...)
 }
 
 // LimitedPRs returns the open PRs held at their review limit.
@@ -1282,25 +1306,62 @@ type ReviewFilter struct {
 	AccountID int64  // AllAccounts for every organization
 	Repo      string // "" = any
 	Status    string // "" = any
+	Level     int    // 1 to 5: only reviews with findings at that level; 0 = any
+	Sort      string // a key of ReviewSorts; anything else = newest first
+	Desc      bool   // with Sort: highest first
 	Limit     int
 	Offset    int
 }
 
-// QueryReviews returns the reviews matching f, newest first, and how many match in total.
+// ReviewSorts is what reviews can be sorted by. Each %s is the direction.
+// Reviews from before levels and fixes were recorded always come last in
+// those columns.
+var ReviewSorts = map[string]string{
+	"id":       "id %s",
+	"org":      "(SELECT login FROM orgs WHERE orgs.id=reviews_v.account_id) COLLATE NOCASE %s",
+	"pr":       "repo COLLATE NOCASE %s, number %s",
+	"result":   "status %s",
+	"findings": "comments+notes %s",
+	"p1":       "detailed DESC, sev_p1 %s",
+	"p2":       "detailed DESC, sev_p2 %s",
+	"p3":       "detailed DESC, sev_p3 %s",
+	"p4":       "detailed DESC, sev_p4 %s",
+	"p5":       "detailed DESC, sev_p5 %s",
+	"fixed":    "detailed DESC, fixed %s",
+	"model":    "model COLLATE NOCASE %s",
+	"tokens":   "prompt_tokens+completion_tokens %s",
+	"when":     "started_at %s",
+}
+
+// reviewWhere matches the reviews of a ReviewFilter. An empty Repo or Status,
+// or Level 0, matches every review.
+const (
+	reviewWhere = `(?=-1 OR account_id=?) AND (?='' OR repo=?) AND (?='' OR status=?)
+  AND CASE ? WHEN 0 THEN 1 WHEN 1 THEN sev_p1 WHEN 2 THEN sev_p2 WHEN 3 THEN sev_p3 WHEN 4 THEN sev_p4 WHEN 5 THEN sev_p5 END > 0`
+	countReviews = `SELECT COUNT(*) FROM reviews WHERE ` + reviewWhere
+)
+
+// QueryReviews returns the reviews matching f, in its order (newest first
+// unless it says otherwise), and how many match in total.
 func (s *Store) QueryReviews(f ReviewFilter) ([]Review, int, error) {
-	// An empty Repo or Status matches every review.
-	args := []any{f.AccountID, f.AccountID, f.Repo, f.Repo, f.Status, f.Status}
+	args := []any{f.AccountID, f.AccountID, f.Repo, f.Repo, f.Status, f.Status, f.Level}
+	order := "id DESC"
+	if by, ok := ReviewSorts[f.Sort]; ok {
+		dir := "ASC"
+		if f.Desc {
+			dir = "DESC"
+		}
+		order = strings.ReplaceAll(by, "%s", dir) + ", id DESC"
+	}
 	var total int
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM reviews
-WHERE (?=-1 OR account_id=?) AND (?='' OR repo=?) AND (?='' OR status=?)`, args...).Scan(&total); err != nil {
+	if err := s.db.QueryRow(countReviews, args...).Scan(&total); err != nil { // NOSONAR: a constant, with the filter as arguments
 		return nil, 0, err
 	}
 	if f.Limit <= 0 {
 		f.Limit = 50
 	}
-	out, err := s.queryReviews(`SELECT * FROM reviews_v
-WHERE (?=-1 OR account_id=?) AND (?='' OR repo=?) AND (?='' OR status=?) ORDER BY id DESC LIMIT ? OFFSET ?`,
-		append(args, f.Limit, max(0, f.Offset))...)
+	page := `SELECT * FROM reviews_v WHERE ` + reviewWhere + ` ORDER BY ` + order + ` LIMIT ? OFFSET ?`
+	out, err := s.queryReviews(page, append(args, f.Limit, max(0, f.Offset))...) // NOSONAR: order comes from ReviewSorts, never from the request
 	return out, total, err
 }
 

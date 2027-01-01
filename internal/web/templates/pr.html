@@ -33,20 +33,20 @@
 <div class="card">
   <h2>Reviews</h2>
   {{if .D.Reviews}}
-  <table>
-    <thead><tr><th>#</th><th>Commit</th><th>Result</th><th>Findings</th><th>P1–P2</th><th>Fixed</th><th>Model</th><th>Tokens</th><th>When</th></tr></thead>
+  <table data-sort="reviews">
+    <thead><tr><th>#</th><th data-nosort>Commit</th><th>Result</th><th>Findings</th><th>P1–P2</th><th>Fixed</th><th>Model</th><th>Tokens</th><th>When</th></tr></thead>
     <tbody>
     {{range .D.Reviews}}
     <tr>
       <td><a href="/reviews/{{.ID}}">{{.ID}}</a></td>
       <td><code>{{short .HeadSHA}}</code></td>
       <td><span class="pill s-{{.Status}}" {{if .Error}}title="{{.Error}}"{{end}}>{{.Status}}</span>{{if .URL}} <a href="{{.URL}}" target="_blank" rel="noopener">view ↗</a>{{end}}</td>
-      <td>{{.Comments}}{{if .Notes}} + {{.Notes}} notes{{end}}</td>
+      <td data-v="{{add .Comments .Notes}}">{{.Comments}}{{if .Notes}} + {{.Notes}} notes{{end}}</td>
       {{if .Detailed}}<td>{{add (index .Sev 0) (index .Sev 1)}}</td>
       <td>{{.Fixed}}</td>{{else}}<td class="muted" title="Not recorded for reviews from before the upgrade">—</td><td class="muted">—</td>{{end}}
       <td><code>{{.Model}}</code></td>
-      <td>{{.PromptTokens}} / {{.CompletionTokens}}</td>
-      <td title="{{when .StartedAt}}">{{ago .StartedAt}}</td>
+      <td data-v="{{add .PromptTokens .CompletionTokens}}">{{.PromptTokens}} / {{.CompletionTokens}}</td>
+      <td data-v="{{.StartedAt}}" title="{{when .StartedAt}}">{{ago .StartedAt}}</td>
     </tr>
     {{end}}
     </tbody>

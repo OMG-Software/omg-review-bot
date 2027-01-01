@@ -5,7 +5,7 @@
   Pull requests still in their wait after a push aren't queued yet: see the <a href="/prs?status=pending">pending ones</a>.</p>
 <div class="card">
 {{if .D.Rows}}
-<table>
+<table data-sort="queue">
   <thead><tr><th>#</th><th>PR</th><th>Title</th><th>Job</th><th>Priority</th><th>Queued</th><th>Also waiting for</th></tr></thead>
   <tbody>
   {{range $i, $q := .D.Rows}}
@@ -15,7 +15,7 @@
     <td class="title">{{$q.Title}}</td>
     <td>{{if $q.Review}}Review{{else}}Reply check{{end}}{{if $q.Manual}} <span class="pill" title="Someone asked for this review">requested</span>{{end}}</td>
     <td>{{$q.Priority}}</td>
-    <td>{{agoT $q.Since}}</td>
+    <td data-v="{{$q.Since.Unix}}">{{agoT $q.Since}}</td>
     <td>{{if $q.WaitsForPR}}the job running on this PR{{else if $q.WaitsForShare}}<span title="Its organization's jobs hold as many review slots as they may at once (Settings → Review slots)">its organization's share of the slots</span>{{else}}<span class="muted">—</span>{{end}}</td>
   </tr>
   {{end}}

@@ -35,19 +35,19 @@
 
 {{define "review-table"}}
 {{if .}}
-<table>
-  <thead><tr><th>PR</th><th>Commit</th><th>Result</th><th>Findings</th><th>P1–P2</th><th>Fixed</th><th>Duration</th><th>When</th></tr></thead>
+<table data-sort="reviews">
+  <thead><tr><th>PR</th><th data-nosort>Commit</th><th>Result</th><th>Findings</th><th>P1–P2</th><th>Fixed</th><th>Duration</th><th>When</th></tr></thead>
   <tbody>
   {{range .}}
     <tr>
       <td>{{if earlier .Repo}}<span class="muted">{{.Repo}}#{{.Number}}</span>{{else}}<a href="/prs/{{.Repo}}/{{.Number}}">{{.Repo}}#{{.Number}}</a>{{end}}</td>
       <td><code>{{short .HeadSHA}}</code></td>
       <td><a href="/reviews/{{.ID}}"><span class="pill s-{{.Status}}" {{if .Error}}title="{{.Error}}"{{end}}>{{.Status}}</span></a>{{template "review-event" .Event}}</td>
-      <td>{{.Comments}}{{if .Notes}} + {{.Notes}} notes{{end}}</td>
+      <td data-v="{{add .Comments .Notes}}">{{.Comments}}{{if .Notes}} + {{.Notes}} notes{{end}}</td>
       {{if .Detailed}}<td>{{$s := index .Sev 0}}{{$m := index .Sev 1}}{{if or $s $m}}<b>{{add $s $m}}</b>{{else}}<span class="muted">0</span>{{end}}</td>
       <td>{{if .Fixed}}{{.Fixed}}{{else}}<span class="muted">0</span>{{end}}</td>{{else}}<td class="muted" title="Not recorded for reviews from before the upgrade">—</td><td class="muted">—</td>{{end}}
-      <td>{{dur .StartedAt .FinishedAt}}</td>
-      <td title="{{when .StartedAt}}">{{ago .StartedAt}}</td>
+      <td data-v="{{if and .StartedAt .FinishedAt}}{{secsBetween .StartedAt .FinishedAt}}{{end}}">{{dur .StartedAt .FinishedAt}}</td>
+      <td data-v="{{.StartedAt}}" title="{{when .StartedAt}}">{{ago .StartedAt}}</td>
     </tr>
   {{end}}
   </tbody>

@@ -107,6 +107,14 @@ func (s *Server) orgPRs(w http.ResponseWriter, r *http.Request) {
 	s.prList(w, r, page{Title: org.Login + " · Pull requests", Nav: "orgs", Org: org, Tab: "prs"}, org.ID, orgBase(org)+"/prs")
 }
 
+func (s *Server) orgReviewBaselines(w http.ResponseWriter, r *http.Request) {
+	org := s.orgFor(w, r, true)
+	if org == nil {
+		return
+	}
+	s.reviewBaselines(w, r, org.ID, orgBase(org)+"/prs")
+}
+
 func (s *Server) orgReviews(w http.ResponseWriter, r *http.Request) {
 	org := s.orgFor(w, r, false)
 	if org == nil {

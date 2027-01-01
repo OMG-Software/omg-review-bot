@@ -13,21 +13,21 @@
 <p class="hint">A free review slot goes to the waiting review of the repository with the highest priority: 10 is the highest, 1 the lowest, and {{.D.DefaultPriority}} the default. Reply checks always have priority 10.{{if not .D.Admin}} Priorities are set by the bot's administrators.{{end}}</p>
 <div class="card">
 {{if .D.Repos}}
-<table>
+<table data-sort="repos" data-filter="Filter repositories">
   <thead><tr><th>Repository</th><th>Watching</th><th>Priority</th><th>Last poll</th>{{if .D.CanManage}}<th></th>{{end}}</tr></thead>
   <tbody>
   {{range .D.Repos}}
   <tr>
     <td>{{.FullName}}</td>
     <td>{{if .Enabled}}<span class="pill s-reviewed">on</span>{{else}}<span class="pill">off</span>{{end}}</td>
-    <td class="nowrap">{{if $.D.Admin}}
+    <td class="nowrap" data-v="{{.Priority}}">{{if $.D.Admin}}
       {{$priority := .Priority}}
       <form method="post" action="{{$.D.Base}}/{{.ID}}/priority" class="inline">
         <select name="priority" class="small" aria-label="Priority of {{.FullName}}">{{range $.D.Priorities}}<option value="{{.}}" {{if eq . $priority}}selected{{end}}>{{.}}</option>{{end}}</select>
         <button class="small">Set</button>
       </form>
       {{else}}{{.Priority}}{{end}}</td>
-    <td>{{ago .LastPolled}}</td>
+    <td data-v="{{with .LastPolled}}{{.}}{{end}}">{{ago .LastPolled}}</td>
     {{if $.D.CanManage}}
     <td>
       <form method="post" action="{{$.D.Base}}/{{.ID}}/toggle" class="inline">

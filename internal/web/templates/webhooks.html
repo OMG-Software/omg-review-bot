@@ -15,12 +15,12 @@
 <div class="card">
   <h2>Recent deliveries</h2>
   {{if .D.Deliveries}}
-  <table>
+  <table data-sort="deliveries" data-filter="Filter deliveries">
     <thead><tr><th>When</th><th>Event</th><th>Organization</th><th>Repository</th><th>Result</th></tr></thead>
     <tbody>
     {{range .D.Deliveries}}
     <tr>
-      <td title="{{when .ReceivedAt}}">{{ago .ReceivedAt}}</td>
+      <td data-v="{{.ReceivedAt}}" title="{{when .ReceivedAt}}">{{ago .ReceivedAt}}</td>
       <td><code>{{.Event}}{{if .Action}}.{{.Action}}{{end}}</code></td>
       <td>{{with index $.D.Names .AccountID}}<a href="{{orgPath .}}">{{.}}</a>{{else}}<span class="muted">—</span>{{end}}</td>
       <td>{{.Repo}}</td>
