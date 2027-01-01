@@ -1545,12 +1545,12 @@ func (b *Bot) ReviewBaselines(accountID int64) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	// In one go: everything else that changes a PR waits for prMu.
+	if err := b.store.SavePRs(prs); err != nil {
+		return 0, err
+	}
 	n := 0
-	for i := range prs {
-		pr := &prs[i]
-		if err := b.store.SavePR(pr); err != nil {
-			return n, err
-		}
+	for _, pr := range prs {
 		if pr.Status == "pending" {
 			n++
 			b.logf("info", pr.Repo, pr.Number, "review requested for a PR that was open before the repository was watched")

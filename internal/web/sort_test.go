@@ -119,6 +119,10 @@ func TestReviewsSortAndLevelFilter(t *testing.T) {
 		t.Error("the list of every organization lacks their column")
 	}
 	cells(body, 50)
+	if _, body, _ = s.get("/reviews?sort=org&page=2"); !strings.Contains(body, `colspan="6"`) {
+		t.Error("the second page lacks the review without levels")
+	}
+	cells(body, 7)
 	// An unknown sort is the usual order.
 	if got, _ = ids("&sort=id;DROP&dir=x"); len(got) != 50 || got[0] != 54 {
 		t.Errorf("unknown sort = %v", got)
