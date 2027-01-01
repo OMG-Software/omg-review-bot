@@ -382,8 +382,10 @@ time; its others wait for one of its own to finish, even when no other org has w
 share in the same section. If the bot only serves one org, set it to 100% so every slot is used.
 An org at its limit gets no other slot, whatever its jobs' priorities. Of the others' waiting jobs, a slot
 that comes free goes to the one with the highest [priority](#repository-priority), then to
-the org with the fewest jobs running, and between equals to the job queued first. A job may take 45
-minutes, or 30 on an org's own models.
+the org with the fewest jobs running, and between equals to the job queued first. A reply check
+may hold its slot for 45 minutes, or 30 on an org's own models. A review may take that long for each
+part of its diff (up to about 120,000 characters), for up to five parts: a very large PR can hold a
+slot for up to 3 hours 45 minutes, or 2 hours 30 minutes. Most reviews end long before their limit.
 
 <a id="repository-priority"></a>
 **Repository priority.** Each repo has a priority from 1 to 10, where 10 is the highest; it's 3
@@ -874,12 +876,13 @@ event checks it for replies, so polling only catches anything missed.
    PR is already queued turns that queued review into the manual one, so the request isn't lost,
    and a manual review that has to wait (for example, when its org's settings can't be read) keeps
    its place even if the queue is full when it's retried. A PR never has two reviews running: a
-   push while one is under way stops it only if it has done less than half of its parts, and
+   push while one is under way stops it only if it has done less than half of its looks, and
    nothing is posted for the old commit (the review notice says so and names the new commit, and
-   it isn't counted as a failure). A review of one part counts as half done once its first pass
-   ends. The replacement review waits the full *Wait after push* delay from the push that
+   it isn't counted as a failure). The looks are the passes its parts are sure to
+   get: one each, or two for a large part. So a review that has looked at every part once is
+   never stopped. The replacement review waits the full *Wait after push* delay from the push that
    stopped the old one, and a later push restarts the wait. A review someone
-   asked for by hand stays asked for. A review that has done half of its parts or more is
+   asked for by hand stays asked for. A review that has done half of its looks or more is
    not stopped: it finishes and posts, naming the commit it reviewed, and its notice says what
    was pushed meanwhile and that it covers the old commit only. The new commit is then
    reviewed as a re-review from that commit, after the *Wait after push* delay. A review that has

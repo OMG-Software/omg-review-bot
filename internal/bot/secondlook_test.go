@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/OMG-Software/omg-review-bot/internal/diff"
 	"github.com/OMG-Software/omg-review-bot/internal/store"
 )
 
@@ -121,6 +122,79 @@ func TestSecondLookLeftBeforeAPushStartsOver(t *testing.T) {
 	drain(e.ctx, e.b)
 	if got := strings.Join(order(e)[before:], ", "); got != "1.1, 2.1, 2.2" {
 		t.Errorf("passes after the push = %s, want one over part 1, which the push changed, and both of part 2's", got)
+	}
+}
+
+// A re-review whose second pass is cut off leaves only the files that changed
+// for its follow-up, not the ones that share a part with them: those were
+// reviewed before.
+func TestSecondLookLeftByAReReviewCoversOnlyWhatChanged(t *testing.T) {
+	e := threeFileEnv(t)
+	e.b.pollOnce(e.ctx)
+	drain(e.ctx, e.b) // the whole review
+	e.push("ccc333", e.gh.patch, e.gh.content, reviewOf(), "2026-01-01T00:10:00Z")
+	e.gh.mu.Lock()
+	e.gh.compareFiles = []any{map[string]any{"filename": "big1.go", "status": "modified", "patch": "@@ -2,1 +2,2 @@\n line 2\n+changed"}}
+	e.gh.mu.Unlock()
+	e.lm.reviews = []string{reviewOf(`{"path":"big1.go","line":3,"severity":"P2","title":"The change drops the error","body":"x"}`)}
+	e.lm.quotaOffer, e.lm.retryAfter = e.lm.toolOffers+2, "3600" // the pass after that finding
+	e.b.pollOnce(e.ctx)
+	drain(e.ctx, e.b)
+
+	rec := lastReview(t, e.st)
+	if rec.HeadSHA != "ccc333" || rec.Status != "posted" || len(rec.Unreviewed) != 0 || !slices.Equal(rec.SecondLook, []string{"big1.go"}) {
+		t.Fatalf("review = %+v, want big1.go alone due a second look", rec)
+	}
+	if body := e.gh.reviews[len(e.gh.reviews)-1].Body; !strings.Contains(body, "1 files reviewed") {
+		t.Errorf("the re-review covered one file, but says:\n%s", body)
+	}
+}
+
+// What a re-review leaves, and counts, is what it set out to review: not the
+// other files of the same parts.
+func TestLeaveKeepsToTheScope(t *testing.T) {
+	p := plan{batches: []batch{{paths: []string{"a", "b"}}, {paths: []string{"b", "c"}}}}
+	scope := &reviewScope{files: map[string]*changedLines{"a": {whole: true}, "c": {whole: true}}}
+	var ps reviewPass
+	ps.leave(p, scope, false, 0)
+	ps.leave(p, scope, true, 1)
+	if !slices.Equal(ps.secondLook, []string{"a"}) || !slices.Equal(ps.unreviewed, []string{"c"}) {
+		t.Errorf("second look %v, unreviewed %v; want a, and c", ps.secondLook, ps.unreviewed)
+	}
+	if got := reviewedFiles(p, scope, ps.unreviewed); got != 1 {
+		t.Errorf("%d files reviewed, want a alone", got)
+	}
+	ps = reviewPass{}
+	ps.leave(p, nil, true, 0, 1)
+	if !slices.Equal(ps.unreviewed, []string{"a", "b", "c"}) {
+		t.Errorf("unreviewed = %v, want every file of a whole review", ps.unreviewed)
+	}
+}
+
+// Large parts are due two looks and small ones one. A review that made them all
+// once is at least half done, so a push lets it finish.
+func TestDueLooks(t *testing.T) {
+	big := strings.Repeat("x", secondLookChars)
+	p := plan{batches: []batch{{paths: []string{"a"}, text: big}, {paths: []string{"b"}, text: big}, {paths: []string{"c"}, text: "x"}}}
+	if got := dueLooks(p, nil); got != 5 {
+		t.Errorf("whole review: %d looks, want 5", got)
+	}
+	// A follow-up: a is due its second look, b both, and c is done.
+	scope := &reviewScope{resumes: true, files: map[string]*changedLines{}}
+	scope.carry(plan{files: map[string]*diff.File{"a": nil, "b": nil, "c": nil}}, []string{"b"}, []string{"a"}, nil)
+	if got := dueLooks(p, scope); got != 3 {
+		t.Errorf("follow-up: %d looks, want 3", got)
+	}
+	// One of c, a small part, whose pass after a serious finding was cut off.
+	scope = &reviewScope{resumes: true, files: map[string]*changedLines{}}
+	scope.carry(plan{files: map[string]*diff.File{"c": nil}}, nil, []string{"c"}, nil)
+	if got := dueLooks(p, scope); got != 1 {
+		t.Errorf("follow-up of a small part: %d looks, want 1", got)
+	}
+	// A re-review looks at a changed part once.
+	scope = &reviewScope{files: map[string]*changedLines{"a": {whole: true}}}
+	if got := dueLooks(p, scope); got != 1 {
+		t.Errorf("re-review: %d looks, want 1", got)
 	}
 }
 

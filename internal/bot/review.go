@@ -1220,7 +1220,7 @@ func (b *Bot) reviewPR(ctx context.Context, st settings.Settings, pr *store.PR, 
 	// Each model reviews the whole diff; with several (collate), side by side.
 	passes := make([]reviewPass, len(lcs))
 	var wg sync.WaitGroup
-	b.planParts(pr, parts*len(lcs))
+	b.planLooks(pr, dueLooks(p, scope)*len(lcs))
 	for k, lc := range lcs {
 		wg.Add(1)
 		go func() {
@@ -1808,6 +1808,17 @@ func (b *Bot) reviewPass(ctx context.Context, st settings.Settings, pr *store.PR
 	}
 	summarized := map[int]bool{} // a part's summary is the first a pass gives
 	several := touchedParts(p, in.scope) > 1
+	// A push lets the review finish once half the looks its parts are due are
+	// done (see pastHalf). toCome is how many of each part's are not counted yet.
+	toCome := make([]int, len(p.batches))
+	for i, bt := range p.batches {
+		toCome[i] = partLooks(bt, in.scope)
+	}
+	counted := func(i, n int) {
+		n = min(n, toCome[i])
+		toCome[i] -= n
+		b.looksDone(pr, n)
+	}
 	// look runs part i's passes, from pass on, until one finds nothing new. Two
 	// things end it sooner, with the pass to go on with in next. A first pass
 	// that finds nothing serious, when a second is due anyway (due is true):
@@ -1864,12 +1875,8 @@ func (b *Bot) reviewPass(ctx context.Context, st settings.Settings, pr *store.PR
 			}
 			if pass == firstPass(bt, in.scope) {
 				ps.finished++
-				if !several {
-					// The only part has no later one to count: its first pass
-					// is the review, and the rest look again.
-					b.partDone(pr)
-				}
 			}
+			counted(i, 1)
 			fresh, serious := take(out, false)
 			switch {
 			case serious > 0:
@@ -1917,7 +1924,7 @@ func (b *Bot) reviewPass(ctx context.Context, st settings.Settings, pr *store.PR
 			case err == nil && next > 0:
 				later = append(later, repeat{r.part, next})
 			}
-			b.partDone(pr)
+			counted(r.part, toCome[r.part]) // one that failed isn't made again
 		}
 	}
 	// lookLater runs them. Nothing waits for them, so if the time is up they
@@ -1975,9 +1982,7 @@ func (b *Bot) reviewPass(ctx context.Context, st settings.Settings, pr *store.PR
 		case next > 0:
 			later = append(later, repeat{i, next})
 		}
-		if several {
-			b.partDone(pr) // an only part was counted after its first pass
-		}
+		counted(i, toCome[i])
 	}
 	lookAgain(false)
 	// Each part had its own review, by a model that saw only that part. What
@@ -2213,6 +2218,24 @@ func minPasses(bt batch, scope *reviewScope) int {
 		return 2
 	}
 	return 1
+}
+
+// partLooks is how many of those passes this review has to make over a part:
+// one less if a partial review made the first. It makes at least one, also over
+// a small part, whose next pass is due only for what the first one found.
+func partLooks(bt batch, scope *reviewScope) int {
+	return max(minPasses(bt, scope)-firstPass(bt, scope)+1, 1)
+}
+
+// dueLooks is how many looks the parts a review covers are due between them.
+func dueLooks(p plan, scope *reviewScope) int {
+	n := 0
+	for _, bt := range p.batches {
+		if scope.touches(bt) {
+			n += partLooks(bt, scope)
+		}
+	}
+	return n
 }
 
 // passHeader opens a pass's output in the review's raw log. It says how long

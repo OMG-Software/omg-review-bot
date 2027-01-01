@@ -100,8 +100,9 @@ func noTimeLeft(ctx context.Context, err error) bool { return ctx.Err() != nil |
 
 // leave records the files of parts as still to do: unreviewed, or if first is
 // false or all the part needed was its second look, due that look. Of a
-// re-review's parts, only the files it set out to review count. A file split
-// over several parts is listed whole, and once.
+// re-review's parts, only the files it set out to review count: the others
+// that share a part with them were reviewed before, and the follow-up would
+// take them for new. A file split over several parts is listed whole, and once.
 func (ps *reviewPass) leave(p plan, scope *reviewScope, first bool, parts ...int) {
 	for _, i := range parts {
 		bt := p.batches[i]
@@ -110,7 +111,7 @@ func (ps *reviewPass) leave(p plan, scope *reviewScope, first bool, parts ...int
 			list = &ps.unreviewed
 		}
 		for _, path := range bt.paths {
-			if !slices.Contains(*list, path) {
+			if scope.has(path) && !slices.Contains(*list, path) {
 				*list = append(*list, path)
 			}
 		}
@@ -146,14 +147,16 @@ func leftByAll(passes []reviewPass, list func(reviewPass) []string) []string {
 	return out
 }
 
-// reviewedFiles counts the files a review under scope showed a model: those of
-// the parts it looked at, less the ones it did not reach.
+// reviewedFiles counts the files a review under scope reviewed: those it set
+// out to, in the parts it looked at, less the ones it did not reach.
 func reviewedFiles(p plan, scope *reviewScope, unreviewed []string) int {
 	seen := map[string]bool{}
 	for _, bt := range p.batches {
 		if scope.touches(bt) {
 			for _, path := range bt.paths {
-				seen[path] = true
+				if scope.has(path) {
+					seen[path] = true
+				}
 			}
 		}
 	}

@@ -58,6 +58,10 @@ func (s *reviewScope) carry(p plan, unreviewed, secondLook, left []string) {
 	add(left, nil)
 }
 
+// has reports whether the review set out to review anything in the file at
+// path: a re-review's parts also show files that didn't change since.
+func (s *reviewScope) has(path string) bool { return s == nil || s.files[path] != nil }
+
 // secondLook reports whether all a part needs is the second look that a partial
 // review of this commit had no time for.
 func (s *reviewScope) secondLook(bt batch) bool {
