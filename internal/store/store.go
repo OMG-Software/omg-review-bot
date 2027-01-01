@@ -758,6 +758,13 @@ func (s *Store) SetAllReposEnabled(accountID int64, enabled bool) error {
 	return err
 }
 
+// RepoOff reports whether accountID's repository of that name is switched off.
+// One that isn't known isn't.
+func (s *Store) RepoOff(fullName string, accountID int64) (off bool, err error) {
+	err = s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM repos WHERE full_name=? AND account_id=? AND enabled=0)`, fullName, accountID).Scan(&off)
+	return off, err
+}
+
 // SetRepoPriority sets a repository's priority.
 func (s *Store) SetRepoPriority(id int64, priority int) error {
 	if priority < MinRepoPriority || priority > MaxRepoPriority {
@@ -973,9 +980,14 @@ func (s *Store) OpenPRs(repo string) ([]PR, error) {
 	return s.queryPRs(`SELECT * FROM pulls_v WHERE repo=? AND open=1`, repo)
 }
 
+// reviewWanted is the SQL condition that a PR may be reviewed if it's pending:
+// automatically, unless that's stopped for it or its repository is switched
+// off, or because someone asked.
+const reviewWanted = `(force_retry=1 OR (skip=0 AND (repo, account_id) NOT IN (SELECT full_name, account_id FROM repos WHERE enabled=0)))`
+
 // DuePRs returns PRs waiting for review whose debounce/backoff window has passed.
 func (s *Store) DuePRs(now int64) ([]PR, error) {
-	return s.queryPRs(`SELECT * FROM pulls_v WHERE status='pending' AND open=1 AND (skip=0 OR force_retry=1) AND not_before<=? ORDER BY not_before`, now)
+	return s.queryPRs(`SELECT * FROM pulls_v WHERE status='pending' AND open=1 AND `+reviewWanted+` AND not_before<=? ORDER BY not_before`, now)
 }
 
 // NextDue returns when the next pending review becomes due after the given
@@ -985,7 +997,7 @@ func (s *Store) DuePRs(now int64) ([]PR, error) {
 // would keep the run loop waking every second.
 func (s *Store) NextDue(after int64) int64 {
 	var n sql.NullInt64
-	_ = s.db.QueryRow(`SELECT MIN(not_before) FROM pulls WHERE status='pending' AND open=1 AND (skip=0 OR force_retry=1) AND not_before>?`, after).Scan(&n)
+	_ = s.db.QueryRow(`SELECT MIN(not_before) FROM pulls WHERE status='pending' AND open=1 AND `+reviewWanted+` AND not_before>?`, after).Scan(&n)
 	return n.Int64
 }
 
@@ -995,9 +1007,11 @@ func (s *Store) LimitedPRs() ([]PR, error) {
 }
 
 // DailyCappedPRs returns the open PRs held by their organization's daily
-// review limit, longest held first.
+// review limit, longest held first. Those of a repository that's switched off
+// stay held until it's on again, except where someone asked for the review.
 func (s *Store) DailyCappedPRs() ([]PR, error) {
-	return s.queryPRs(`SELECT * FROM pulls_v WHERE status='daily' AND open=1 ORDER BY held_at, repo, number`)
+	return s.queryPRs(`SELECT * FROM pulls_v WHERE status='daily' AND open=1
+  AND (force_retry=1 OR (repo, account_id) NOT IN (SELECT full_name, account_id FROM repos WHERE enabled=0)) ORDER BY held_at, repo, number`)
 }
 
 // ReviewedOpenPRs returns open PRs the bot has reviewed (candidates for the
@@ -1189,8 +1203,8 @@ func (s *Store) DailyReviewUsage(accountID, since, now int64) (DailyUsage, error
 	}
 	u.Oldest = oldest.Int64
 	err = s.db.QueryRow(`SELECT COALESCE(SUM(status='reviewing'), 0),
-  COALESCE(SUM(status='pending' AND (skip=0 OR force_retry=1) AND (held_at>0 OR not_before<=?)), 0),
-  COALESCE(SUM(status='pending' AND (skip=0 OR force_retry=1) AND held_at>0), 0) FROM pulls WHERE account_id=? AND open=1`,
+  COALESCE(SUM(status='pending' AND `+reviewWanted+` AND (held_at>0 OR not_before<=?)), 0),
+  COALESCE(SUM(status='pending' AND `+reviewWanted+` AND held_at>0), 0) FROM pulls WHERE account_id=? AND open=1`,
 		now, accountID).Scan(&u.Reviewing, &u.Due, &u.Reserved)
 	return u, err
 }

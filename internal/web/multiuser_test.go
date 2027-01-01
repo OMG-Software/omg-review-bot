@@ -2034,3 +2034,34 @@ func TestRepoPriority(t *testing.T) {
 		t.Errorf("the queue doesn't follow the priorities (%d):\n%s", code, body)
 	}
 }
+
+// TestRepoOffClearsQueue: switching a repository off, on either repositories
+// page, alone or with all the others, removes its queued review and keeps its
+// queued reply check.
+func TestRepoOffClearsQueue(t *testing.T) {
+	for _, p := range []string{"/repos/100/toggle", "/repos/all", "/orgs/acme/repos/100/toggle", "/orgs/acme/repos/all"} {
+		t.Run(p, func(t *testing.T) {
+			s := newTestSite(t)
+			s.seedOrgs()
+			s.signIn()
+			if err := s.st.SetUserAdmin(aliceID, true); err != nil {
+				t.Fatal(err)
+			}
+			// The bot isn't running, so these stay queued.
+			for _, err := range []error{s.b.ReviewNow("acme/web", 7, acmeID), s.b.CheckReplies("acme/web", 7, acmeID)} {
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if code, hdr := s.post(p, url.Values{"enabled": {"0"}}); code != http.StatusSeeOther || strings.Contains(hdr.Get("Location"), "err=") {
+				t.Fatalf("POST %s = %d to %s", p, code, hdr.Get("Location"))
+			}
+			if r, _ := s.st.GetRepo(100); r.Enabled {
+				t.Error("the repository is still on")
+			}
+			if q := s.b.Queue(); len(q) != 1 || q[0].Review {
+				t.Errorf("queue = %+v, want only the reply check", q)
+			}
+		})
+	}
+}

@@ -145,11 +145,10 @@ func (s *Server) orgReposAll(w http.ResponseWriter, r *http.Request) {
 	if org == nil {
 		return
 	}
-	if err := s.store.SetAllReposEnabled(org.ID, r.FormValue("enabled") == "1"); err != nil {
+	if err := s.bot.SetAllReposEnabled(org.ID, r.FormValue("enabled") == "1"); err != nil {
 		s.redirectErr(w, r, orgBase(org)+"/repos", err)
 		return
 	}
-	s.bot.Wake()
 	s.redirectMsg(w, r, orgBase(org)+"/repos", "Updated all repositories.")
 }
 
@@ -164,11 +163,10 @@ func (s *Server) orgRepoToggle(w http.ResponseWriter, r *http.Request) {
 		s.notFound(w, r)
 		return
 	}
-	if err := s.store.SetRepoEnabled(id, r.FormValue("enabled") == "1"); err != nil {
+	if err := s.bot.SetRepoEnabled(id, r.FormValue("enabled") == "1"); err != nil {
 		s.redirectErr(w, r, orgBase(org)+"/repos", err)
 		return
 	}
-	s.bot.Wake()
 	http.Redirect(w, r, orgBase(org)+"/repos", http.StatusSeeOther)
 }
 

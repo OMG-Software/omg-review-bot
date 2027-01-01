@@ -121,7 +121,7 @@ func (b *Bot) replyThreads(ctx context.Context, st settings.Settings, mc *jobCli
 	// review: its fix check resolves the thread if the fix holds, without an
 	// answer, and only otherwise is the reply answered, against the new code.
 	// handleReview queues this job again once the review is done.
-	waitForReview := reviewComing(st, pr)
+	waitForReview := b.reviewComing(st, pr)
 	waiting := 0
 
 	denied := false // GitHub refused to resolve a thread: the others aren't tried
@@ -411,7 +411,8 @@ func reopenOwedKey(rootID int64) string {
 // review of j's PR (see replyThreads), so they're answered unless that
 // review's fix check resolved their threads. While a review is still due or
 // under way they go on waiting for it; one that a limit stops (the PR shows
-// "limit" or "daily") lets them go, as no review is coming soon.
+// "limit" or "daily") lets them go, as no review is coming soon, and so does
+// switching its repository off.
 func (b *Bot) releaseReplies(j job) {
 	k := prKey(j)
 	b.mu.Lock()
@@ -421,7 +422,7 @@ func (b *Bot) releaseReplies(j job) {
 		return
 	}
 	pr, err := b.store.GetPR(j.repo, j.number)
-	if err != nil || pr == nil || pr.Status == "pending" || pr.Status == "reviewing" {
+	if err != nil || pr == nil || pr.Status == "pending" && !b.reviewsOff(pr) || pr.Status == "reviewing" {
 		return // unreadable now: the next review of the PR tries again
 	}
 	b.mu.Lock()
@@ -435,9 +436,9 @@ func (b *Bot) releaseReplies(j job) {
 
 // reviewComing reports whether a review of a commit newer than the last one
 // reviewed is due or under way.
-func reviewComing(st settings.Settings, pr *store.PR) bool {
+func (b *Bot) reviewComing(st settings.Settings, pr *store.PR) bool {
 	return pr.HeadSHA != "" && pr.HeadSHA != pr.ReviewedSHA &&
-		(pr.Status == "pending" || pr.Status == "reviewing") && (st.Review.Enabled || pr.ForceRetry)
+		(pr.Status == "pending" && !b.reviewsOff(pr) || pr.Status == "reviewing") && (st.Review.Enabled || pr.ForceRetry)
 }
 
 var threadSchema = map[string]any{

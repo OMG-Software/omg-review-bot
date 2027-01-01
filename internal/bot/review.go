@@ -24,6 +24,9 @@ import (
 // closedBeforeStart is what a queued comment says once its PR has closed.
 const closedBeforeStart = "The pull request was closed before the review started."
 
+// repoOffBeforeStart is what it says once its repository is switched off.
+const repoOffBeforeStart = "The repository was turned off in the bot before the review started."
+
 var errSkip = errors.New("review skipped")
 var errAlreadyReviewed = errors.New("commit already reviewed")
 
@@ -233,7 +236,9 @@ func (b *Bot) startReview(ctx context.Context, j job, qn *queuedNotice, unsure e
 			}
 		}
 	}
-	if err != nil || pr == nil || !pr.Open || pr.Status == "reviewing" || waiting || !allowedRepo(st, pr.Repo) ||
+	// Queued just as its repository was switched off (see dropRepoReviews).
+	off := err == nil && pr != nil && !force && b.reviewsOff(pr)
+	if err != nil || pr == nil || !pr.Open || pr.Status == "reviewing" || waiting || off || !allowedRepo(st, pr.Repo) ||
 		(j.force && pr.AccountID != j.account) || // the name passed to another account since it was asked for
 		(!force && (pr.Status != "pending" || !st.Review.Enabled)) {
 		// A review postponed by a policy error is queued again and edits the
@@ -251,7 +256,7 @@ func (b *Bot) startReview(ctx context.Context, j job, qn *queuedNotice, unsure e
 			((j.force && pr.AccountID == j.account) || // retryForced queues it again
 				(!j.force && pr.Status == "pending")): // enqueueDue does, once the policy reads
 		default:
-			return nil, func() { b.closeQueued(qn, notReviewedReason(st, pr, j)) }
+			return nil, func() { b.closeQueued(qn, notReviewedReason(st, pr, j, off)) }
 		}
 		return nil, func() {}
 	}
@@ -478,13 +483,16 @@ func (b *Bot) syncHead(cur, pr *store.PR, fetched *github.PullRequest) {
 	}
 }
 
-// notReviewedReason says why a queued review didn't run, for its comment.
-func notReviewedReason(st settings.Settings, pr *store.PR, j job) string {
+// notReviewedReason says why a queued review didn't run, for its comment. off:
+// its repository is switched off.
+func notReviewedReason(st settings.Settings, pr *store.PR, j job, off bool) string {
 	switch {
 	case !pr.Open:
 		return closedBeforeStart
 	case !allowedRepo(st, pr.Repo):
 		return "The repository is paused, so it isn't reviewed."
+	case off:
+		return repoOffBeforeStart
 	case j.force && pr.AccountID != j.account:
 		return "The pull request now belongs to another organization."
 	case !st.Review.Enabled && !j.force:

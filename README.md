@@ -676,7 +676,9 @@ event checks it for replies, so polling only catches anything missed.
    in their *wait after push* aren't in the queue yet. When a PR is merged or closed, its queued
    review is dropped as soon as the bot hears of it (from a webhook, or the next poll), and its
    "Queued for review" comment says so. A review already running finishes, and a queued reply check
-   still runs. A PR's own
+   still runs. Turning a repo off under **Repositories** does the same for all its PRs at once,
+   including reviews asked for by hand. Turn it on again and the PRs still due a review are queued
+   again, but a request made by hand isn't remembered. A PR's own
    page shows a progress card while the bot has work for it: `Queued` while it waits for a slot, then
    what the bot is doing, how long that step and the whole job have taken, and, in a review, a cell
    for each part of the diff (done, being reviewed, waiting; up to 24 parts, past which the part is

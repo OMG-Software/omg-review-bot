@@ -4,7 +4,7 @@
 <div class="actions">
   {{if not .Org}}<form method="post" action="/repos/sync" class="inline"><button class="primary">Sync from GitHub</button></form>{{end}}
   <form method="post" action="{{.D.Base}}/all" class="inline"><input type="hidden" name="enabled" value="1"><button>Enable all</button></form>
-  <form method="post" action="{{.D.Base}}/all" class="inline" data-confirm="Disable automatic reviews for every repository{{if .Org}} in {{.Org.Login}}{{end}}?"><input type="hidden" name="enabled" value="0"><button>Disable all</button></form>
+  <form method="post" action="{{.D.Base}}/all" class="inline" data-confirm="Disable automatic reviews for every repository{{if .Org}} in {{.Org.Login}}{{end}}? Their queued reviews are removed."><input type="hidden" name="enabled" value="0"><button>Disable all</button></form>
   <span class="muted">{{.D.Enabled}} of {{len .D.Repos}} enabled</span>
 </div>
 {{else}}

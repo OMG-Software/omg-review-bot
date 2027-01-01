@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1113,5 +1114,67 @@ func TestSetAll(t *testing.T) {
 	n, _, _ := s.Get("n")
 	if a != "4" || n != "2" {
 		t.Errorf("after two increments: a = %q, n = %q", a, n)
+	}
+}
+
+// TestRepoOffNotDue: PRs of a repository that's switched off aren't due a
+// review, and take no place of the daily limit, unless someone asked for it.
+// Another account's repository of that name doesn't count.
+func TestRepoOffNotDue(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	for id, r := range map[int64]RepoTarget{1: {FullName: "a/off", AccountID: 1}, 2: {FullName: "a/on", AccountID: 1}, 3: {FullName: "a/moved", AccountID: 2}} {
+		if err := st.UpsertRepo(id, 10, r.AccountID, r.FullName, r.FullName == "a/on"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now := time.Now().Unix()
+	for i, p := range []PR{
+		{Repo: "a/off", Status: "pending"},
+		{Repo: "a/off", Status: "pending", HeldAt: now},
+		{Repo: "a/off", Status: "pending", ForceRetry: true},
+		{Repo: "a/off", Status: "pending", NotBefore: now + 600},
+		{Repo: "a/off", Status: "daily"},
+		{Repo: "a/off", Status: "daily", ForceRetry: true},
+		{Repo: "a/on", Status: "pending"},
+		{Repo: "a/on", Status: "daily"},
+		{Repo: "a/moved", Status: "pending"},
+	} {
+		p.Number, p.AccountID, p.Open = i+1, 1, true
+		if err := st.SavePR(&p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	numbers := func(prs []PR, err error) string {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []int
+		for _, p := range prs {
+			out = append(out, p.Number)
+		}
+		slices.Sort(out)
+		return fmt.Sprint(out)
+	}
+	if got := numbers(st.DuePRs(now)); got != "[3 7 9]" {
+		t.Errorf("due = %s", got)
+	}
+	if got := numbers(st.DailyCappedPRs()); got != "[6 8]" {
+		t.Errorf("held = %s", got)
+	}
+	if got := st.NextDue(now); got != 0 {
+		t.Errorf("next due at %d, want none", got)
+	}
+	if u, err := st.DailyReviewUsage(1, now-3600, now); err != nil || u != (DailyUsage{Due: 3}) {
+		t.Errorf("usage = %+v, %v", u, err)
+	}
+	for name, want := range map[string]bool{"a/off": true, "a/on": false, "a/moved": false, "a/unknown": false} {
+		if off, err := st.RepoOff(name, 1); err != nil || off != want {
+			t.Errorf("RepoOff(%s) = %v, %v", name, off, err)
+		}
 	}
 }

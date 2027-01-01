@@ -2,6 +2,8 @@ package bot
 
 import (
 	"cmp"
+	"errors"
+	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -131,16 +133,127 @@ func (b *Bot) Queue() []QueuedJob {
 // queued review is dropped, and its clone removed.
 func (b *Bot) prClosed(pr *store.PR) {
 	go b.clones.drop(pr.Repo, pr.Number) // off the caller's lock: a large clone takes a while to delete
-	if b.dropReview(pr.Repo, pr.Number) {
+	if b.dropReview(pr.Repo, pr.Number, closedBeforeStart) {
+		// Replies that waited for the review have none to wait for.
+		b.mu.Lock()
+		delete(b.repliesWaiting, prKey(job{repo: pr.Repo, number: pr.Number}))
+		b.mu.Unlock()
 		b.logAs(pr.AccountID, "info", pr.Repo, pr.Number, "dropped from the review queue: the pull request was merged or closed")
 	}
 }
 
-// dropReview takes a PR's review off the queue, and closes its queued comment.
-// It reports whether there was one. A review that has started isn't stopped,
-// but one asked for meanwhile, to run after it, is forgotten. A reply check
-// stays queued: people are still answered on a closed PR.
-func (b *Bot) dropReview(repo string, number int) (dropped bool) {
+// SetRepoEnabled switches a repository on or off. Switched off, its queued
+// reviews are dropped (see dropRepoReviews).
+func (b *Bot) SetRepoEnabled(id int64, on bool) error {
+	r, err := b.store.GetRepo(id)
+	if err != nil {
+		return err
+	}
+	if err := b.store.SetRepoEnabled(id, on); err != nil {
+		return err
+	}
+	defer b.Wake()
+	if on || r == nil {
+		return nil
+	}
+	return b.dropRepoReviews(*r)
+}
+
+// SetAllReposEnabled is SetRepoEnabled for every repository of one
+// organization (or of all, with store.AllAccounts).
+func (b *Bot) SetAllReposEnabled(accountID int64, on bool) error {
+	repos, err := b.store.ListRepos(accountID)
+	if err != nil {
+		return err
+	}
+	if err := b.store.SetAllReposEnabled(accountID, on); err != nil {
+		return err
+	}
+	defer b.Wake()
+	if on {
+		return nil
+	}
+	var errs []error
+	for _, r := range repos {
+		errs = append(errs, b.dropRepoReviews(r))
+	}
+	return errors.Join(errs...)
+}
+
+// dropRepoReviews takes the reviews of r, just switched off, off the queue,
+// those asked for by hand too. Reviews under way finish, and reply checks stay
+// queued. Its PRs stay due, for when it's switched on again (see
+// store.DuePRs), but a request made by hand is forgotten. One made from now on
+// is still carried out.
+func (b *Bot) dropRepoReviews(r store.Repo) error {
+	prs, err := b.forgetRequests(r)
+	if err != nil {
+		b.logAs(r.AccountID, "error", r.FullName, 0, "the repository was turned off, but its queued reviews couldn't be removed: %v", err)
+		return fmt.Errorf("%s was turned off, but its queued reviews couldn't be removed: %w", r.FullName, err)
+	}
+	for _, pr := range prs {
+		if b.dropReview(pr.Repo, pr.Number, repoOffBeforeStart) {
+			b.logAs(pr.AccountID, "info", pr.Repo, pr.Number, "dropped from the review queue: the repository was turned off")
+		}
+		// Replies waiting for a review that isn't coming now are answered.
+		b.releaseReplies(job{kind: jobReview, repo: pr.Repo, number: pr.Number})
+	}
+	return nil
+}
+
+// forgetRequests makes the reviews of r's open PRs that were asked for by hand,
+// and haven't started, automatic ones again, and gives up the places the daily
+// limit kept for its PRs. It returns those PRs, all of them.
+func (b *Bot) forgetRequests(r store.Repo) ([]store.PR, error) {
+	b.prMu.Lock()
+	defer b.prMu.Unlock()
+	open, err := b.store.OpenPRs(r.FullName)
+	if err != nil {
+		return nil, err
+	}
+	st := b.SettingsFor(r.AccountID)
+	var prs []store.PR
+	for _, pr := range open {
+		if pr.AccountID != r.AccountID {
+			continue // another account's repository had the name
+		}
+		status, forced, held := pr.Status, pr.ForceRetry, pr.HeldAt
+		switch pr.Status {
+		case "pending":
+			pr.ForceRetry, pr.HeldAt = false, 0
+			b.recompute(&pr, st) // the commit may have been reviewed already
+		case "daily":
+			pr.ForceRetry = false
+		}
+		if pr.Status != status || pr.ForceRetry != forced || pr.HeldAt != held {
+			if err := b.store.SavePR(&pr); err != nil {
+				return nil, err
+			}
+		}
+		prs = append(prs, pr)
+	}
+	return prs, nil
+}
+
+// reviewsOff reports whether pr isn't reviewed because its repository is
+// switched off: only a review asked for by hand is made then. If that can't be
+// read, it's taken to be on.
+func (b *Bot) reviewsOff(pr *store.PR) bool {
+	if pr.ForceRetry {
+		return false
+	}
+	off, err := b.store.RepoOff(pr.Repo, pr.AccountID)
+	if err != nil {
+		b.log.Warn("read whether the repository is on", "repo", pr.Repo, "err", err)
+	}
+	return off
+}
+
+// dropReview takes a PR's review off the queue, and closes its queued comment,
+// which then gives the reason. It reports whether there was one. A review that
+// has started isn't stopped, but one asked for meanwhile, to run after it, is
+// forgotten. A reply check stays queued: people are still answered.
+func (b *Bot) dropReview(repo string, number int, reason string) (dropped bool) {
 	want := job{kind: jobReview, repo: repo, number: number}
 	// A job goes by the name it was asked for under, whose case may differ.
 	same := func(key string) bool { return strings.EqualFold(key, want.key()) }
@@ -154,7 +267,7 @@ func (b *Bot) dropReview(repo string, number int) (dropped bool) {
 		dropped = true
 		if qn := b.notices[k]; qn != nil {
 			delete(b.notices, k)
-			b.closeDropped(qn, prKey(want))
+			b.closeDropped(qn, prKey(want), reason)
 		}
 		delete(b.queued, k)
 		delete(b.queuedFor, k)
@@ -176,15 +289,13 @@ func (b *Bot) dropReview(repo string, number int) (dropped bool) {
 			delete(b.orgHeld, org)
 		}
 	}
-	// Replies that waited for the review have none to wait for.
-	delete(b.repliesWaiting, prKey(want))
 	return true
 }
 
 // closeDropped starts closing qn, the queued comment of a dropped review of the
-// PR k (prKey). If the PR is reopened and queued again, that review's comment
+// PR k (prKey), with the reason. If the PR is reopened and queued again, that review's comment
 // waits for it (see postQueued). The caller holds mu.
-func (b *Bot) closeDropped(qn *queuedNotice, k string) {
+func (b *Bot) closeDropped(qn *queuedNotice, k, reason string) {
 	closed := make(chan struct{})
 	b.closing[k] = closed
 	go func() {
@@ -198,7 +309,7 @@ func (b *Bot) closeDropped(qn *queuedNotice, k string) {
 		}()
 		<-qn.done
 		if qn.id != 0 {
-			b.closeQueued(qn, closedBeforeStart)
+			b.closeQueued(qn, reason)
 		}
 	}()
 }
