@@ -747,7 +747,10 @@ event checks it for replies, so polling only catches anything missed.
    waits until every part has been reviewed and the two passes described below are done: such a pass seldom finds a serious problem, so in a review
    that runs out of time it's the one to go without, not a part nobody has looked at. A part with about 40,000
    characters of diff or more (roughly 800 changed lines) gets a deeper look: it always gets a
-   second pass, even when the first found nothing, and its repeat passes say so and point the model
+   second pass, even when the first found nothing. If the first found nothing serious, the second
+   comes once every part has had its first, so a slow model doesn't spend the review's time on one
+   part while nobody has looked at the others. If there's no time left for it, the follow-up
+   review makes it (see *partial review* below). The part's repeat passes say so and point the model
    at the defects a first read skips (what a failed or interrupted step leaves behind, saved
    results used after the access behind them was withdrawn, sibling entry points that skip a
    check, empty and boundary cases, docs that overstate), with its tools, function by function.
@@ -843,18 +846,23 @@ event checks it for replies, so polling only catches anything missed.
    isn't a failure: the account is paused, the PR stays `pending` with no attempt counted, and the
    review runs when the pause ends. Replies and answers to mentions wait for it too, but a
    request for a review in the PR is acted on at once (the review it queues waits). A review that fails after at
-   least one part finished is not thrown away. The job's time can run out, the model can
+   least one part finished is not thrown away. Its time can run out (45 minutes for each part of
+   the diff it looks at, or 30 on an org's own models, up to five parts' worth; it ends sooner if it's done
+   sooner), the model can
    refuse a request (a rate limit, say), or its reply can be invalid. The bot then posts a
    **partial review**: the findings of the parts that finished, never an approval (it is a
    comment, or a change request if the findings call for one). Its body says it is partial,
    why it stopped, and lists the files it did not review, and the notice comment says the
    same. A part that finished its first pass counts as finished, as it does when a later pass
-   of that part fails. A failure in the cross-part pass doesn't make a review partial, because
+   of that part fails. But if the time or a usage limit ran out before a pass that a part was still due
+   (a large part's second, or the one after a P1, P2 or P3), the review is partial too: it says how
+   many files are due a second look, doesn't approve, and the follow-up makes that pass. A failure in the cross-part pass doesn't make a review partial, because
    no file is left out. A push that stops a review still posts nothing. A partial review is
    not a failed attempt and doesn't put the PR in `error`: the PR stays `pending`, and
    a follow-up review starts after 5 minutes, or when the account's pause ends if a usage
    limit stopped it. The follow-up covers the files the partial
-   review did not reach, whole, on the same commit or on a later one (on a later one it also
+   review did not reach, whole (a large part gets both its passes), and then those still due a second
+   look, on the same commit or on a later one (on a later one it also
    covers the code changed since the partial review). Its findings are checked against the
    comments the bot already posted, so the partial review's findings aren't posted again. If
    the follow-up is partial too, the next one covers what is still left. A partial review

@@ -218,7 +218,7 @@ func (b *Bot) checkGivenUp(prs []*store.PR) {
 // hand may repeat an earlier review of the same commit, which isn't it.
 func (b *Bot) reviewPosted(pr *store.PR) bool {
 	rv, err := b.store.LatestPostedReview(pr.AccountID, pr.Repo, pr.Number)
-	return err == nil && rv != nil && pr.HeadSHA != "" && rv.HeadSHA == pr.HeadSHA && len(rv.Unreviewed) == 0 &&
+	return err == nil && rv != nil && pr.HeadSHA != "" && rv.HeadSHA == pr.HeadSHA && !rv.Unfinished() &&
 		sameBase(rv, pr) && (!pr.ForceRetry || rv.ID > pr.ReviewAfter)
 }
 
@@ -455,7 +455,7 @@ func (b *Bot) markPosting(rec *store.Review, ri reviewInfo, shown []bool, event 
 	rec.Status, rec.Event, rec.Summary = store.ReviewPosting, event, ri.summary
 	countPosted(rec, ri, shown)
 	if ri.partial != nil {
-		rec.Unreviewed = ri.partial.unreviewed
+		rec.Unreviewed, rec.SecondLook = ri.partial.unreviewed, ri.partial.secondLook
 	}
 	if err := b.store.UpdateReview(rec); err != nil {
 		rec.Status = "error"
@@ -539,7 +539,7 @@ func (b *Bot) confirmPosted(ctx context.Context, st settings.Settings, pr *store
 		return false, b.store.UpdateReview(rec)
 	}
 	// The rest, a newer commit or the change to a new base is still due.
-	covered = len(rec.Unreviewed) == 0 && rec.HeadSHA == pr.HeadSHA && sameBase(rec, pr)
+	covered = !rec.Unfinished() && rec.HeadSHA == pr.HeadSHA && sameBase(rec, pr)
 	if covered {
 		// Saved before the record: if either fails, the review is still looked
 		// for next time, and isn't made again.

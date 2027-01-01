@@ -265,6 +265,8 @@ var addedColumns = []struct{ table, column, alter string }{
 	// as a JSON array of SkippedFile. '' for none, and for reviews from before
 	// it was recorded.
 	{"reviews", "skipped", `ALTER TABLE reviews ADD COLUMN skipped TEXT NOT NULL DEFAULT ''`},
+	// second_look: see Review.SecondLook, as a JSON array. '' for none.
+	{"reviews", "second_look", `ALTER TABLE reviews ADD COLUMN second_look TEXT NOT NULL DEFAULT ''`},
 	// priority: see Repo.Priority. The default is DefaultRepoPriority.
 	{"repos", "priority", `ALTER TABLE repos ADD COLUMN priority INTEGER NOT NULL DEFAULT 3`},
 }
@@ -300,7 +302,7 @@ CREATE VIEW pulls_v AS SELECT repo, number, installation_id, title, author, url,
 DROP VIEW IF EXISTS reviews_v;
 CREATE VIEW reviews_v AS SELECT id, repo, number, head_sha, gh_review_id, url, summary, comments, notes, model, skill,
   status, error, raw, batches, prompt_tokens, completion_tokens, started_at, finished_at,
-  account_id, event, fixed, sev_p1, sev_p2, sev_p3, sev_p4, sev_p5, detailed, own_model, unreviewed, base_ref, skipped FROM reviews;
+  account_id, event, fixed, sev_p1, sev_p2, sev_p3, sev_p4, sev_p5, detailed, own_model, unreviewed, base_ref, skipped, second_look FROM reviews;
 DROP VIEW IF EXISTS users_v;
 CREATE VIEW users_v AS SELECT id, login, name, avatar_url, is_admin, disabled, session_epoch, created_at, last_login FROM users;
 DROP VIEW IF EXISTS orgs_v;
@@ -1057,9 +1059,16 @@ type Review struct {
 	// posted (Status "posted", Error says why it stopped) with what the
 	// finished parts found. Empty for a complete review.
 	Unreviewed []string
+	// SecondLook lists the files a partial review did look at, but whose next
+	// pass it had no time for. The next review makes that pass.
+	SecondLook []string
 	BaseRef    string        // the base branch it was made against ("" if not recorded)
 	Skipped    []SkippedFile // the changed files it left out, deleted ones aside
 }
+
+// Unfinished reports whether the review left files for a follow-up: some it did
+// not reach, or some still due a second look.
+func (r *Review) Unfinished() bool { return len(r.Unreviewed)+len(r.SecondLook) > 0 }
 
 // SkippedFile is a changed file a review didn't show a model, or showed only
 // in part.
@@ -1073,11 +1082,11 @@ type SkippedFile struct {
 
 func scanReview(sc scanner) (*Review, error) {
 	var r Review
-	var unreviewed, skipped string
+	var unreviewed, skipped, secondLook string
 	err := sc.Scan(&r.ID, &r.Repo, &r.Number, &r.HeadSHA, &r.GHReviewID, &r.URL, &r.Summary, &r.Comments,
 		&r.Notes, &r.Model, &r.Skill, &r.Status, &r.Error, &r.Raw, &r.Batches, &r.PromptTokens,
 		&r.CompletionTokens, &r.StartedAt, &r.FinishedAt,
-		&r.AccountID, &r.Event, &r.Fixed, &r.Sev[0], &r.Sev[1], &r.Sev[2], &r.Sev[3], &r.Sev[4], &r.Detailed, &r.OwnModel, &unreviewed, &r.BaseRef, &skipped)
+		&r.AccountID, &r.Event, &r.Fixed, &r.Sev[0], &r.Sev[1], &r.Sev[2], &r.Sev[3], &r.Sev[4], &r.Detailed, &r.OwnModel, &unreviewed, &r.BaseRef, &skipped, &secondLook)
 	if err == nil && unreviewed != "" {
 		if jerr := json.Unmarshal([]byte(unreviewed), &r.Unreviewed); jerr != nil {
 			return nil, fmt.Errorf("review %d: unreviewed files: %w", r.ID, jerr)
@@ -1086,6 +1095,11 @@ func scanReview(sc scanner) (*Review, error) {
 	if err == nil && skipped != "" {
 		if jerr := json.Unmarshal([]byte(skipped), &r.Skipped); jerr != nil {
 			return nil, fmt.Errorf("review %d: skipped files: %w", r.ID, jerr)
+		}
+	}
+	if err == nil && secondLook != "" {
+		if jerr := json.Unmarshal([]byte(secondLook), &r.SecondLook); jerr != nil {
+			return nil, fmt.Errorf("review %d: files due a second look: %w", r.ID, jerr)
 		}
 	}
 	return &r, err
@@ -1104,10 +1118,10 @@ VALUES(?,?,?,?,?,?,?,?,1,?)`,
 func (s *Store) UpdateReview(r *Review) error {
 	_, err := s.db.Exec(`UPDATE reviews SET head_sha=?, gh_review_id=?, url=?, summary=?, comments=?, notes=?, model=?,
 skill=?, status=?, error=?, raw=?, batches=?, prompt_tokens=?, completion_tokens=?, finished_at=?,
-event=?, fixed=?, sev_p1=?, sev_p2=?, sev_p3=?, sev_p4=?, sev_p5=?, unreviewed=?, base_ref=?, skipped=? WHERE id=?`,
+event=?, fixed=?, sev_p1=?, sev_p2=?, sev_p3=?, sev_p4=?, sev_p5=?, unreviewed=?, base_ref=?, skipped=?, second_look=? WHERE id=?`,
 		r.HeadSHA, r.GHReviewID, r.URL, r.Summary, r.Comments, r.Notes, r.Model, r.Skill, r.Status, r.Error,
 		r.Raw, r.Batches, r.PromptTokens, r.CompletionTokens, r.FinishedAt,
-		r.Event, r.Fixed, r.Sev[0], r.Sev[1], r.Sev[2], r.Sev[3], r.Sev[4], jsonColumn(r.Unreviewed), r.BaseRef, jsonColumn(r.Skipped), r.ID)
+		r.Event, r.Fixed, r.Sev[0], r.Sev[1], r.Sev[2], r.Sev[3], r.Sev[4], jsonColumn(r.Unreviewed), r.BaseRef, jsonColumn(r.Skipped), jsonColumn(r.SecondLook), r.ID)
 	return err
 }
 

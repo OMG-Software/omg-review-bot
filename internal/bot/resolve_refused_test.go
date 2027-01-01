@@ -147,7 +147,7 @@ func TestLeaveReserve(t *testing.T) {
 
 // A model that stops answering takes the time the work was given, not the
 // time kept for posting: what the earlier pass found is still posted, and the
-// review isn't retried from the start.
+// review isn't retried from the start. Only the pass it cut short is left.
 func TestReviewPostsWhatItFoundWhenTheModelRunsOutOfTime(t *testing.T) {
 	old := postReserve
 	postReserve = 2 * time.Second
@@ -164,7 +164,10 @@ func TestReviewPostsWhatItFoundWhenTheModelRunsOutOfTime(t *testing.T) {
 		pr, _ := e.st.GetPR("acme/web", 7)
 		t.Fatalf("reviews = %+v, want the first pass's finding posted; PR = %+v", e.gh.reviews, pr)
 	}
-	if pr, _ := e.st.GetPR("acme/web", 7); pr == nil || pr.Status != "reviewed" || pr.Attempts != 0 {
-		t.Errorf("PR = %+v, want reviewed with no failed attempt", pr)
+	if pr, _ := e.st.GetPR("acme/web", 7); pr == nil || pr.Status != "pending" || pr.Attempts != 0 {
+		t.Errorf("PR = %+v, want the pass it had no time for pending, with no failed attempt", pr)
+	}
+	if rec := lastReview(t, e.st); len(rec.Unreviewed) != 0 || len(rec.SecondLook) == 0 {
+		t.Errorf("unreviewed %v, due a second look %v; want only the second look left", rec.Unreviewed, rec.SecondLook)
 	}
 }
