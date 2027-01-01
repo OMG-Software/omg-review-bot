@@ -1433,6 +1433,48 @@ func (b *Bot) ReviewNow(repo string, number int, accountID int64) error {
 	return nil
 }
 
+// BaselinePRs returns the PRs ReviewBaselines would act on: those of
+// accountID's (or everyone's, with store.AllAccounts) that were already open
+// when their repository was first watched, where automatic reviews are on.
+func (b *Bot) BaselinePRs(accountID int64) ([]store.PR, error) {
+	prs, err := b.store.BaselinePRs(accountID)
+	if err != nil {
+		return nil, err
+	}
+	st := b.Settings()
+	return slices.DeleteFunc(prs, func(p store.PR) bool {
+		return !allowedRepo(st, p.Repo) || !b.settingsFor(st, p.AccountID).Review.Enabled
+	}), nil
+}
+
+// ReviewBaselines makes the PRs BaselinePRs gives due for an automatic
+// review, as if Review.ReviewExisting had been on when their repository was
+// first watched, and returns how many. Unlike ReviewNow, that keeps to the
+// draft and skip label settings, and a PR past the daily limit waits for room.
+func (b *Bot) ReviewBaselines(accountID int64) (int, error) {
+	b.prMu.Lock()
+	defer b.prMu.Unlock()
+	prs, err := b.BaselinePRs(accountID)
+	if err != nil {
+		return 0, err
+	}
+	n := 0
+	for i := range prs {
+		pr := &prs[i]
+		pr.ReviewedSHA, pr.NotBefore = "", 0
+		b.recompute(pr, b.SettingsFor(pr.AccountID))
+		if err := b.store.SavePR(pr); err != nil {
+			return n, err
+		}
+		if pr.Status == "pending" {
+			n++
+			b.logf("info", pr.Repo, pr.Number, "review requested for a PR that was open before the repository was watched")
+		}
+	}
+	b.Wake()
+	return n, nil
+}
+
 // CheckReplies queues an immediate scan for replies/mentions on a PR of
 // accountID's.
 func (b *Bot) CheckReplies(repo string, number int, accountID int64) error {

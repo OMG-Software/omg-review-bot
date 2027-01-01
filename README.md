@@ -252,7 +252,9 @@ reviewed.
 > PRs that were already open the first time a repo is watched are marked `baseline` and skipped,
 > so a backlog doesn't tie up your GPU for hours. To review one, open it on the **Pull requests**
 > page and click **Review now**, or comment `@<app-name> review` on the PR. To review the whole
-> backlog, tick *Also review PRs that were already open* in Settings before syncing.
+> backlog, tick *Also review PRs that were already open* in Settings before syncing, or click
+> **Review all baseline PRs** on the **Pull requests** page afterwards (org owners and
+> administrators). Drafts, PRs with a skip label, and repositories with reviews off are left out.
 
 ## Organizations and sign-in
 
@@ -288,7 +290,7 @@ soon as one of its current GitHub admins signs in, or an administrator makes som
 | Role | Can |
 |---|---|
 | Member | See the org's overview and statistics, pull requests, reviews (including the model's raw output) and activity, and ask for a review with **Review now** |
-| Owner | Also turn repositories on and off, stop reviews on a PR, manage members, and change the org's review settings |
+| Owner | Also turn repositories on and off, stop reviews on a PR, review all `baseline` PRs at once, manage members, and change the org's review settings |
 | Administrator | Everything, in every org: the instance settings, model, skill, users and webhook deliveries |
 
 The password administrator is always an administrator. On the **Users** page they can make a

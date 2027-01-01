@@ -147,6 +147,7 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /orgs", s.orgsPage)
 	m.HandleFunc("GET /orgs/{org}", s.orgOverview)
 	m.HandleFunc("GET /orgs/{org}/prs", s.orgPRs)
+	m.HandleFunc("POST /orgs/{org}/prs/review-baseline", s.orgReviewBaselines)
 	m.HandleFunc("GET /orgs/{org}/reviews", s.orgReviews)
 	m.HandleFunc("GET /orgs/{org}/repos", s.orgRepos)
 	m.HandleFunc("POST /orgs/{org}/repos/all", s.orgReposAll)
@@ -174,6 +175,7 @@ func (s *Server) routes() {
 	// Administrators only.
 	a := func(pattern string, h http.HandlerFunc) { m.HandleFunc(pattern, s.adminOnly(h)) }
 	a("GET /prs", s.prsPage)
+	a("POST /prs/review-baseline", s.allReviewBaselines)
 	a("GET /queue", s.queuePage)
 	a("GET /metrics", s.adminMetrics)
 	a("GET /reviews", s.reviewsPage)

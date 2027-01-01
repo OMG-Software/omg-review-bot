@@ -299,13 +299,35 @@ func (s *Server) prList(w http.ResponseWriter, r *http.Request, p page, accountI
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	var baselines []store.PR
+	if accountID == store.AllAccounts || me(r).CanManage(accountID) { // the first is for administrators only
+		if baselines, err = s.bot.BaselinePRs(accountID); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+	}
 	p.D = map[string]any{"PRs": prs, "All": f.IncludeClosed, "Status": f.Status, "Author": f.Author,
-		"Statuses": prStatuses, "Authors": authors, "Base": base}
+		"Statuses": prStatuses, "Authors": authors, "Base": base, "Baselines": len(baselines)}
 	s.render(w, r, "prs.html", p)
 }
 
 func (s *Server) prsPage(w http.ResponseWriter, r *http.Request) {
 	s.prList(w, r, page{Title: "Pull requests", Nav: "prs"}, store.AllAccounts, "/prs")
+}
+
+func (s *Server) allReviewBaselines(w http.ResponseWriter, r *http.Request) {
+	s.reviewBaselines(w, r, store.AllAccounts, "/prs")
+}
+
+// reviewBaselines queues the PRs of one organization (or all of them) that
+// were open before their repository was watched, and goes back to the list.
+func (s *Server) reviewBaselines(w http.ResponseWriter, r *http.Request, accountID int64, base string) {
+	n, err := s.bot.ReviewBaselines(accountID)
+	if err != nil {
+		s.redirectErr(w, r, base, err)
+		return
+	}
+	s.redirectMsg(w, r, base, fmt.Sprintf("Reviews queued: %d. Drafts and PRs with a skip label are left out.", n))
 }
 
 func prKey(r *http.Request) (string, int, error) {

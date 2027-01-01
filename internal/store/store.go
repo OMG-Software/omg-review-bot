@@ -989,6 +989,14 @@ func (s *Store) NextDue(after int64) int64 {
 	return n.Int64
 }
 
+// BaselinePRs returns the open PRs of one organization (or all, with
+// AllAccounts) that were open before their repository was watched, and so
+// weren't reviewed. Those of repositories switched off are left out.
+func (s *Store) BaselinePRs(accountID int64) ([]PR, error) {
+	return s.queryPRs(`SELECT * FROM pulls_v WHERE status='baseline' AND open=1 AND (?=-1 OR account_id=?)
+  AND EXISTS (SELECT 1 FROM repos WHERE full_name=pulls_v.repo AND account_id=pulls_v.account_id AND enabled=1) ORDER BY repo, number`, acct(accountID)...)
+}
+
 // LimitedPRs returns the open PRs held at their review limit.
 func (s *Store) LimitedPRs() ([]PR, error) {
 	return s.queryPRs(`SELECT * FROM pulls_v WHERE status='limit' AND open=1`)
