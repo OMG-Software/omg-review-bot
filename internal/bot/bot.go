@@ -1544,11 +1544,12 @@ func (b *Bot) ReviewBaselines(accountID int64) (int, error) {
 		return 0, err
 	}
 	// Logged without prMu: a backlog can be long, and each entry is a write.
+	// So under the account it was saved with, as the PR may have changed since.
 	n := 0
 	for _, pr := range prs {
 		if pr.Status == "pending" {
 			n++
-			b.logf("info", pr.Repo, pr.Number, "review requested for a PR that was open before the repository was watched")
+			b.logAs(pr.AccountID, "info", pr.Repo, pr.Number, "review requested for a PR that was open before the repository was watched")
 		}
 	}
 	b.Wake()
