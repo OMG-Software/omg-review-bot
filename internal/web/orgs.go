@@ -158,13 +158,15 @@ func (s *Server) orgRepoToggle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	rp, err := s.store.GetRepo(id)
-	if err != nil || rp == nil || rp.AccountID != org.ID {
-		s.notFound(w, r)
+	// Only if it's this organization's as it's switched: it may have moved to
+	// another since the page was shown.
+	found, err := s.bot.SetRepoEnabled(id, org.ID, r.FormValue("enabled") == "1")
+	if err != nil {
+		s.redirectErr(w, r, orgBase(org)+"/repos", err)
 		return
 	}
-	if err := s.bot.SetRepoEnabled(id, r.FormValue("enabled") == "1"); err != nil {
-		s.redirectErr(w, r, orgBase(org)+"/repos", err)
+	if !found {
+		s.notFound(w, r)
 		return
 	}
 	http.Redirect(w, r, orgBase(org)+"/repos", http.StatusSeeOther)

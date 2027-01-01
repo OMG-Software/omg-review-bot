@@ -524,7 +524,7 @@ func (s *Server) reposAll(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) repoToggle(w http.ResponseWriter, r *http.Request) {
 	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	if err := s.bot.SetRepoEnabled(id, r.FormValue("enabled") == "1"); err != nil {
+	if _, err := s.bot.SetRepoEnabled(id, store.AllAccounts, r.FormValue("enabled") == "1"); err != nil {
 		s.redirectErr(w, r, "/repos", err)
 		return
 	}

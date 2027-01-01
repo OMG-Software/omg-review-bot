@@ -366,6 +366,9 @@ func (b *Bot) settleReview(ctx context.Context, j job, r *startedReview, fetched
 		return
 	}
 	defer b.clearInterrupted(cur)
+	// Its repository was switched off meanwhile: no further review is made on
+	// the strength of this request (see store.SetRepoEnabled).
+	force = force && cur.ForceRetry
 	closed := false
 	cur.Status = "" // leave "reviewing" so recompute can decide
 	cur.ForceRetry = false

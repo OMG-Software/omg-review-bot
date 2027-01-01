@@ -142,24 +142,23 @@ func (b *Bot) prClosed(pr *store.PR) {
 	}
 }
 
-// SetRepoEnabled switches a repository on or off. Switched off, its queued
-// reviews are dropped (see dropRepoReviews). That's one step under prMu, so a
-// review asked for by hand meanwhile counts as asked for before or after it.
-func (b *Bot) SetRepoEnabled(id int64, on bool) error {
+// SetRepoEnabled switches a repository of accountID's (of any, with
+// store.AllAccounts) on or off. It's false if there's none. Switched off, its
+// queued reviews are dropped (see dropRepoReviews). That's one step under prMu,
+// so a review that starts or is asked for by hand meanwhile does so either
+// before or after it.
+func (b *Bot) SetRepoEnabled(id, accountID int64, on bool) (found bool, err error) {
 	b.prMu.Lock()
 	defer b.prMu.Unlock()
-	r, err := b.store.GetRepo(id)
-	if err != nil {
-		return err
-	}
-	if err := b.store.SetRepoEnabled(id, on); err != nil {
-		return err
+	r, err := b.store.SetRepoEnabled(id, accountID, on)
+	if err != nil || r == nil {
+		return false, err
 	}
 	defer b.Wake()
-	if on || r == nil {
-		return nil
+	if on {
+		return true, nil
 	}
-	return b.dropRepoReviews(*r)
+	return true, b.dropRepoReviews(*r)
 }
 
 // SetAllReposEnabled is SetRepoEnabled for every repository of one
@@ -167,11 +166,8 @@ func (b *Bot) SetRepoEnabled(id int64, on bool) error {
 func (b *Bot) SetAllReposEnabled(accountID int64, on bool) error {
 	b.prMu.Lock()
 	defer b.prMu.Unlock()
-	repos, err := b.store.ListRepos(accountID)
+	repos, err := b.store.SetAllReposEnabled(accountID, on)
 	if err != nil {
-		return err
-	}
-	if err := b.store.SetAllReposEnabled(accountID, on); err != nil {
 		return err
 	}
 	defer b.Wake()
@@ -188,15 +184,28 @@ func (b *Bot) SetAllReposEnabled(accountID int64, on bool) error {
 // dropRepoReviews takes the reviews of r, just switched off, off the queue,
 // those asked for by hand too. Reviews under way finish, and reply checks stay
 // queued. Its PRs stay due, for when it's switched on again (see
-// store.DuePRs), but a request made by hand is forgotten. One made from now on
-// is still carried out. The caller holds prMu.
+// store.DuePRs), but the store has forgotten the requests made by hand. One
+// made from now on is still carried out. The caller holds prMu.
 func (b *Bot) dropRepoReviews(r store.Repo) error {
-	prs, err := b.forgetRequests(r)
+	prs, err := b.store.OpenPRs(r.FullName)
 	if err != nil {
 		b.logAs(r.AccountID, "error", r.FullName, 0, "the repository was turned off, but its queued reviews couldn't be removed: %v", err)
 		return fmt.Errorf("%s was turned off, but its queued reviews couldn't be removed: %w", r.FullName, err)
 	}
+	st := b.SettingsFor(r.AccountID)
 	for _, pr := range prs {
+		if pr.AccountID != r.AccountID {
+			continue // another account's repository had the name
+		}
+		if pr.Status == "pending" {
+			// Its commit may have been reviewed already, and only be due again
+			// as someone asked. If that isn't saved, the next poll works it out.
+			if b.recompute(&pr, st); pr.Status != "pending" {
+				if err := b.store.SavePR(&pr); err != nil {
+					b.log.Warn("save a PR of a repository turned off", "repo", pr.Repo, "pr", pr.Number, "err", err)
+				}
+			}
+		}
 		if b.dropReview(pr.Repo, pr.Number, repoOffBeforeStart) {
 			b.logAs(pr.AccountID, "info", pr.Repo, pr.Number, "dropped from the review queue: the repository was turned off")
 		}
@@ -204,39 +213,6 @@ func (b *Bot) dropRepoReviews(r store.Repo) error {
 		b.releaseReplies(job{kind: jobReview, repo: pr.Repo, number: pr.Number})
 	}
 	return nil
-}
-
-// forgetRequests makes the reviews of r's open PRs that were asked for by hand,
-// and haven't started, automatic ones again, and gives up the places the daily
-// limit kept for its PRs. It returns those PRs, all of them. The caller holds
-// prMu.
-func (b *Bot) forgetRequests(r store.Repo) ([]store.PR, error) {
-	open, err := b.store.OpenPRs(r.FullName)
-	if err != nil {
-		return nil, err
-	}
-	st := b.SettingsFor(r.AccountID)
-	var prs []store.PR
-	for _, pr := range open {
-		if pr.AccountID != r.AccountID {
-			continue // another account's repository had the name
-		}
-		status, forced, held := pr.Status, pr.ForceRetry, pr.HeldAt
-		switch pr.Status {
-		case "pending":
-			pr.ForceRetry, pr.HeldAt = false, 0
-			b.recompute(&pr, st) // the commit may have been reviewed already
-		case "daily":
-			pr.ForceRetry = false
-		}
-		if pr.Status != status || pr.ForceRetry != forced || pr.HeldAt != held {
-			if err := b.store.SavePR(&pr); err != nil {
-				return nil, err
-			}
-		}
-		prs = append(prs, pr)
-	}
-	return prs, nil
 }
 
 // reviewsOff reports whether pr isn't reviewed because its repository is

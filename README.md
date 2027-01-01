@@ -677,7 +677,8 @@ event checks it for replies, so polling only catches anything missed.
    review is dropped as soon as the bot hears of it (from a webhook, or the next poll), and its
    "Queued for review" comment says so. A review already running finishes, and a queued reply check
    still runs. Turning a repo off under **Repositories** does the same for all its PRs at once,
-   including reviews asked for by hand. Turn it on again and the PRs still due a review are queued
+   including reviews asked for by hand, and a running review that fails isn't tried again while the
+   repo is off. Turn it on again and the PRs still due a review are queued
    again, but a request made by hand isn't remembered. A PR's own
    page shows a progress card while the bot has work for it: `Queued` while it waits for a slot, then
    what the bot is doing, how long that step and the whole job have taken, and, in a review, a cell

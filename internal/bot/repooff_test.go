@@ -1,6 +1,7 @@
 package bot
 
 import (
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -12,7 +13,7 @@ import (
 // setRepoOn switches acme/web (repository 100) on or off.
 func (e *reviewEnv) setRepoOn(t *testing.T, on bool) {
 	t.Helper()
-	if err := e.b.SetRepoEnabled(100, on); err != nil {
+	if _, err := e.b.SetRepoEnabled(100, 500, on); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -22,7 +23,7 @@ func (e *reviewEnv) setRepoOn(t *testing.T, on bool) {
 // other repositories' jobs still run.
 func TestRepoOffDropsQueuedReviews(t *testing.T) {
 	for name, off := range map[string]func(*Bot) error{
-		"one": func(b *Bot) error { return b.SetRepoEnabled(100, false) },
+		"one": func(b *Bot) error { _, err := b.SetRepoEnabled(100, 500, false); return err },
 		"all": func(b *Bot) error { return b.SetAllReposEnabled(500, false) },
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -242,7 +243,7 @@ func TestRepoOffExcludesRequests(t *testing.T) {
 	waitQueued(e.b)
 	e.b.mu.Lock() // holds up dropping the review, not the switch itself
 	done := make(chan error, 1)
-	go func() { done <- e.b.SetRepoEnabled(100, false) }()
+	go func() { _, err := e.b.SetRepoEnabled(100, 500, false); done <- err }()
 	for off := false; !off; time.Sleep(time.Millisecond) {
 		r, err := e.st.GetRepo(100)
 		if err != nil {
@@ -261,5 +262,57 @@ func TestRepoOffExcludesRequests(t *testing.T) {
 	}
 	if got := queueNames(e.b); got != "" {
 		t.Errorf("queue = %s, want it empty", got)
+	}
+}
+
+// A manual review under way as its repository is switched off finishes, but
+// isn't tried again if it fails, or if the bot stops during it. One asked for
+// while the repository is off is.
+func TestRepoOffManualReviewUnderWay(t *testing.T) {
+	failed := errors.New("model unreachable")
+	for name, c := range map[string]struct {
+		offFirst, restart bool // switched off before the review; the bot stops during it
+		again             bool
+	}{
+		"fails":                       {false, false, false},
+		"bot stops":                   {false, true, false},
+		"fails, asked for while off":  {true, false, true},
+		"bot stops, asked for it off": {true, true, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newReviewEnv(t, cleanReview, noApproval)
+			if err := e.st.UpsertRepo(100, 10, 500, "acme/web", true); err != nil {
+				t.Fatal(err)
+			}
+			if err := e.st.SavePR(&store.PR{Repo: "acme/web", Number: 7, AccountID: 500, Open: true, HeadSHA: "aaa111", Status: "pending"}); err != nil {
+				t.Fatal(err)
+			}
+			if c.offFirst {
+				e.setRepoOn(t, false)
+			}
+			j := job{kind: jobReview, repo: "acme/web", number: 7, org: 500, force: true, account: 500}
+			r, _ := e.b.startReview(e.ctx, j, nil, nil)
+			if r == nil {
+				t.Fatal("the review didn't start")
+			}
+			if !c.offFirst {
+				e.setRepoOn(t, false)
+			}
+			if pr, _ := e.st.GetPR("acme/web", 7); pr.Status != "reviewing" {
+				t.Fatalf("PR = %+v, want its review still under way", pr)
+			}
+			if c.restart {
+				e.b.recoverInterrupted()
+			} else {
+				e.b.settleReview(e.ctx, j, r, nil, failed)
+			}
+			pr, _ := e.st.GetPR("acme/web", 7)
+			if pr.Status != "pending" || pr.ForceRetry != c.again {
+				t.Errorf("PR = %+v, want it asked for = %v", pr, c.again)
+			}
+			if due, err := e.st.DuePRs(time.Now().Add(time.Hour).Unix()); err != nil || (len(due) == 1) != c.again {
+				t.Errorf("due = %+v (%v), want it due = %v", due, err, c.again)
+			}
+		})
 	}
 }

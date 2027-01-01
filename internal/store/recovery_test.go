@@ -96,7 +96,7 @@ func TestMovedRepoFollowsTheDefault(t *testing.T) {
 	if enabled(600) {
 		t.Error("a repository moved to an organization that doesn't watch new ones is watched")
 	}
-	if err := st.SetRepoEnabled(100, true); err != nil {
+	if _, err := st.SetRepoEnabled(100, AllAccounts, true); err != nil {
 		t.Fatal(err)
 	}
 	put(600, "beta/web", false)

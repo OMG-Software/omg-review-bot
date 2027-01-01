@@ -752,16 +752,68 @@ func (s *Store) GetRepoByName(fullName string) (*Repo, error) {
 	return r, err
 }
 
-func (s *Store) SetRepoEnabled(id int64, enabled bool) error {
-	// Clearing the ETag forces a full fetch next poll so changes made while disabled are seen.
-	_, err := s.db.Exec(`UPDATE repos SET enabled=?, etag='' WHERE id=?`, b2i(enabled), id)
-	return err
+// SetRepoEnabled switches a repository of accountID's (of any, with
+// AllAccounts) on or off, and returns it as it is now: nil if there's none.
+// Switched off, the reviews of its PRs asked for by hand are forgotten too (see
+// setReposEnabled).
+func (s *Store) SetRepoEnabled(id, accountID int64, enabled bool) (*Repo, error) {
+	repos, err := s.setReposEnabled(false, id, accountID, enabled)
+	if err != nil || len(repos) == 0 {
+		return nil, err
+	}
+	return &repos[0], nil
 }
 
-// SetAllReposEnabled switches every repository of one organization (or of all, with AllAccounts).
-func (s *Store) SetAllReposEnabled(accountID int64, enabled bool) error {
-	_, err := s.db.Exec(`UPDATE repos SET enabled=?, etag='' WHERE (?=-1 OR account_id=?)`, b2i(enabled), accountID, accountID)
-	return err
+// SetAllReposEnabled is SetRepoEnabled for every repository of one
+// organization (or of all, with AllAccounts). It returns them.
+func (s *Store) SetAllReposEnabled(accountID int64, enabled bool) ([]Repo, error) {
+	return s.setReposEnabled(true, 0, accountID, enabled)
+}
+
+// setReposEnabled switches accountID's repositories, all of them or the one
+// with that ID. Switched off, in the same step, the reviews of their PRs that
+// were asked for by hand are automatic ones again, so none is made while the
+// repository is off. That includes those under way, which finish but aren't
+// tried again. The places the daily limit kept for the PRs are given up.
+func (s *Store) setReposEnabled(all bool, id, accountID int64, enabled bool) (repos []Repo, err error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err != nil {
+			_ = tx.Rollback()
+		}
+	}()
+	// Clearing the ETag forces a full fetch next poll so changes made while disabled are seen.
+	if _, err = tx.Exec(`UPDATE repos SET enabled=?, etag='' WHERE (? OR id=?) AND (?=-1 OR account_id=?)`,
+		b2i(enabled), all, id, accountID, accountID); err != nil {
+		return nil, err
+	}
+	if !enabled {
+		if _, err = tx.Exec(`UPDATE pulls SET force_retry=0, held_at=CASE WHEN status='pending' THEN 0 ELSE held_at END
+WHERE open=1 AND (force_retry=1 OR held_at>0)
+  AND (repo, account_id) IN (SELECT full_name, account_id FROM repos WHERE (? OR id=?) AND (?=-1 OR account_id=?))`,
+			all, id, accountID, accountID); err != nil {
+			return nil, err
+		}
+	}
+	rows, err := tx.Query(`SELECT * FROM repos_v WHERE (? OR id=?) AND (?=-1 OR account_id=?)`, all, id, accountID, accountID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var r *Repo
+		if r, err = scanRepo(rows); err != nil {
+			return nil, err
+		}
+		repos = append(repos, *r)
+	}
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return repos, tx.Commit()
 }
 
 // RepoOff reports whether accountID's repository of that name is switched off.
