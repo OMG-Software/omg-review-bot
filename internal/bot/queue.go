@@ -143,8 +143,11 @@ func (b *Bot) prClosed(pr *store.PR) {
 }
 
 // SetRepoEnabled switches a repository on or off. Switched off, its queued
-// reviews are dropped (see dropRepoReviews).
+// reviews are dropped (see dropRepoReviews). That's one step under prMu, so a
+// review asked for by hand meanwhile counts as asked for before or after it.
 func (b *Bot) SetRepoEnabled(id int64, on bool) error {
+	b.prMu.Lock()
+	defer b.prMu.Unlock()
 	r, err := b.store.GetRepo(id)
 	if err != nil {
 		return err
@@ -162,6 +165,8 @@ func (b *Bot) SetRepoEnabled(id int64, on bool) error {
 // SetAllReposEnabled is SetRepoEnabled for every repository of one
 // organization (or of all, with store.AllAccounts).
 func (b *Bot) SetAllReposEnabled(accountID int64, on bool) error {
+	b.prMu.Lock()
+	defer b.prMu.Unlock()
 	repos, err := b.store.ListRepos(accountID)
 	if err != nil {
 		return err
@@ -184,7 +189,7 @@ func (b *Bot) SetAllReposEnabled(accountID int64, on bool) error {
 // those asked for by hand too. Reviews under way finish, and reply checks stay
 // queued. Its PRs stay due, for when it's switched on again (see
 // store.DuePRs), but a request made by hand is forgotten. One made from now on
-// is still carried out.
+// is still carried out. The caller holds prMu.
 func (b *Bot) dropRepoReviews(r store.Repo) error {
 	prs, err := b.forgetRequests(r)
 	if err != nil {
@@ -203,10 +208,9 @@ func (b *Bot) dropRepoReviews(r store.Repo) error {
 
 // forgetRequests makes the reviews of r's open PRs that were asked for by hand,
 // and haven't started, automatic ones again, and gives up the places the daily
-// limit kept for its PRs. It returns those PRs, all of them.
+// limit kept for its PRs. It returns those PRs, all of them. The caller holds
+// prMu.
 func (b *Bot) forgetRequests(r store.Repo) ([]store.PR, error) {
-	b.prMu.Lock()
-	defer b.prMu.Unlock()
 	open, err := b.store.OpenPRs(r.FullName)
 	if err != nil {
 		return nil, err
@@ -252,7 +256,7 @@ func (b *Bot) reviewsOff(pr *store.PR) bool {
 // dropReview takes a PR's review off the queue, and closes its queued comment,
 // which then gives the reason. It reports whether there was one. A review that
 // has started isn't stopped, but one asked for meanwhile, to run after it, is
-// forgotten. A reply check stays queued: people are still answered.
+// forgotten. One waiting to be queued again (see requeueForced) is dropped too. A reply check stays queued: people are still answered.
 func (b *Bot) dropReview(repo string, number int, reason string) (dropped bool) {
 	want := job{kind: jobReview, repo: repo, number: number}
 	// A job goes by the name it was asked for under, whose case may differ.
@@ -273,6 +277,16 @@ func (b *Bot) dropReview(repo string, number int, reason string) (dropped bool) 
 		delete(b.queuedFor, k)
 		delete(b.queuedAt, k)
 		delete(b.upgrades, k)
+	}
+	for k, r := range b.retrying {
+		if !same(k) {
+			continue
+		}
+		dropped = true
+		delete(b.retrying, k)
+		if r.qn != nil {
+			b.closeDropped(r.qn, prKey(want), reason)
+		}
 	}
 	if !dropped {
 		return false

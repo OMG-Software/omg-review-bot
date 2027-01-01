@@ -198,3 +198,68 @@ func TestRepoOffReleasesReplies(t *testing.T) {
 		})
 	}
 }
+
+// A manual review put off, as its organization's policy couldn't be read, is
+// dropped with the queued ones, and its comment says why. One asked for after
+// the switch is still made.
+func TestRepoOffCancelsPostponedReview(t *testing.T) {
+	e := newReviewEnv(t, cleanReview, noApproval)
+	e.b.pollOnce(e.ctx)
+	j := e.b.dequeued(<-e.b.jobs)
+	j.force, j.account = true, 500
+	e.b.policyRetry = 200 * time.Millisecond
+	e.b.retryForced(j, e.b.takeQueued(e.ctx, j))
+	e.b.reviewDone(j)
+
+	e.setRepoOn(t, false)
+	e.waitEdited(t, 9001, repoOffBeforeStart)
+	time.Sleep(3 * e.b.policyRetry)
+	if got := queueNames(e.b); got != "" {
+		t.Errorf("queue = %s, want it empty", got)
+	}
+
+	// A later request has the PR's comment: dropping the earlier one's retry
+	// leaves that as it is.
+	e.b.policyRetry = time.Hour
+	e.b.retryForced(j, &queuedNotice{done: make(chan struct{})})
+	if err := e.b.ReviewNow("acme/web", 7, 500); err != nil {
+		t.Fatal(err)
+	}
+	if r := e.b.retrying[j.key()]; r == nil || r.qn != nil {
+		t.Errorf("retry = %+v, want it without the comment", r)
+	}
+	drain(e.ctx, e.b)
+	if len(e.gh.reviews) != 1 {
+		t.Errorf("%d reviews, want the one asked for after the switch", len(e.gh.reviews))
+	}
+}
+
+// Switching a repository off and dropping its reviews is one step for a review
+// asked for by hand, which can't be taken on, and then dropped, in between.
+func TestRepoOffExcludesRequests(t *testing.T) {
+	e := newReviewEnv(t, cleanReview, noApproval)
+	e.b.pollOnce(e.ctx)
+	waitQueued(e.b)
+	e.b.mu.Lock() // holds up dropping the review, not the switch itself
+	done := make(chan error, 1)
+	go func() { done <- e.b.SetRepoEnabled(100, false) }()
+	for off := false; !off; time.Sleep(time.Millisecond) {
+		r, err := e.st.GetRepo(100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		off = !r.Enabled
+	}
+	time.Sleep(50 * time.Millisecond)
+	if e.b.prMu.TryLock() {
+		e.b.prMu.Unlock()
+		t.Error("a review could be asked for between the switch and dropping the queued ones")
+	}
+	e.b.mu.Unlock()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if got := queueNames(e.b); got != "" {
+		t.Errorf("queue = %s, want it empty", got)
+	}
+}

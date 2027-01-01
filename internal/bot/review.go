@@ -232,7 +232,7 @@ func (b *Bot) startReview(ctx context.Context, j job, qn *queuedNotice, unsure e
 			policyErr = true
 			b.logf("warn", pr.Repo, pr.Number, "review postponed: couldn't read the organization's policy: %v", err)
 			if j.force && pr.AccountID == j.account {
-				b.retryForced(j)
+				b.retryForced(j, qn)
 			}
 		}
 	}
@@ -502,24 +502,41 @@ func notReviewedReason(st settings.Settings, pr *store.PR, j job, off bool) stri
 }
 
 // retryForced queues a manual review again once its organization's policy
-// couldn't be read, waiting twice as long each time, up to half an hour.
-func (b *Bot) retryForced(j job) {
+// couldn't be read, waiting twice as long each time, up to half an hour. qn is
+// its queued comment.
+func (b *Bot) retryForced(j job, qn *queuedNotice) {
 	j.tries++
 	wait := b.policyRetry
 	for i := 1; i < j.tries && wait < 30*time.Minute; i++ {
 		wait *= 2
 	}
-	b.requeueForced(j, min(wait, 30*time.Minute))
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.requeueForced(j, min(wait, 30*time.Minute), qn)
 }
 
 // requeueForced queues manual review j after wait, and keeps trying while
-// the queue is full, so the request isn't dropped.
-func (b *Bot) requeueForced(j job, wait time.Duration) {
+// the queue is full, so the request isn't dropped, unless dropReview cancels
+// it. qn is the comment that still says it's queued, if any. The caller holds mu.
+func (b *Bot) requeueForced(j job, wait time.Duration, qn *queuedNotice) {
+	r := &forcedRetry{qn: qn}
+	b.retrying[j.key()] = r // in place of an earlier one: one review is enough
 	time.AfterFunc(wait, func() {
-		if b.push(j) == queueFull {
-			b.requeueForced(j, wait)
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if b.retrying[j.key()] != r {
+			return
+		}
+		delete(b.retrying, j.key())
+		if b.pushLocked(j) == queueFull {
+			b.requeueForced(j, wait, r.qn)
 		}
 	})
+}
+
+// forcedRetry is a manual review to be queued again after a wait.
+type forcedRetry struct {
+	qn *queuedNotice // its queued comment; nil if it has none, or a later review has it
 }
 
 // announceReview posts the review-started notice (see announceNotice).
