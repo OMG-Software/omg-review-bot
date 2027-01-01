@@ -9,13 +9,18 @@
     <select name="status"><option value="">Any result</option>
       {{range .D.Statuses}}<option value="{{.}}" {{if eq . $.D.Status}}selected{{end}}>{{.}}</option>{{end}}
     </select></label>
-  <div class="actions end"><button>Filter</button>{{if or .D.Repo .D.Status}} <a href="{{.D.Base}}">Clear</a>{{end}}</div>
+  <label>Findings
+    <select name="level"><option value="">Any level</option>
+      {{range $n := .D.Levels}}<option value="{{$n}}" {{if eq $n $.D.Level}}selected{{end}}>With P{{$n}}</option>{{end}}
+    </select></label>
+  {{if .D.Sort}}<input type="hidden" name="sort" value="{{.D.Sort}}"><input type="hidden" name="dir" value="{{.D.Dir}}">{{end}}
+  <div class="actions end"><button>Filter</button>{{if or .D.Repo .D.Status .D.Level}} <a href="{{.D.Base}}">Clear</a>{{end}}</div>
 </form>
 <div class="card">
   <p class="muted">{{.D.Total}} reviews{{if gt .D.Pages 1}} · page {{.D.Page}} of {{.D.Pages}}{{end}}</p>
   {{if .D.Reviews}}
   <table>
-    <thead><tr><th>#</th>{{if not $.Org}}<th>Organization</th>{{end}}<th>PR</th><th>Commit</th><th>Result</th><th>Findings</th><th>P1</th><th>P2</th><th>P3</th><th>P4</th><th>P5</th><th>Fixed</th><th>Model</th><th>Tokens</th><th>When</th></tr></thead>
+    <thead><tr>{{range .D.Cols}}<th{{if .Sorted}} aria-sort="{{.Sorted}}"{{end}}>{{if .Key}}<a class="sort" href="{{.URL}}">{{.Label}}</a>{{else}}{{.Label}}{{end}}</th>{{end}}</tr></thead>
     <tbody>
     {{range .D.Reviews}}
     <tr>
@@ -37,8 +42,8 @@
   {{else}}<p class="muted">No reviews match.</p>{{end}}
   {{if gt .D.Pages 1}}
   <p class="pager">
-    {{if gt .D.Page 1}}<a href="{{query .D.Base "repo" .D.Repo "status" .D.Status "page" (sub .D.Page 1)}}">← Newer</a>{{end}}
-    {{if lt .D.Page .D.Pages}}<a href="{{query .D.Base "repo" .D.Repo "status" .D.Status "page" (add .D.Page 1)}}">Older →</a>{{end}}
+    {{if gt .D.Page 1}}<a href="{{.D.Prev}}">{{if .D.Sort}}← Previous{{else}}← Newer{{end}}</a>{{end}}
+    {{if lt .D.Page .D.Pages}}<a href="{{.D.Next}}">{{if .D.Sort}}Next →{{else}}Older →{{end}}</a>{{end}}
   </p>
   {{end}}
 </div>

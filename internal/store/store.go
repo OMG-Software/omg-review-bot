@@ -1208,24 +1208,56 @@ type ReviewFilter struct {
 	AccountID int64  // AllAccounts for every organization
 	Repo      string // "" = any
 	Status    string // "" = any
+	Level     int    // 1 to 5: only reviews with findings at that level; 0 = any
+	Sort      string // a key of ReviewSorts; anything else = newest first
+	Desc      bool   // with Sort: highest first
 	Limit     int
 	Offset    int
 }
 
-// QueryReviews returns the reviews matching f, newest first, and how many match in total.
+// ReviewSorts is what reviews can be sorted by. Each %s is the direction.
+// Reviews from before levels and fixes were recorded always come last in
+// those columns.
+var ReviewSorts = map[string]string{
+	"id":       "id %s",
+	"org":      "(SELECT login FROM orgs WHERE orgs.id=reviews_v.account_id) COLLATE NOCASE %s",
+	"pr":       "repo COLLATE NOCASE %s, number %s",
+	"result":   "status %s",
+	"findings": "comments+notes %s",
+	"p1":       "detailed DESC, sev_p1 %s",
+	"p2":       "detailed DESC, sev_p2 %s",
+	"p3":       "detailed DESC, sev_p3 %s",
+	"p4":       "detailed DESC, sev_p4 %s",
+	"p5":       "detailed DESC, sev_p5 %s",
+	"fixed":    "detailed DESC, fixed %s",
+	"model":    "model COLLATE NOCASE %s",
+	"tokens":   "prompt_tokens+completion_tokens %s",
+	"when":     "started_at %s",
+}
+
+// QueryReviews returns the reviews matching f, in its order (newest first
+// unless it says otherwise), and how many match in total.
 func (s *Store) QueryReviews(f ReviewFilter) ([]Review, int, error) {
-	// An empty Repo or Status matches every review.
-	args := []any{f.AccountID, f.AccountID, f.Repo, f.Repo, f.Status, f.Status}
+	// An empty Repo or Status, or Level 0, matches every review.
+	const where = `(?=-1 OR account_id=?) AND (?='' OR repo=?) AND (?='' OR status=?)
+  AND CASE ? WHEN 0 THEN 1 WHEN 1 THEN sev_p1 WHEN 2 THEN sev_p2 WHEN 3 THEN sev_p3 WHEN 4 THEN sev_p4 WHEN 5 THEN sev_p5 END > 0`
+	args := []any{f.AccountID, f.AccountID, f.Repo, f.Repo, f.Status, f.Status, f.Level}
+	order := "id DESC"
+	if by, ok := ReviewSorts[f.Sort]; ok {
+		dir := "ASC"
+		if f.Desc {
+			dir = "DESC"
+		}
+		order = strings.ReplaceAll(by, "%s", dir) + ", id DESC"
+	}
 	var total int
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM reviews
-WHERE (?=-1 OR account_id=?) AND (?='' OR repo=?) AND (?='' OR status=?)`, args...).Scan(&total); err != nil {
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM reviews WHERE `+where, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
 	if f.Limit <= 0 {
 		f.Limit = 50
 	}
-	out, err := s.queryReviews(`SELECT * FROM reviews_v
-WHERE (?=-1 OR account_id=?) AND (?='' OR repo=?) AND (?='' OR status=?) ORDER BY id DESC LIMIT ? OFFSET ?`,
+	out, err := s.queryReviews(`SELECT * FROM reviews_v WHERE `+where+` ORDER BY `+order+` LIMIT ? OFFSET ?`,
 		append(args, f.Limit, max(0, f.Offset))...)
 	return out, total, err
 }

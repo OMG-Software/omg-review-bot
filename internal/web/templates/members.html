@@ -1,7 +1,7 @@
 {{define "content"}}
 <h1>Members</h1>
 <div class="card">
-<table>
+<table data-sort data-filter="Filter people">
   <thead><tr><th>Person</th><th>Role</th><th>How</th><th>Last sign-in</th>{{if .CanManage}}<th></th>{{end}}</tr></thead>
   <tbody>
   {{range .D.Members}}
@@ -9,7 +9,7 @@
     <td>{{if .AvatarURL}}<img class="avatar" src="{{.AvatarURL}}" alt="" width="20" height="20"> {{end}}@{{.Login}}{{if .Name}} <span class="muted">{{.Name}}</span>{{end}}{{if .Disabled}} <span class="pill s-error">blocked</span>{{end}}</td>
     <td><span class="pill {{if eq .Role "owner"}}s-reviewed{{end}}">{{.Role}}</span></td>
     <td class="muted">{{if eq .Source "github"}}from GitHub role{{else}}added here{{end}}</td>
-    <td>{{if .LastLogin}}{{ago .LastLogin}}{{else}}<span class="muted">not yet</span>{{end}}</td>
+    <td data-v="{{.LastLogin}}">{{if .LastLogin}}{{ago .LastLogin}}{{else}}<span class="muted">not yet</span>{{end}}</td>
     {{if $.CanManage}}
     <td class="nowrap">
       <form method="post" action="{{orgPath $.Org.Login}}/members/{{.ID}}/role" class="inline">

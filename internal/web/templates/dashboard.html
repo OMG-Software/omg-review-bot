@@ -63,7 +63,7 @@
 <div class="card">
   <h2>Organizations <a class="small" href="/orgs">all →</a></h2>
   {{if .D.Orgs}}
-  <table>
+  <table data-sort>
     <thead><tr><th>Organization</th><th>Members</th><th>Repositories</th><th>Open PRs</th><th>Reviews (30d)</th><th>Findings (30d)</th><th>Last review</th></tr></thead>
     <tbody>
     {{range .D.Orgs}}
@@ -74,7 +74,7 @@
       <td>{{.OpenPRs}}</td>
       <td>{{.Reviews30d}}</td>
       <td>{{.Findings30d}}</td>
-      <td>{{if .LastReview}}{{ago .LastReview}}{{else}}<span class="muted">never</span>{{end}}</td>
+      <td data-v="{{.LastReview}}">{{if .LastReview}}{{ago .LastReview}}{{else}}<span class="muted">never</span>{{end}}</td>
     </tr>
     {{end}}
     </tbody>

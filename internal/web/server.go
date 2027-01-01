@@ -506,8 +506,10 @@ var funcs = template.FuncMap{
 		}
 		return (time.Duration(n) * time.Second).String()
 	},
-	"div": func(a, b int) int { return a / max(1, b) },
-	"add": func(a, b int) int { return a + b },
+	"div":         func(a, b int) int { return a / max(1, b) },
+	"add":         func(a, b int) int { return a + b },
+	"sum64":       func(a, b int64) int64 { return a + b },
+	"secsBetween": func(a, b int64) int64 { return b - a },
 	// dict builds a map from key, value pairs, to pass several values to a template.
 	"dict": func(kv ...any) (map[string]any, error) {
 		if len(kv)%2 != 0 {

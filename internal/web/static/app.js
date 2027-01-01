@@ -198,6 +198,83 @@
     wait();
   }
 
+  // Tables marked data-sort: a click on a heading sorts by its column, and
+  // another reverses it. data-filter adds a box that narrows the rows. A
+  // cell sorts by its data-v, or else its text. Both are kept for the tab,
+  // as pages reload by themselves and after a form is sent.
+  // (The review history is paged, so the server sorts that one.)
+  const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+  document.querySelectorAll("table[data-sort]").forEach((table, n) => {
+    const body = table.tBodies[0];
+    const rows = [...body.rows];
+    const heads = [...table.tHead.rows[0].cells];
+    if (rows.length < 2) return;
+    const key = `table:${location.pathname}:${n}`;
+    let state = {};
+    try { state = JSON.parse(sessionStorage.getItem(key)) || {}; } catch (_) { /* not available: start afresh */ }
+    const save = () => { try { sessionStorage.setItem(key, JSON.stringify(state)); } catch (_) { /* not kept */ } };
+    const value = (row, i) => {
+      const cell = row.cells[i];
+      const v = "v" in cell.dataset ? cell.dataset.v : cell.textContent.trim();
+      return v === "—" ? "" : v;
+    };
+    const sort = () => {
+      const i = heads.findIndex((th) => th.textContent === state.by);
+      if (i < 0) return;
+      heads.forEach((th, j) => (j === i ? th.setAttribute("aria-sort", state.desc ? "descending" : "ascending") : th.removeAttribute("aria-sort")));
+      const sorted = rows.map((row) => [value(row, i), row]).sort(([a], [b]) => {
+        if (!a || !b) return !a - !b; // nothing to sort by: last either way
+        return state.desc ? collator.compare(b, a) : collator.compare(a, b);
+      });
+      body.append(...sorted.map(([, row]) => row));
+    };
+    heads.forEach((th, i) => {
+      const label = th.textContent;
+      if (!label || "nosort" in th.dataset) return;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "sort";
+      btn.textContent = label;
+      btn.addEventListener("click", () => {
+        // Numbers and times start with the highest, names with A.
+        const first = rows.every((row) => /^(\d|$)/.test(value(row, i)));
+        state.desc = state.by === label ? !state.desc : first;
+        state.by = label;
+        sort();
+        save();
+      });
+      th.replaceChildren(btn);
+    });
+    sort();
+    if (!table.dataset.filter) return;
+    const box = document.createElement("input");
+    box.type = "search";
+    box.className = "table-filter";
+    box.placeholder = table.dataset.filter + "…";
+    box.setAttribute("aria-label", table.dataset.filter);
+    box.value = state.filter || "";
+    const count = document.createElement("span");
+    count.className = "muted";
+    count.setAttribute("role", "status");
+    // Cells of buttons and menus aren't searched: every row has their words.
+    const texts = new Map(rows.map((row) => [row, [...row.cells].filter((c) => !c.querySelector("form")).map((c) => c.textContent).join(" ").toLowerCase()]));
+    const filter = () => {
+      const words = box.value.toLowerCase().split(/\s+/).filter(Boolean);
+      let shown = 0;
+      for (const [row, text] of texts) {
+        row.hidden = !words.every((w) => text.includes(w));
+        if (!row.hidden) shown++;
+      }
+      count.textContent = words.length ? `${shown} of ${rows.length}` : "";
+    };
+    box.addEventListener("input", () => { state.filter = box.value; filter(); save(); });
+    const bar = document.createElement("div");
+    bar.className = "actions";
+    bar.append(box, count);
+    (table.closest(".table-scroll") || table).before(bar);
+    filter();
+  });
+
   // Dashboard auto-refresh (paused while the tab is hidden).
   const secs = Number(document.body.dataset.refresh || 0);
   if (secs > 0) {

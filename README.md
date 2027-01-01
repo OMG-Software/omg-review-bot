@@ -911,6 +911,11 @@ event checks it for replies, so polling only catches anything missed.
    limit, under **Organizations → *org* → Settings → Daily review limit** (1 to 100,000, or back
    to the default). Raising it lets held PRs through as soon as it's saved.
 
+**Sorting and filtering tables.** Click a column's heading to sort by it, and again to reverse the
+order. On the Reviews page this sorts every matching review, not just the page shown, and the list can
+also be narrowed to reviews with findings at a level (P1 to P5). The longer tables have a box that
+filters their rows as you type.
+
 **PR statuses** on the Pull requests page, which can be filtered by status, author or both:
 
 | Status | Meaning |

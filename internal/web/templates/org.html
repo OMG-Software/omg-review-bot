@@ -26,7 +26,7 @@
 <div class="card">
   <h2>Repositories <span class="muted small-h">last {{.D.Range}} days</span></h2>
   {{if .D.RepoStats}}
-  <table>
+  <table data-sort>
     <thead><tr><th>Repository</th><th>Reviews</th><th>PRs</th><th>Findings</th><th>P1–P2</th><th>Failed</th><th>Last review</th></tr></thead>
     <tbody>
     {{range .D.RepoStats}}
@@ -35,7 +35,7 @@
       <td>{{.Reviews}}</td><td>{{.PRs}}</td><td>{{.Findings}}</td>
       <td>{{if .Serious}}<b>{{.Serious}}</b>{{else}}<span class="muted">0</span>{{end}}</td>
       <td>{{if .Errors}}<span class="bad">{{.Errors}}</span>{{else}}<span class="muted">0</span>{{end}}</td>
-      <td>{{ago .Last}}</td>
+      <td data-v="{{.Last}}">{{ago .Last}}</td>
     </tr>
     {{end}}
     </tbody>

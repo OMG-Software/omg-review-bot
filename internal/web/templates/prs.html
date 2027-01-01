@@ -20,8 +20,9 @@
 {{end}}
 <div class="card">
 {{if .D.PRs}}
-<table>
-  <thead><tr><th>PR</th><th>Title</th><th>Author</th><th>Status</th><th>Head</th><th>Reviewed</th><th>Updated</th><th></th></tr></thead>
+{{if ge (len .D.PRs) .D.Limit}}<p class="hint">Only the {{.D.Limit}} most recently updated are listed. Filter by status or author above to find others.</p>{{end}}
+<table data-sort data-filter="Filter pull requests">
+  <thead><tr><th>PR</th><th>Title</th><th>Author</th><th>Status</th><th data-nosort>Head</th><th data-nosort>Reviewed</th><th>Updated</th><th></th></tr></thead>
   <tbody>
   {{range .D.PRs}}
   <tr>
@@ -31,7 +32,7 @@
     <td><span class="pill s-{{.ShownStatus}}" {{if .LastError}}title="{{.LastError}}"{{end}}>{{.ShownStatus}}</span></td>
     <td><code>{{short .HeadSHA}}</code></td>
     <td><code>{{short .ReviewedSHA}}</code></td>
-    <td>{{ago .UpdatedAt}}</td>
+    <td data-v="{{.UpdatedAt}}">{{ago .UpdatedAt}}</td>
     <td>
       {{if .Open}}<form method="post" action="/prs/{{.Repo}}/{{.Number}}/review" class="inline"><button class="small">Review now</button></form>{{end}}
     </td>
