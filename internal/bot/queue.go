@@ -198,9 +198,12 @@ func (b *Bot) dropRepoReviews(r store.Repo) error {
 			continue // another account's repository had the name
 		}
 		if pr.Status == "pending" {
-			// Its commit may have been reviewed already, and only be due again
-			// as someone asked. If that isn't saved, the next poll works it out.
-			if b.recompute(&pr, st); pr.Status != "pending" {
+			// It may only be due as someone asked: its commit has been reviewed,
+			// say, or its review was given up on.
+			old := pr
+			b.undoRequest(&pr)
+			b.recompute(&pr, st)
+			if pr.Status != old.Status || pr.Attempts != old.Attempts || pr.NotBefore != old.NotBefore {
 				if err := b.store.SavePR(&pr); err != nil {
 					b.log.Warn("save a PR of a repository turned off", "repo", pr.Repo, "pr", pr.Number, "err", err)
 				}
@@ -213,6 +216,39 @@ func (b *Bot) dropRepoReviews(r store.Repo) error {
 		b.releaseReplies(job{kind: jobReview, repo: pr.Repo, number: pr.Number})
 	}
 	return nil
+}
+
+// undoRequest puts pr, due a review, back as it was before the queued one was
+// asked for by hand, if it was (see ReviewNow). recompute then brings its
+// status up to date with what has changed since.
+func (b *Bot) undoRequest(pr *store.PR) {
+	key := job{kind: jobReview, repo: pr.Repo, number: pr.Number}.key()
+	var was *store.PR
+	find := func(k string, j job) {
+		if was == nil && strings.EqualFold(k, key) {
+			was = j.was
+		}
+	}
+	b.mu.Lock()
+	for k, j := range b.queued {
+		find(k, j)
+	}
+	for k, j := range b.after {
+		find(k, j)
+	}
+	for k, r := range b.retrying {
+		find(k, r.j)
+	}
+	b.mu.Unlock()
+	if was == nil {
+		return
+	}
+	if was.Status != "daily" { // it was let through, as there was room
+		pr.Status = was.Status
+	}
+	if pr.HeadSHA == was.HeadSHA { // else they're the new commit's
+		pr.Attempts, pr.NotBefore = was.Attempts, was.NotBefore
+	}
 }
 
 // reviewsOff reports whether pr isn't reviewed because its repository is

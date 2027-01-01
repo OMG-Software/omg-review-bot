@@ -83,7 +83,7 @@ func (b *Bot) dailyCapped(pr *store.PR) (DailyQuota, bool) {
 		b.logf("warn", pr.Repo, pr.Number, "could not count the organization's reviews today: %v", err)
 		return q, false
 	}
-	if released(pr) {
+	if released(pr) && !b.reviewsOff(pr) { // none is kept while its repository is off (see store.DailyReviewUsage)
 		q.Reserved-- // the place kept is this PR's own
 	}
 	return q, q.Full()

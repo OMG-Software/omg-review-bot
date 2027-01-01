@@ -109,7 +109,10 @@ type job struct {
 	// account a manual review was requested for: if the PR's name and
 	// number pass to another account first, it isn't reviewed there.
 	account int64
-	tries   int // policy reads failed so far (manual reviews; see retryForced)
+	// was is the PR as it was when a manual review was requested, to put back
+	// if the request is forgotten (see dropRepoReviews).
+	was   *store.PR
+	tries int // policy reads failed so far (manual reviews; see retryForced)
 	// org is the account whose share of the workers the job counts against
 	// (0 = none: its PR isn't tracked). Set as a worker takes the job.
 	org int64
@@ -1425,6 +1428,7 @@ func (b *Bot) ReviewNow(repo string, number int, accountID int64) error {
 		b.prMu.Unlock()
 		return refusal{dailyLimitError(q).Error()}
 	}
+	was := *pr
 	pr.Status = "pending"
 	pr.NotBefore = 0
 	pr.Attempts = 0
@@ -1434,7 +1438,7 @@ func (b *Bot) ReviewNow(repo string, number int, accountID int64) error {
 	}
 	// Still under prMu: a request is made either before its repository is
 	// switched off, and dropped, or after, and kept (see SetRepoEnabled).
-	res := b.push(job{kind: jobReview, repo: repo, number: number, force: true, account: accountID, org: accountID})
+	res := b.push(job{kind: jobReview, repo: repo, number: number, force: true, account: accountID, org: accountID, was: &was})
 	b.prMu.Unlock()
 	switch res {
 	case alreadyQueued:

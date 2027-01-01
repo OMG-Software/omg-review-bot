@@ -1,7 +1,9 @@
 package bot
 
 import (
+	"database/sql"
 	"errors"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -315,4 +317,153 @@ func TestRepoOffManualReviewUnderWay(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A request forgotten as its repository is switched off leaves the PR as it
+// was: one given up on, or at its review limit, isn't due again for having been
+// asked for. A new commit since is.
+func TestRepoOffUndoesRequest(t *testing.T) {
+	for name, c := range map[string]struct {
+		was    store.PR
+		pushed bool
+		want   string
+	}{
+		"given up on":          {store.PR{Status: "error", AttemptSHA: "bbb222", Attempts: maxAttempts}, false, "error"},
+		"given up on, pushed":  {store.PR{Status: "error", AttemptSHA: "bbb222", Attempts: maxAttempts}, true, "pending"},
+		"at its limit":         {store.PR{Status: "limit"}, false, "limit"},
+		"at its limit, pushed": {store.PR{Status: "limit"}, true, "limit"},
+		"baseline":             {store.PR{Status: "baseline", ReviewedSHA: "bbb222"}, false, "baseline"},
+		"failed once":          {store.PR{Status: "pending", AttemptSHA: "bbb222", Attempts: 1, NotBefore: 99}, false, "pending"},
+		"held for the day":     {store.PR{Status: "daily", HeldAt: 5}, false, "pending"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newReviewEnv(t, cleanReview, func(cfg *settings.Settings) { cfg.Review.MaxRounds = settings.MinRounds })
+			if err := e.st.UpsertRepo(100, 10, 500, "acme/web", true); err != nil {
+				t.Fatal(err)
+			}
+			for i := 0; c.was.Status == "limit" && i < settings.MinRounds; i++ {
+				if _, err := e.st.CreateReview(&store.Review{Repo: "acme/web", Number: 7, AccountID: 500, HeadSHA: "aaa111", Status: "posted"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			was := c.was
+			was.Repo, was.Number, was.AccountID, was.Open, was.HeadSHA = "acme/web", 7, 500, true, "bbb222"
+			if err := e.st.SavePR(&was); err != nil {
+				t.Fatal(err)
+			}
+			if err := e.b.ReviewNow("acme/web", 7, 500); err != nil {
+				t.Fatal(err)
+			}
+			waitQueued(e.b)
+			if c.pushed {
+				pr, _ := e.st.GetPR("acme/web", 7)
+				pr.HeadSHA = "ccc333"
+				if err := e.st.SavePR(pr); err != nil {
+					t.Fatal(err)
+				}
+			}
+			e.setRepoOn(t, false)
+			pr, _ := e.st.GetPR("acme/web", 7)
+			wantAttempts := c.was.Attempts
+			if c.pushed {
+				wantAttempts = 0
+			}
+			if pr.Status != c.want || pr.Attempts != wantAttempts || !c.pushed && pr.NotBefore != c.was.NotBefore {
+				t.Errorf("PR = %+v, want it %s with %d attempts", pr, c.want, wantAttempts)
+			}
+			e.setRepoOn(t, true)
+			if due, err := e.st.DuePRs(time.Now().Unix()); err != nil || (len(due) == 1) != (c.want == "pending") {
+				t.Errorf("due once it's on again = %+v, %v", due, err)
+			}
+		})
+	}
+}
+
+// A PR held by the daily limit has no place kept while its repository is off,
+// so a review of it asked for by hand takes none from the limit's count.
+func TestRepoOffKeepsDailyLimit(t *testing.T) {
+	e := newReviewEnv(t, cleanReview, noApproval)
+	if err := e.st.UpsertRepo(100, 10, 500, "acme/web", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.st.UpsertOrg(500, "acme", "Organization", 10); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.st.SetOrgDailyReviews(500, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.st.SavePR(&store.PR{Repo: "acme/web", Number: 7, AccountID: 500, Open: true, HeadSHA: "aaa111", Status: "daily", HeldAt: 5}); err != nil {
+		t.Fatal(err)
+	}
+	e.setRepoOn(t, false)
+	if err := e.b.ReviewNow("acme/web", 7, 500); err != nil { // there's room as it's asked for
+		t.Fatal(err)
+	}
+	// Another review takes the last place first.
+	if _, err := e.st.CreateReview(&store.Review{Repo: "acme/api", Number: 1, AccountID: 500, Status: "posted", StartedAt: time.Now().Unix()}); err != nil {
+		t.Fatal(err)
+	}
+	r, _ := e.b.startReview(e.ctx, job{kind: jobReview, repo: "acme/web", number: 7, org: 500, force: true, account: 500}, nil, nil)
+	if pr, _ := e.st.GetPR("acme/web", 7); r != nil || pr.Status != "daily" {
+		t.Errorf("review started = %v, PR = %+v; want it held again", r != nil, pr)
+	}
+}
+
+// A review asked for by hand is queued in the same step as it's recorded, so
+// its repository can't be switched off in between and miss it.
+func TestReviewNowExcludesRepoOff(t *testing.T) {
+	e := newReviewEnv(t, cleanReview, noApproval)
+	if err := e.st.SavePR(&store.PR{Repo: "acme/web", Number: 7, AccountID: 500, Open: true, HeadSHA: "aaa111", ReviewedSHA: "aaa111", Status: "reviewed"}); err != nil {
+		t.Fatal(err)
+	}
+	e.b.mu.Lock() // holds up queuing the review, not recording it
+	done := make(chan error, 1)
+	go func() { done <- e.b.ReviewNow("acme/web", 7, 500) }()
+	for recorded := false; !recorded; time.Sleep(time.Millisecond) {
+		pr, err := e.st.GetPR("acme/web", 7)
+		if err != nil {
+			t.Fatal(err)
+		}
+		recorded = pr.Status == "pending"
+	}
+	time.Sleep(50 * time.Millisecond)
+	if e.b.prMu.TryLock() {
+		e.b.prMu.Unlock()
+		t.Error("the repository could be switched off before the review was queued")
+	}
+	e.b.mu.Unlock()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A manual review that can't start, as its organization's policy can't be
+// read, keeps its comment, so that says why if the repository is switched off
+// before it's tried again.
+func TestRepoOffClosesPostponedComment(t *testing.T) {
+	e := newReviewEnv(t, cleanReview, noApproval)
+	e.b.pollOnce(e.ctx)
+	waitQueued(e.b)
+	j := e.b.dequeued(<-e.b.jobs)
+	j.force, j.account = true, 500
+	e.b.policyRetry = time.Hour
+	db, err := sql.Open("sqlite", filepath.Join(e.b.dataDir, "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`ALTER TABLE orgs RENAME TO orgs_away`); err != nil {
+		t.Fatal(err)
+	}
+	r, otherwise := e.b.startReview(e.ctx, j, e.b.takeQueued(e.ctx, j), nil)
+	if r != nil {
+		t.Fatal("the review started without its organization's policy")
+	}
+	otherwise()
+	e.b.reviewDone(j)
+	if _, err := db.Exec(`ALTER TABLE orgs_away RENAME TO orgs`); err != nil {
+		t.Fatal(err)
+	}
+	e.setRepoOn(t, false)
+	e.waitEdited(t, 9001, repoOffBeforeStart)
 }

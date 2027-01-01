@@ -522,7 +522,7 @@ func (b *Bot) retryForced(j job, qn *queuedNotice) {
 // the queue is full, so the request isn't dropped, unless dropReview cancels
 // it. qn is the comment that still says it's queued, if any. The caller holds mu.
 func (b *Bot) requeueForced(j job, wait time.Duration, qn *queuedNotice) {
-	r := &forcedRetry{qn: qn}
+	r := &forcedRetry{j: j, qn: qn}
 	b.retrying[j.key()] = r // in place of an earlier one: one review is enough
 	time.AfterFunc(wait, func() {
 		b.mu.Lock()
@@ -539,6 +539,7 @@ func (b *Bot) requeueForced(j job, wait time.Duration, qn *queuedNotice) {
 
 // forcedRetry is a manual review to be queued again after a wait.
 type forcedRetry struct {
+	j  job
 	qn *queuedNotice // its queued comment; nil if it has none, or a later review has it
 }
 
