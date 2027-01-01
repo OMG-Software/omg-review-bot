@@ -254,7 +254,8 @@ reviewed.
 > page and click **Review now**, or comment `@<app-name> review` on the PR. To review the whole
 > backlog, tick *Also review PRs that were already open* in Settings before syncing, or click
 > **Review all baseline PRs** on the **Pull requests** page afterwards (org owners and
-> administrators). Drafts, PRs with a skip label, and repositories with reviews off are left out.
+> administrators). The draft and skip label settings still apply, and repositories with reviews off
+> are left out.
 
 ## Organizations and sign-in
 

@@ -198,18 +198,18 @@
     wait();
   }
 
-  // Tables marked data-sort: a click on a heading sorts by its column, and
+  // Tables with a data-sort name (unique on the page): a click on a heading sorts by its column, and
   // another reverses it. data-filter adds a box that narrows the rows. A
   // cell sorts by its data-v, or else its text. Both are kept for the tab,
   // as pages reload by themselves and after a form is sent.
   // (The review history is paged, so the server sorts that one.)
   const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
-  document.querySelectorAll("table[data-sort]").forEach((table, n) => {
+  document.querySelectorAll("table[data-sort]").forEach((table) => {
     const body = table.tBodies[0];
     const rows = [...body.rows];
     const heads = [...table.tHead.rows[0].cells];
     if (rows.length < 2) return;
-    const key = `table:${location.pathname}:${n}`;
+    const key = `table:${location.pathname}:${table.dataset.sort}`;
     let state = {};
     try { state = JSON.parse(sessionStorage.getItem(key)) || {}; } catch (_) { /* not available: start afresh */ }
     const save = () => { try { sessionStorage.setItem(key, JSON.stringify(state)); } catch (_) { /* not kept */ } };
@@ -256,8 +256,9 @@
     const count = document.createElement("span");
     count.className = "muted";
     count.setAttribute("role", "status");
-    // Cells of buttons and menus aren't searched: every row has their words.
-    const texts = new Map(rows.map((row) => [row, [...row.cells].filter((c) => !c.querySelector("form")).map((c) => c.textContent).join(" ").toLowerCase()]));
+    // Of a cell with buttons or a menu only the data-v is searched: every row
+    // has their words.
+    const texts = new Map(rows.map((row) => [row, [...row.cells].map((c) => (c.querySelector("form") ? c.dataset.v || "" : c.textContent)).join(" ").toLowerCase()]));
     const filter = () => {
       const words = box.value.toLowerCase().split(/\s+/).filter(Boolean);
       let shown = 0;

@@ -58,7 +58,7 @@
 <div class="card"><figure class="chart"><figcaption><b>Findings by repository and level</b>{{if and (eq (len $d.RepoSevRows) $d.RepoChartRows) (gt $d.RepoCount $d.RepoChartRows)}} <span class="muted">· the top {{len $d.RepoSevRows}} of {{$d.RepoCount}} repositories, by findings</span>{{end}}</figcaption>
     {{if $d.RepoSevRows}}{{sevStackChart "Findings by repository and level" $d.RepoSevRows}}
     <details class="table-view"><summary>Show as a table</summary>
-      <div class="table-scroll"><table class="num" data-sort><thead><tr><th>Repository</th><th class="n">P1</th><th class="n">P2</th><th class="n">P3</th><th class="n">P4</th><th class="n">P5</th></tr></thead><tbody>
+      <div class="table-scroll"><table class="num" data-sort="repo-levels"><thead><tr><th>Repository</th><th class="n">P1</th><th class="n">P2</th><th class="n">P3</th><th class="n">P4</th><th class="n">P5</th></tr></thead><tbody>
       {{range $d.RepoSevRows}}<tr><td>{{.Label}}</td>{{range .Sev}}<td class="n">{{.}}</td>{{end}}</tr>{{end}}
       </tbody></table></div>
     </details>
@@ -66,7 +66,7 @@
 <div class="card">
   {{if gt $d.RepoCount (len $d.Repos)}}<p class="hint">The {{len $d.Repos}} most reviewed of {{$d.RepoCount}} repositories.</p>{{end}}
   <div class="table-scroll">
-  <table class="num" data-sort data-filter="Filter repositories">
+  <table class="num" data-sort="repos" data-filter="Filter repositories">
     <thead><tr><th>Repository</th>{{if $d.All}}<th>Organization</th>{{end}}<th class="n">Reviews</th><th class="n">PRs</th><th class="n">Findings</th>
       <th class="n">P1</th><th class="n">P2</th><th class="n">P3</th><th class="n">P4</th><th class="n">P5</th>
       <th class="n">Fixed</th><th class="n" title="Fixes confirmed in the period as a share of its findings (an estimate)">Fix rate</th>
@@ -82,7 +82,7 @@
       <td class="n">{{.Fixed}}</td><td class="n">{{if .Findings}}{{.FixRate}}%{{else}}<span class="muted">—</span>{{end}}</td>
       <td class="n">{{.Approvals}}</td><td class="n">{{.ChangesRequested}}</td>
       <td class="n">{{if .Errors}}<span class="bad">{{.Errors}}</span>{{else}}<span class="muted">0</span>{{end}}</td>
-      <td data-v="{{.Last}}">{{ago .Last}}</td>
+      <td data-v="{{with .Last}}{{.}}{{end}}">{{ago .Last}}</td>
     </tr>
     {{end}}
     </tbody>
@@ -97,14 +97,14 @@
   {{if $d.OrgSevRows}}<figure class="chart"><figcaption><b>Findings by organization and level</b>{{if and (eq (len $d.OrgSevRows) $d.RepoChartRows) (gt $d.OrgCount $d.RepoChartRows)}} <span class="muted">· the top {{len $d.OrgSevRows}} of {{$d.OrgCount}} organizations, by findings</span>{{end}}</figcaption>
     {{sevStackChart "Findings by organization and level" $d.OrgSevRows}}
     <details class="table-view"><summary>Show as a table</summary>
-      <div class="table-scroll"><table class="num" data-sort><thead><tr><th>Organization</th><th class="n">P1</th><th class="n">P2</th><th class="n">P3</th><th class="n">P4</th><th class="n">P5</th></tr></thead><tbody>
+      <div class="table-scroll"><table class="num" data-sort="org-levels"><thead><tr><th>Organization</th><th class="n">P1</th><th class="n">P2</th><th class="n">P3</th><th class="n">P4</th><th class="n">P5</th></tr></thead><tbody>
       {{range $d.OrgSevRows}}<tr><td>{{.Label}}</td>{{range .Sev}}<td class="n">{{.}}</td>{{end}}</tr>{{end}}
       </tbody></table></div>
     </details>
   </figure>{{end}}
   {{if $d.Orgs}}
   <div class="table-scroll">
-  <table class="num" data-sort>
+  <table class="num" data-sort="orgs">
     <thead><tr><th>Organization</th><th class="n">Reviews</th><th class="n">PRs</th><th class="n">Repos</th><th class="n">Findings</th>
       <th class="n">P1</th><th class="n">P2</th><th class="n">P3</th><th class="n">P4</th><th class="n">P5</th>
       <th class="n">Fixed</th><th class="n">Fix rate</th><th class="n">Failed</th><th class="n">Tokens in / out</th></tr></thead>
@@ -133,7 +133,7 @@
     <span class="muted">· with failover a review can go to a model that fails and then to the next; with collate, every review goes to every model</span></figcaption>
     {{rankChart "Reviews sent to each model" $d.ModelRows}}</figure>{{end}}
   <div class="table-scroll">
-  <table class="num" data-sort>
+  <table class="num" data-sort="models">
     <thead><tr><th>Model</th>{{if $d.All}}<th>Server</th>{{end}}<th>Whose</th><th class="n">Reviews sent</th><th class="n">Answered</th><th class="n">Replies</th>
       <th class="n">Calls</th><th class="n">Failed</th><th class="n">Tokens in</th><th class="n">Tokens out</th><th class="n">Avg answer</th></tr></thead>
     <tbody>

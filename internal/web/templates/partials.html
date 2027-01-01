@@ -35,7 +35,7 @@
 
 {{define "review-table"}}
 {{if .}}
-<table data-sort>
+<table data-sort="reviews">
   <thead><tr><th>PR</th><th data-nosort>Commit</th><th>Result</th><th>Findings</th><th>P1–P2</th><th>Fixed</th><th>Duration</th><th>When</th></tr></thead>
   <tbody>
   {{range .}}

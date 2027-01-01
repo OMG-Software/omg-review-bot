@@ -299,15 +299,15 @@ func (s *Server) prList(w http.ResponseWriter, r *http.Request, p page, accountI
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	var baselines []store.PR
+	baselines := 0
 	if accountID == store.AllAccounts || me(r).CanManage(accountID) { // the first is for administrators only
-		if baselines, err = s.bot.BaselinePRs(accountID); err != nil {
+		if baselines, err = s.bot.BaselineCount(accountID); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
 	}
 	p.D = map[string]any{"PRs": prs, "All": f.IncludeClosed, "Status": f.Status, "Author": f.Author,
-		"Statuses": prStatuses, "Authors": authors, "Base": base, "Limit": f.Limit, "Baselines": len(baselines)}
+		"Statuses": prStatuses, "Authors": authors, "Base": base, "Limit": f.Limit, "Baselines": baselines}
 	s.render(w, r, "prs.html", p)
 }
 
@@ -327,7 +327,7 @@ func (s *Server) reviewBaselines(w http.ResponseWriter, r *http.Request, account
 		s.redirectErr(w, r, base, err)
 		return
 	}
-	s.redirectMsg(w, r, base, fmt.Sprintf("Reviews queued: %d. Drafts and PRs with a skip label are left out.", n))
+	s.redirectMsg(w, r, base, fmt.Sprintf("Reviews queued: %d. Draft and skip label settings still apply.", n))
 }
 
 func prKey(r *http.Request) (string, int, error) {

@@ -1235,12 +1235,17 @@ var ReviewSorts = map[string]string{
 	"when":     "started_at %s",
 }
 
+// reviewWhere matches the reviews of a ReviewFilter. An empty Repo or Status,
+// or Level 0, matches every review.
+const (
+	reviewWhere = `(?=-1 OR account_id=?) AND (?='' OR repo=?) AND (?='' OR status=?)
+  AND CASE ? WHEN 0 THEN 1 WHEN 1 THEN sev_p1 WHEN 2 THEN sev_p2 WHEN 3 THEN sev_p3 WHEN 4 THEN sev_p4 WHEN 5 THEN sev_p5 END > 0`
+	countReviews = `SELECT COUNT(*) FROM reviews WHERE ` + reviewWhere
+)
+
 // QueryReviews returns the reviews matching f, in its order (newest first
 // unless it says otherwise), and how many match in total.
 func (s *Store) QueryReviews(f ReviewFilter) ([]Review, int, error) {
-	// An empty Repo or Status, or Level 0, matches every review.
-	const where = `(?=-1 OR account_id=?) AND (?='' OR repo=?) AND (?='' OR status=?)
-  AND CASE ? WHEN 0 THEN 1 WHEN 1 THEN sev_p1 WHEN 2 THEN sev_p2 WHEN 3 THEN sev_p3 WHEN 4 THEN sev_p4 WHEN 5 THEN sev_p5 END > 0`
 	args := []any{f.AccountID, f.AccountID, f.Repo, f.Repo, f.Status, f.Status, f.Level}
 	order := "id DESC"
 	if by, ok := ReviewSorts[f.Sort]; ok {
@@ -1251,13 +1256,15 @@ func (s *Store) QueryReviews(f ReviewFilter) ([]Review, int, error) {
 		order = strings.ReplaceAll(by, "%s", dir) + ", id DESC"
 	}
 	var total int
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM reviews WHERE `+where, args...).Scan(&total); err != nil {
+	if err := s.db.QueryRow(countReviews, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
 	if f.Limit <= 0 {
 		f.Limit = 50
 	}
-	out, err := s.queryReviews(`SELECT * FROM reviews_v WHERE `+where+` ORDER BY `+order+` LIMIT ? OFFSET ?`,
+	// order comes from ReviewSorts, never from the request.
+	page := `SELECT * FROM reviews_v WHERE ` + reviewWhere + ` ORDER BY ` + order + ` LIMIT ? OFFSET ?`
+	out, err := s.queryReviews(page,
 		append(args, f.Limit, max(0, f.Offset))...)
 	return out, total, err
 }

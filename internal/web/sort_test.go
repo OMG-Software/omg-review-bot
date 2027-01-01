@@ -86,6 +86,34 @@ func TestReviewsSortAndLevelFilter(t *testing.T) {
 	if got, _ = ids("&level=1&page=2"); len(got) != 2 || got[0] != 2 || got[1] != 0 {
 		t.Errorf("with P1s, second page = %v", got)
 	}
+	// Each row has a cell for every heading, also one without its levels and
+	// in the list of every organization.
+	cells := func(body string) {
+		t.Helper()
+		head, rows, _ := strings.Cut(body, "</thead>")
+		want := strings.Count(head, "<th>") + strings.Count(head, "<th ")
+		for i, row := range strings.Split(rows, "</tr>") {
+			if !strings.Contains(row, "<td") {
+				continue
+			}
+			if got := strings.Count(row, "<td") + 5*strings.Count(row, `colspan="6"`); got != want {
+				t.Errorf("row %d has %d cells for %d headings", i, got, want)
+			}
+		}
+	}
+	_, body = ids("&sort=p1&page=2")
+	if !strings.Contains(body, `colspan="6"`) {
+		t.Error("the page lacks the review without levels")
+	}
+	cells(body)
+	if err := s.st.SetUserAdmin(aliceID, true); err != nil {
+		t.Fatal(err)
+	}
+	_, body, _ = s.get("/reviews?sort=org")
+	if !strings.Contains(body, "Organization</a></th>") {
+		t.Error("the list of every organization lacks their column")
+	}
+	cells(body)
 	// An unknown sort is the usual order.
 	if got, _ = ids("&sort=id;DROP&dir=x"); len(got) != 50 || got[0] != 54 {
 		t.Errorf("unknown sort = %v", got)

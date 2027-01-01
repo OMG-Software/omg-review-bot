@@ -36,9 +36,13 @@ func TestReviewAllBaselinePRs(t *testing.T) {
 		t.Helper()
 		prs, err := s.st.ListPRs(store.PRFilter{AccountID: store.AllAccounts, IncludeClosed: true, Limit: 50})
 		must(err)
+		got := map[string]string{}
 		for _, p := range prs {
-			if w, ok := statuses[p.Repo+"#"+string(rune('0'+p.Number))]; ok && p.Status != w {
-				t.Errorf("%s: %s#%d is %q, want %q", when, p.Repo, p.Number, p.Status, w)
+			got[p.Repo+"#"+string(rune('0'+p.Number))] = p.Status
+		}
+		for pr, w := range statuses {
+			if got[pr] != w {
+				t.Errorf("%s: %s is %q, want %q", when, pr, got[pr], w)
 			}
 		}
 	}
@@ -59,8 +63,8 @@ func TestReviewAllBaselinePRs(t *testing.T) {
 	// An owner gets their organization's, and only those.
 	s.gh.acmeRole = "admin"
 	s.signIn()
-	if _, body, _ := s.get(path); !strings.Contains(body, button+" (3)") {
-		t.Error("the owner's list has no button for the 3 PRs")
+	if _, body, _ := s.get(path); !strings.Contains(body, button+" (1)") {
+		t.Error("the owner's list has no button for the one PR that would be reviewed")
 	}
 	if code, _ := s.post("/prs/review-baseline", url.Values{}); code == http.StatusSeeOther {
 		t.Error("an owner could use the administrators' button")

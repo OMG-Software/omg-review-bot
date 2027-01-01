@@ -15,7 +15,7 @@
 <div class="card">
   <h2>Recent deliveries</h2>
   {{if .D.Deliveries}}
-  <table data-sort data-filter="Filter deliveries">
+  <table data-sort="deliveries" data-filter="Filter deliveries">
     <thead><tr><th>When</th><th>Event</th><th>Organization</th><th>Repository</th><th>Result</th></tr></thead>
     <tbody>
     {{range .D.Deliveries}}

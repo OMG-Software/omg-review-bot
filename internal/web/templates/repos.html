@@ -13,7 +13,7 @@
 <p class="hint">A free review slot goes to the waiting review of the repository with the highest priority: 10 is the highest, 1 the lowest, and {{.D.DefaultPriority}} the default. Reply checks always have priority 10.{{if not .D.Admin}} Priorities are set by the bot's administrators.{{end}}</p>
 <div class="card">
 {{if .D.Repos}}
-<table data-sort data-filter="Filter repositories">
+<table data-sort="repos" data-filter="Filter repositories">
   <thead><tr><th>Repository</th><th>Watching</th><th>Priority</th><th>Last poll</th>{{if .D.CanManage}}<th></th>{{end}}</tr></thead>
   <tbody>
   {{range .D.Repos}}
@@ -27,7 +27,7 @@
         <button class="small">Set</button>
       </form>
       {{else}}{{.Priority}}{{end}}</td>
-    <td data-v="{{.LastPolled}}">{{ago .LastPolled}}</td>
+    <td data-v="{{with .LastPolled}}{{.}}{{end}}">{{ago .LastPolled}}</td>
     {{if $.D.CanManage}}
     <td>
       <form method="post" action="{{$.D.Base}}/{{.ID}}/toggle" class="inline">

@@ -13,7 +13,7 @@
     <button>Filter</button>{{if or .D.Status .D.Author .D.All}} <a href="{{.D.Base}}">Clear</a>{{end}}</div>
 </form>
 {{if .D.Baselines}}
-<form method="post" action="{{.D.Base}}/review-baseline" class="actions">
+<form method="post" action="{{.D.Base}}/review-baseline" class="actions" data-confirm="Queue reviews of {{.D.Baselines}} baseline pull requests{{if .Org}} in {{.Org.Login}}{{else}} in every organization{{end}}? Each gets a comment from the bot, and this can't be undone.">
   <button>Review all baseline PRs ({{.D.Baselines}})</button>
   <span class="muted">PRs that were already open when their repository was first watched, whatever the filter above.</span>
 </form>
@@ -21,7 +21,7 @@
 <div class="card">
 {{if .D.PRs}}
 {{if ge (len .D.PRs) .D.Limit}}<p class="hint">Only the {{.D.Limit}} most recently updated are listed. Filter by status or author above to find others.</p>{{end}}
-<table data-sort data-filter="Filter pull requests">
+<table data-sort="prs" data-filter="Filter pull requests">
   <thead><tr><th>PR</th><th>Title</th><th>Author</th><th>Status</th><th data-nosort>Head</th><th data-nosort>Reviewed</th><th>Updated</th><th></th></tr></thead>
   <tbody>
   {{range .D.PRs}}

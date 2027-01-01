@@ -33,7 +33,7 @@
 <div class="card">
   <h2>Reviews</h2>
   {{if .D.Reviews}}
-  <table data-sort>
+  <table data-sort="reviews">
     <thead><tr><th>#</th><th data-nosort>Commit</th><th>Result</th><th>Findings</th><th>P1–P2</th><th>Fixed</th><th>Model</th><th>Tokens</th><th>When</th></tr></thead>
     <tbody>
     {{range .D.Reviews}}
