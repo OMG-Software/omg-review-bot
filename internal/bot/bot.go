@@ -1552,7 +1552,7 @@ func (b *Bot) ReviewBaselines(accountID int64) (int, error) {
 			b.logAs(pr.AccountID, "info", pr.Repo, pr.Number, "review requested for a PR that was open before the repository was watched")
 		}
 	}
-	b.Wake()
+	b.kickDue()
 	return n, nil
 }
 
