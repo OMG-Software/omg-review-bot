@@ -12,8 +12,8 @@ import (
 )
 
 // twoPartEnv is a review of two parts. With bigContext's room, each part gets
-// two passes, so the model's review requests are: 1 and 2 for part 1, 3 and 4
-// for part 2, and 5 for the pass over how the parts fit together.
+// two passes, so the model's review requests are: 1 and 2 for the parts' first
+// passes, 3 and 4 for their second, and 5 for the pass over how they fit together.
 func twoPartEnv(t *testing.T, tune func(*settings.Settings)) *reviewEnv {
 	t.Helper()
 	e := newReviewEnv(t, reviewOf(), func(cfg *settings.Settings) {
@@ -35,10 +35,10 @@ func editedTo(e *reviewEnv, want string) bool {
 	return false
 }
 
-// A push before half of the parts are done stops the review and posts nothing;
+// A push before half of the looks are done stops the review and posts nothing;
 // the push is reviewed next.
-func TestPushBeforeHalfThePartsStopsTheReview(t *testing.T) {
-	for _, nth := range []int{1, 2} { // the first part's first and second pass
+func TestPushBeforeHalfTheLooksStopsTheReview(t *testing.T) {
+	for _, nth := range []int{1, 2} { // the parts' first passes
 		e := twoPartEnv(t, nil)
 		e.b.pollOnce(e.ctx)
 		pushDuringNthModelCall(e, nth, "bbb222", "2026-01-01T00:10:00Z")
@@ -61,12 +61,12 @@ func TestPushBeforeHalfThePartsStopsTheReview(t *testing.T) {
 	}
 }
 
-// A push after half of the parts are done lets the review finish and post, under
+// A push after half of the looks are done lets the review finish and post, under
 // its own commit, and the new commit is reviewed after it as a re-review.
-func TestPushAfterHalfThePartsLetsTheReviewPost(t *testing.T) {
+func TestPushAfterHalfTheLooksLetsTheReviewPost(t *testing.T) {
 	e := twoPartEnv(t, nil)
 	e.b.pollOnce(e.ctx)
-	pushDuringNthModelCall(e, 3, "bbb222", "2026-01-01T00:10:00Z") // part 1 is done
+	pushDuringNthModelCall(e, 3, "bbb222", "2026-01-01T00:10:00Z") // every part had its first look
 	drain(e.ctx, e.b)
 
 	if len(e.gh.reviews) != 1 || e.gh.reviews[0].CommitID != "aaa111" {
@@ -127,18 +127,18 @@ func TestPushStopsASinglePartReviewOnlyBeforeItsFirstPassEnds(t *testing.T) {
 	}
 }
 
-// supersede counts parts: under half stops, half or more doesn't, and a push
+// supersede counts looks: under half stops, half or more doesn't, and a push
 // after the decision isn't decided again.
 func TestSupersedeStopsOnlyUnderHalf(t *testing.T) {
 	e := newReviewEnv(t, reviewOf(), noApproval)
 	for _, tc := range []struct {
 		name        string
-		parts, done int
+		looks, done int
 		stop        bool
 	}{
 		{"not planned yet", 0, 0, true},
-		{"one of one part, nothing done", 1, 0, true},
-		{"one of one part, done", 1, 1, false},
+		{"one look, not done", 1, 0, true},
+		{"one look, done", 1, 1, false},
 		{"none of four", 4, 0, true},
 		{"one of four", 4, 1, true},
 		{"two of four", 4, 2, false},
@@ -152,7 +152,7 @@ func TestSupersedeStopsOnlyUnderHalf(t *testing.T) {
 			defer end()
 			e.b.mu.Lock()
 			run := e.b.runs["acme/web#7"]
-			run.head, run.parts, run.done = "aaa111", tc.parts, tc.done
+			run.head, run.looks, run.done = "aaa111", tc.looks, tc.done
 			e.b.mu.Unlock()
 
 			pr := &store.PR{Repo: "acme/web", Number: 7, HeadSHA: "bbb222"}

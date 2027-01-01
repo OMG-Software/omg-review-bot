@@ -1251,7 +1251,13 @@ func (b *Bot) runJob(ctx context.Context, j job) {
 	// shutdown or the time limit.
 	jctx, cancelCause := context.WithCancelCause(ctx)
 	defer cancelCause(nil)
-	jctx, cancel := context.WithTimeout(jctx, b.jobTime(j))
+	limit := reviewLimit{start: time.Now(), each: b.jobTime(j)}
+	most := limit.each
+	if j.kind == jobReview {
+		most = limit.forParts(maxTimedParts)
+		jctx = context.WithValue(jctx, reviewLimitKey{}, limit)
+	}
+	jctx, cancel := context.WithDeadline(jctx, limit.start.Add(most))
 	defer cancel()
 	jctx = context.WithValue(jctx, waitBudgetKey{}, &waitBudget{})
 	switch j.kind {
@@ -1264,7 +1270,8 @@ func (b *Bot) runJob(ctx context.Context, j job) {
 	}
 }
 
-// jobLimit is the most time one job may take, and ownJobLimit one that runs on
+// jobLimit is the most time one job may take (a review: for each part of its
+// diff, see reviewLimit), and ownJobLimit one that runs on
 // an organization's own models: those may be as slow as their owner likes,
 // while the slot they hold is everyone's. (Variables so a test can shorten them.)
 var (
@@ -1272,7 +1279,41 @@ var (
 	ownJobLimit = 30 * time.Minute
 )
 
-// jobTime is how long j may take.
+// maxTimedParts is the most parts of a diff a review gets time for. One with
+// more leaves the rest to a follow-up review.
+const maxTimedParts = 5
+
+// reviewLimit is the time a review's job has: each, the limit of any job, for
+// every part of its diff. That's room for a part's first pass and its second
+// one. With one limit whatever the size, a review of five parts spent it on
+// the first and left the other four unread. It's only a limit: a review ends
+// when its passes are done.
+type reviewLimit struct {
+	start time.Time
+	each  time.Duration
+}
+
+type reviewLimitKey struct{}
+
+// forParts is how long a review of that many parts may take.
+func (l reviewLimit) forParts(parts int) time.Duration {
+	return l.each * time.Duration(min(max(parts, 1), maxTimedParts))
+}
+
+// reviewTime returns ctx, a review job's, for the model work of a review of
+// that many parts: it ends with the time the review has for them, less the
+// reserve for posting (see leaveReserve).
+func reviewTime(ctx context.Context, parts int) (context.Context, context.CancelFunc) {
+	stop := func() {}
+	if l, ok := ctx.Value(reviewLimitKey{}).(reviewLimit); ok {
+		ctx, stop = context.WithDeadline(ctx, l.start.Add(l.forParts(parts)))
+	}
+	ctx, cancel := leaveReserve(ctx, postReserve)
+	return ctx, func() { cancel(); stop() }
+}
+
+// jobTime is how long j may take. A review may take that long for each part of
+// its diff (see reviewLimit).
 func (b *Bot) jobTime(j job) time.Duration {
 	if own, err := b.store.OrgHasOwnModels(b.accountNow(j)); err == nil && own {
 		return ownJobLimit

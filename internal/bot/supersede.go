@@ -13,7 +13,7 @@ import (
 // pushed to while it ran, so the review is stopped (nothing is posted for the
 // old commit) and the new one is reviewed instead. It's not a failure, so it
 // doesn't count as an attempt. Only a review that has done less than half of
-// its parts is stopped (see reviewRun.pastHalf); a later one finishes and posts
+// its looks is stopped (see reviewRun.pastHalf); a later one finishes and posts
 // its own commit, and the push is reviewed after it.
 var errSuperseded = errors.New("a newer commit was pushed")
 
@@ -25,33 +25,35 @@ type reviewRun struct {
 	key       string // its PR's prNumberKey, under the name its repository is stored by now (see runOf)
 	head      string // the commit it reviews; "" until it has fetched the PR
 	committed bool   // it's posting its review, which a push no longer stops
-	parts     int    // the parts its passes review, over all its models; 0 until planned
-	done      int    // the parts its passes have finished
+	looks     int    // the looks its parts are due, over all its models (see dueLooks); 0 until planned
+	done      int    // how many of them are done
 	saved     bool   // a poll or webhook has saved the PR since it started (see pullSaved)
 	cancel    context.CancelCauseFunc
 }
 
-// pastHalf reports whether the review has done at least half of its parts, so
-// a push should let it finish rather than throw the work away. Before the parts
-// are planned it hasn't. A review of one part counts as done once that part's
-// first pass ends (see reviewPass), as the passes after it only look again.
-func (r *reviewRun) pastHalf() bool { return r.parts > 0 && r.done*2 >= r.parts }
+// pastHalf reports whether the review has done at least half of its looks, so
+// a push should let it finish rather than throw the work away. Before they are
+// planned it hasn't. It goes by looks, not by parts: a large part is due two,
+// and no part gets its second before all had their first, so a review that has
+// read everything once may not be done with a single part. It counts as half
+// done. Passes beyond those due, which follow new findings, don't count.
+func (r *reviewRun) pastHalf() bool { return r.looks > 0 && r.done*2 >= r.looks }
 
-// planParts records how many parts the review of pr under way will review.
-func (b *Bot) planParts(pr *store.PR, parts int) {
+// planLooks records how many looks the review of pr under way will make.
+func (b *Bot) planLooks(pr *store.PR, looks int) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if run := b.runs[prNumberKey(pr.Repo, pr.Number)]; run != nil {
-		run.parts = parts
+		run.looks = looks
 	}
 }
 
-// partDone records that one of those parts is finished.
-func (b *Bot) partDone(pr *store.PR) {
+// looksDone records that n more of those looks are done.
+func (b *Bot) looksDone(pr *store.PR, n int) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if run := b.runs[prNumberKey(pr.Repo, pr.Number)]; run != nil {
-		run.done++
+		run.done += n
 	}
 }
 
@@ -136,7 +138,7 @@ func (b *Bot) trackHead(pr *store.PR, head, updatedAt string) error {
 
 // supersede stops the review under way for pr if it's of a commit other than
 // pr's head, as recorded just now by a push, and has done less than half of its
-// parts (see reviewRun.pastHalf). It reports whether it stopped one. The caller
+// looks (see reviewRun.pastHalf). It reports whether it stopped one. The caller
 // holds prMu. A review that's posting is left to finish: stopping it there
 // could leave the findings it held back saved for a review that was never
 // posted. So is one that's past half: it posts a review that names its own

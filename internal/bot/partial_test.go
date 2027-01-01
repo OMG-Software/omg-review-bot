@@ -127,7 +127,7 @@ func TestPartialReviewNeverApproves(t *testing.T) {
 	}
 
 	e := threeFileEnv(t)
-	e.lm.failOffer = 3
+	e.lm.failOffer = 2 // part 2's first request
 	e.b.pollOnce(e.ctx)
 	drain(e.ctx, e.b)
 	if len(e.gh.reviews) != 1 || e.gh.reviews[0].Event != "COMMENT" {
@@ -210,7 +210,7 @@ func TestNoPartialReviewWhenSuperseded(t *testing.T) {
 // for the files the partial review left out.
 func TestFollowUpAfterAPushCoversTheLeftOutFiles(t *testing.T) {
 	e := threeFileEnv(t)
-	e.lm.failOffer = 3
+	e.lm.failOffer = 2 // part 2's first request
 	e.b.pollOnce(e.ctx)
 	drain(e.ctx, e.b)
 	if len(e.gh.reviews) != 1 {

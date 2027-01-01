@@ -87,7 +87,9 @@ func batchPrompt(header string, i, n int, bt batch, previous, found []string, pa
 	if n > 1 {
 		fmt.Fprintf(&sb, "\nThe diff is large, so it is split into %d parts. This is part %d of %d; review only the files in this part.\n", n, i+1, n)
 	}
-	if s := scope.describe(bt); s != "" && scope.resumes {
+	if s := scope.describe(bt); s != "" && scope.secondLook(bt) {
+		fmt.Fprintf(&sb, "\nAn earlier review of this commit looked at the files listed below, but stopped before it looked at them again. Do that now, in full; findings anywhere else are discarded.\n%s", s)
+	} else if s != "" && scope.resumes {
 		fmt.Fprintf(&sb, "\nAn earlier review of this commit stopped before it reached the files listed below, and the rest of the pull request was reviewed then. Review the files below in full; findings anywhere else are discarded.\n%s", s)
 	} else if s != "" {
 		fmt.Fprintf(&sb, "\nThis is a re-review after new commits. The rest of the pull request was reviewed before, at commit %s. Report only problems in the code changed since then, listed below, including problems those changes cause elsewhere; put each finding on one of these lines, or within %d lines of one. Findings anywhere else are discarded, except a P1 or P2, which is posted in the review's body: put a serious problem these changes cause in another place where its fix belongs.\n%s", short(scope.since), scopeSlack, s)
@@ -95,7 +97,7 @@ func batchPrompt(header string, i, n int, bt batch, previous, found []string, pa
 	switch {
 	case pass > 1 && deepLook(bt, scope):
 		earlier := "Earlier passes found the issues listed below."
-		if len(found) == 0 {
+		if len(found) == 0 && !(len(previous) > 0 && scope.secondLook(bt)) { // an earlier review's passes: theirs are in previous
 			earlier = "Earlier passes found nothing. On a change this size that more often means something was missed than that there is nothing to find."
 		}
 		fmt.Fprintf(&sb, "\nThis is pass %d over the same code. %s Look again, carefully, for real issues they missed: other files and functions, and other angles. Go through the changed functions one by one, with your tools where you need the code around them, and ask of each:\n%s\nReport only issues not already listed. If there are none, return an empty \"comments\" array.\n", pass, earlier, repeatPassAngles)
@@ -106,7 +108,7 @@ func batchPrompt(header string, i, n int, bt batch, previous, found []string, pa
 		// finding in another part's file, or a held one: then nothing is
 		// listed below, and the prompt must not say there is.
 		earlier := "Earlier passes found the issues listed below."
-		if len(found) == 0 {
+		if len(found) == 0 && !(len(previous) > 0 && scope.secondLook(bt)) {
 			earlier = "Earlier passes of this review found nothing in this part's files."
 		}
 		fmt.Fprintf(&sb, "\nThis is pass %d over the same code. %s Look again, carefully, for real issues they missed: other files and functions, and other angles (error handling, edge cases, concurrency, security, resource use, compatibility, tests). Report only issues not already listed. If there are none, return an empty \"comments\" array.\n", pass, earlier)
@@ -354,8 +356,8 @@ func (n reviewNotice) partialBody(url string, pr *partialReview) string {
 		link = fmt.Sprintf("The partial %s is posted [here](%s).", n.lower(), url)
 	}
 	return n.body("⚠️ **"+n.kind()+" partly done**", fmt.Sprintf(
-		"The %s stopped early because %s, so %d file(s) were not reviewed. %s %s",
-		n.lower(), pr.reason, len(pr.unreviewed), link, pr.followUpText()))
+		"The %s stopped early because %s, so %s. %s %s",
+		n.lower(), pr.reason, pr.leftText("not reviewed"), link, pr.followUpText()))
 }
 
 // skippedBody says no review was posted after all (the PR closed, say).
@@ -550,7 +552,8 @@ type reviewInfo struct {
 	held          []finding      // past the comment limit: posted with the next review
 	still         []finding      // posted in the body of an earlier review, and still open
 	maxComments   int            // the comment limit applied (0: none)
-	partial       *partialReview // set when files were not reviewed: what stopped the review, and which
+	files         int            // how many files it reviewed (see reviewedFiles)
+	partial       *partialReview // set when files were not reviewed, or not looked at again as they should be: what stopped the review, and which
 	carried       int            // files a partial review left out that this one covers
 }
 
@@ -662,10 +665,10 @@ func reviewBody(ri reviewInfo) (body string, shown []bool) {
 		fmt.Fprintf(&sb, "_New findings are only on code changed since the last review (`%s`), apart from serious ones ([P1] or [P2]), which are listed below wherever they are; the rest was reviewed then._\n\n", short(ri.since))
 	}
 	if ri.carried > 0 {
-		fmt.Fprintf(&sb, "_This review also covers the %d file(s) an earlier review left out._\n\n", ri.carried)
+		fmt.Fprintf(&sb, "_This review also covers the %d file(s) an earlier review left out or still had to look at again._\n\n", ri.carried)
 	}
 	if pr := ri.partial; pr != nil {
-		fmt.Fprintf(&sb, "> ⚠️ **Partial review.** The review stopped early because %s, so %d file(s) were **not reviewed**. This review has what the earlier parts found, and it does not approve the pull request. %s\n>\n", pr.reason, len(pr.unreviewed), pr.followUpText())
+		fmt.Fprintf(&sb, "> ⚠️ **Partial review.** The review stopped early because %s, so %s. This review has what it found until then, and it does not approve the pull request. %s\n>\n", pr.reason, pr.leftText("**not reviewed**"), pr.followUpText())
 		for i, path := range pr.unreviewed {
 			if i == 50 {
 				fmt.Fprintf(&sb, "> - …and %d more\n", len(pr.unreviewed)-50)
@@ -749,7 +752,7 @@ func reviewBody(ri reviewInfo) (body string, shown []bool) {
 		held = " held=" + strings.Join(sevs, ",")
 	}
 	fmt.Fprintf(&sb, "<sub>Model %s · skill %s · %d files reviewed. Reply to an inline comment to discuss it.</sub>\n<!-- prbot:review notes=%s%s -->",
-		codePath(ri.model), codePath(ri.skill), ri.plan.reviewed, strings.Join(noteSevs, ","), held)
+		codePath(ri.model), codePath(ri.skill), ri.files, strings.Join(noteSevs, ","), held)
 	return sb.String(), shown
 }
 
