@@ -1539,16 +1539,11 @@ func (b *Bot) BaselineCount(accountID int64) (int, error) {
 // keeps to the draft and skip label settings, and a PR past the daily limit
 // waits for room.
 func (b *Bot) ReviewBaselines(accountID int64) (int, error) {
-	b.prMu.Lock()
-	defer b.prMu.Unlock()
-	prs, err := b.baselines(accountID)
+	prs, err := b.queueBaselines(accountID)
 	if err != nil {
 		return 0, err
 	}
-	// In one go: everything else that changes a PR waits for prMu.
-	if err := b.store.SavePRs(prs); err != nil {
-		return 0, err
-	}
+	// Logged without prMu: a backlog can be long, and each entry is a write.
 	n := 0
 	for _, pr := range prs {
 		if pr.Status == "pending" {
@@ -1558,6 +1553,17 @@ func (b *Bot) ReviewBaselines(accountID int64) (int, error) {
 	}
 	b.Wake()
 	return n, nil
+}
+
+// queueBaselines saves, in one go, what ReviewBaselines changes.
+func (b *Bot) queueBaselines(accountID int64) ([]store.PR, error) {
+	b.prMu.Lock()
+	defer b.prMu.Unlock()
+	prs, err := b.baselines(accountID)
+	if err != nil {
+		return nil, err
+	}
+	return prs, b.store.SavePRs(prs)
 }
 
 // CheckReplies queues an immediate scan for replies/mentions on a PR of

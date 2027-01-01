@@ -987,29 +987,25 @@ func (s *Store) GetPR(repo string, number int) (*PR, error) {
 	return p, err
 }
 
-func (s *Store) SavePR(p *PR) error { return savePR(s.db, p) }
+func (s *Store) SavePR(p *PR) error {
+	return s.inTx(func(tx *sql.Tx) error { return savePR(tx, p) })
+}
 
 // SavePRs saves all of them, or none if one fails.
 func (s *Store) SavePRs(prs []PR) error {
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback() //nolint:errcheck // after a commit there is nothing to roll back
-	for i := range prs {
-		if err := savePR(tx, &prs[i]); err != nil {
-			return err
+	return s.inTx(func(tx *sql.Tx) error {
+		for i := range prs {
+			if err := savePR(tx, &prs[i]); err != nil {
+				return err
+			}
 		}
-	}
-	return tx.Commit()
+		return nil
+	})
 }
 
-// savePR saves p with db, the database or a transaction.
-func savePR(db interface {
-	Exec(query string, args ...any) (sql.Result, error)
-}, p *PR) error {
+func savePR(tx *sql.Tx, p *PR) error {
 	p.UpdatedAt = time.Now().Unix()
-	_, err := db.Exec(`INSERT OR REPLACE INTO pulls(repo, number, installation_id, title, author, url, base_ref, head_ref, draft, open, labels,
+	_, err := tx.Exec(`INSERT OR REPLACE INTO pulls(repo, number, installation_id, title, author, url, base_ref, head_ref, draft, open, labels,
   head_sha, reviewed_sha, attempt_sha, attempts, gh_updated_at, comments_seen, status, last_error, skip,
   not_before, tracked_at, updated_at, account_id, force_retry, held_at, review_after) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		p.Repo, p.Number, p.InstallationID, p.Title, p.Author, p.URL, p.BaseRef, p.HeadRef,
