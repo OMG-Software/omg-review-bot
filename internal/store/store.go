@@ -297,6 +297,12 @@ DROP VIEW IF EXISTS pulls_v;
 CREATE VIEW pulls_v AS SELECT repo, number, installation_id, title, author, url, base_ref, head_ref, draft, open, labels,
   head_sha, reviewed_sha, attempt_sha, attempts, gh_updated_at, comments_seen, status, last_error, skip,
   not_before, tracked_at, updated_at, account_id, force_retry, held_at, review_after FROM pulls;
+-- The PRs that may be reviewed once they're pending: automatically, unless
+-- that's stopped for the PR or its repository is switched off, or because
+-- someone asked.
+DROP VIEW IF EXISTS wanted_v;
+CREATE VIEW wanted_v AS SELECT * FROM pulls_v WHERE force_retry=1
+  OR (skip=0 AND (repo, account_id) NOT IN (SELECT full_name, account_id FROM repos WHERE enabled=0));
 DROP VIEW IF EXISTS reviews_v;
 CREATE VIEW reviews_v AS SELECT id, repo, number, head_sha, gh_review_id, url, summary, comments, notes, model, skill,
   status, error, raw, batches, prompt_tokens, completion_tokens, started_at, finished_at,
@@ -980,14 +986,9 @@ func (s *Store) OpenPRs(repo string) ([]PR, error) {
 	return s.queryPRs(`SELECT * FROM pulls_v WHERE repo=? AND open=1`, repo)
 }
 
-// reviewWanted is the SQL condition that a PR may be reviewed if it's pending:
-// automatically, unless that's stopped for it or its repository is switched
-// off, or because someone asked.
-const reviewWanted = `(force_retry=1 OR (skip=0 AND (repo, account_id) NOT IN (SELECT full_name, account_id FROM repos WHERE enabled=0)))`
-
 // DuePRs returns PRs waiting for review whose debounce/backoff window has passed.
 func (s *Store) DuePRs(now int64) ([]PR, error) {
-	return s.queryPRs(`SELECT * FROM pulls_v WHERE status='pending' AND open=1 AND `+reviewWanted+` AND not_before<=? ORDER BY not_before`, now)
+	return s.queryPRs(`SELECT * FROM wanted_v WHERE status='pending' AND open=1 AND not_before<=? ORDER BY not_before`, now)
 }
 
 // NextDue returns when the next pending review becomes due after the given
@@ -997,7 +998,7 @@ func (s *Store) DuePRs(now int64) ([]PR, error) {
 // would keep the run loop waking every second.
 func (s *Store) NextDue(after int64) int64 {
 	var n sql.NullInt64
-	_ = s.db.QueryRow(`SELECT MIN(not_before) FROM pulls WHERE status='pending' AND open=1 AND `+reviewWanted+` AND not_before>?`, after).Scan(&n)
+	_ = s.db.QueryRow(`SELECT MIN(not_before) FROM wanted_v WHERE status='pending' AND open=1 AND not_before>?`, after).Scan(&n)
 	return n.Int64
 }
 
@@ -1202,10 +1203,11 @@ func (s *Store) DailyReviewUsage(accountID, since, now int64) (DailyUsage, error
 		return u, err
 	}
 	u.Oldest = oldest.Int64
-	err = s.db.QueryRow(`SELECT COALESCE(SUM(status='reviewing'), 0),
-  COALESCE(SUM(status='pending' AND `+reviewWanted+` AND (held_at>0 OR not_before<=?)), 0),
-  COALESCE(SUM(status='pending' AND `+reviewWanted+` AND held_at>0), 0) FROM pulls WHERE account_id=? AND open=1`,
-		now, accountID).Scan(&u.Reviewing, &u.Due, &u.Reserved)
+	err = s.db.QueryRow(`SELECT
+  (SELECT COUNT(*) FROM pulls WHERE account_id=? AND open=1 AND status='reviewing'),
+  (SELECT COUNT(*) FROM wanted_v WHERE account_id=? AND open=1 AND status='pending' AND (held_at>0 OR not_before<=?)),
+  (SELECT COUNT(*) FROM wanted_v WHERE account_id=? AND open=1 AND status='pending' AND held_at>0)`,
+		accountID, accountID, now, accountID).Scan(&u.Reviewing, &u.Due, &u.Reserved)
 	return u, err
 }
 
